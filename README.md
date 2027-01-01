@@ -9,7 +9,8 @@
 </p>
 
 <p align="center">
-  <a href="../../releases"><b>Download for Windows or Mac</b></a> ·
+  <a href="../../releases/download/preview-1.0.0/Boltmail-windows-x86_64.exe"><b>Download for Windows</b></a> ·
+  <a href="../../releases/download/preview-1.0.0/Boltmail-macos-arm64.dmg"><b>Download for Mac</b></a> ·
   <a href="docs/getting-started.md">Getting started</a> ·
   <a href="docs/workflows.md">Keyboard shortcuts</a> ·
   <a href="docs/README.md">Documentation</a>
@@ -25,13 +26,13 @@ If you want a Superhuman alternative with no Boltmail account and no Boltmail se
 
 ## Download
 
-| Computer | File | Needs |
+| Computer | Download | Needs |
 | --- | --- | --- |
-| Windows | `Boltmail-windows-x86_64.exe` | 64-bit Windows, tested on Windows 11 |
-| Mac | `Boltmail-macos-arm64.dmg` | Apple silicon, macOS 15 or later |
+| Windows | [**Boltmail for Windows (.exe)**](../../releases/download/preview-1.0.0/Boltmail-windows-x86_64.exe) | 64-bit Windows, tested on Windows 11 |
+| Mac | [**Boltmail for Mac (.dmg)**](../../releases/download/preview-1.0.0/Boltmail-macos-arm64.dmg) | Apple silicon, macOS 15 or later |
 | Linux | [Build from source](docs/building.md) | x86-64 |
 
-Get the files from [Releases](../../releases). These preview builds are not signed yet, so your computer warns you the first time:
+All versions and checksums are on the [Releases page](../../releases). These preview builds are not signed yet, so your computer warns you the first time:
 
 - **Windows:** choose **More info**, then **Run anyway**.
 - **Mac:** open **System Settings → Privacy & Security** and choose **Open Anyway**.
