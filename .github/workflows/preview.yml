@@ -1,0 +1,128 @@
+name: Preview downloads
+
+# Started by hand. Builds unsigned Windows and Mac downloads, opens each app on
+# a clean machine, and attaches them to a prerelease. Uses no signing secrets.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: preview-downloads
+  cancel-in-progress: true
+
+jobs:
+  macos:
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/release-setup
+        with:
+          target: macos-arm64
+      - name: Build the Mac app
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+          HOMEBREW_NO_INSTALL_CLEANUP: '1'
+        run: |
+          brew list --versions libsodium >/dev/null || brew install libsodium
+          brew list --versions llvm >/dev/null || brew install llvm
+          BLOOD_CC="$(brew --prefix llvm)/bin/clang"
+          export BLOOD_CC
+          tools/package-macos.sh
+          codesign --verify --deep --strict dist/Boltmail.app
+      - name: Open the offline demo and keep a picture
+        run: |
+          mkdir -p build/preview
+          dist/Boltmail.app/Contents/MacOS/boltmail --demo > build/preview/mac.log 2>&1 &
+          app=$!
+          sleep 10
+          kill -0 "$app"
+          screencapture -x build/preview/mac.png || true
+          kill "$app"
+      - name: Build the disk image
+        run: |
+          tools="$RUNNER_TEMP/dmg-tools"
+          python3 -m venv "$tools"
+          "$tools/bin/pip" --disable-pip-version-check install --only-binary=:all: --require-hashes -r packaging/dmg/tools.txt
+          "$tools/bin/dmgbuild" -s packaging/dmg/layout.json Boltmail build/preview/Boltmail-macos-arm64.dmg
+          hdiutil verify build/preview/Boltmail-macos-arm64.dmg
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: preview-macos
+          path: build/preview
+          retention-days: 3
+
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/release-setup
+        with:
+          target: windows-x86_64
+      - name: Build the Windows app for any 64-bit PC
+        shell: pwsh
+        env:
+          BLOOD_CPU: x86-64
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vs) { throw 'MSVC was not found' }
+          Import-Module "$vs\Common7\Tools\Microsoft.VisualStudio.DevShell.dll"
+          Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64'
+          $env:PATH = "$env:ProgramFiles\LLVM\bin;$env:PATH"
+          $env:BLOOD_CC = (Get-Command clang.exe).Source
+          & ./tools/package-windows.ps1
+      - name: Open the offline demo
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force build/preview | Out-Null
+          Copy-Item dist/Boltmail.exe build/preview/Boltmail-windows-x86_64.exe
+          $app = Start-Process build/preview/Boltmail-windows-x86_64.exe -ArgumentList '--demo' -PassThru
+          Start-Sleep -Seconds 10
+          if ($app.HasExited) { throw "Boltmail closed with code $($app.ExitCode)" }
+          Stop-Process -Id $app.Id
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: preview-windows
+          path: build/preview
+          if-no-files-found: error
+          retention-days: 3
+
+  publish:
+    needs: [macos, windows]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: preview-*
+          merge-multiple: true
+          path: files
+      - name: Attach the downloads to a prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          cd files
+          sha256sum Boltmail-macos-arm64.dmg Boltmail-windows-x86_64.exe > SHA256SUMS.txt
+          cat > notes.md <<'NOTES'
+          Early build of Boltmail 1.0.0. These files are not signed yet, so your computer will warn you the first time.
+
+          - **Windows 10 or 11 (64-bit):** download `Boltmail-windows-x86_64.exe` and open it. If Windows shows a blue warning, choose **More info**, then **Run anyway**.
+          - **Mac (Apple silicon, macOS 15 or later):** open `Boltmail-macos-arm64.dmg` and drag Boltmail to Applications. The first time, open **System Settings → Privacy & Security** and choose **Open Anyway**.
+
+          `SHA256SUMS.txt` lets you check that a download is complete.
+          NOTES
+          gh release view preview-1.0.0 >/dev/null 2>&1 ||
+            gh release create preview-1.0.0 --target "$GITHUB_SHA" --prerelease --title "Boltmail 1.0.0 preview" --notes-file notes.md
+          gh release upload preview-1.0.0 --clobber Boltmail-macos-arm64.dmg Boltmail-windows-x86_64.exe SHA256SUMS.txt
