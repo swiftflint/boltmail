@@ -1,11 +1,11 @@
 <h1 align="center">
   <img src="assets/boltmail.png" width="96" alt=""><br>
-  Boltmail: a fast, private desktop email client for Windows and Mac
+  Boltmail: the email app your AI can actually use
 </h1>
 
 <p align="center">
-  Gmail, Outlook, Microsoft 365 and any IMAP mailbox in one native app under 10 MB.<br>
-  Your mail stays encrypted on your own computer.
+  <b>A fast, private desktop email client for Windows and Mac, with a built-in MCP server and AI assistant.</b><br>
+  Connect Claude, Codex or Antigravity to Gmail, Outlook and IMAP. You approve what they do.
 </p>
 
 <p align="center">
@@ -17,7 +17,11 @@
 
 ![Boltmail inbox with tabs for mail that needs a reply, priority mail, notifications, receipts and subscriptions](docs/boltmail-home.png)
 
-Boltmail is a native email app for people who get a lot of mail. It opens quickly, works from the keyboard and keeps a local copy of your mailbox, so reading and searching work offline. If you are looking for a Superhuman alternative without a Boltmail account or a server in the middle, start here.
+Ask Claude "who still hasn't replied to me?" and get the answer from your real inbox. Ask for a reply and it waits for your approval. Boltmail is a native desktop app under 10 MB that keeps your mail encrypted on your own computer, and it works just as well with AI turned off.
+
+If you want a Superhuman alternative with no Boltmail account and no Boltmail server in the middle, start here.
+
+**Jump to:** [Download](#download) · [MCP server](#mcp-server-for-claude-codex-and-other-ai-agents) · [AI assistant](#built-in-ai-assistant) · [All features](#all-features) · [Privacy](#private-by-design) · [FAQ](#faq)
 
 ## Download
 
@@ -32,23 +36,92 @@ Get the files from [Releases](../../releases). These preview builds are not sign
 - **Windows:** choose **More info**, then **Run anyway**.
 - **Mac:** open **System Settings → Privacy & Security** and choose **Open Anyway**.
 
-## Features
+## MCP server for Claude, Codex and other AI agents
 
-- **All your accounts in one app.** Connect Gmail, Outlook, Microsoft 365, Fastmail or any IMAP and SMTP server, and switch accounts with one shortcut.
-- **An inbox that sorts itself.** Tabs separate mail that needs a reply, priority mail, notifications, receipts and newsletters.
-- **Know who hasn't replied.** The Waiting list shows sent mail that nobody has answered, with a short follow-up ready to edit.
-- **Send later, snooze, reminders and snippets.** All of them work without AI.
-- **Calendar, deliveries and subscriptions.** See events, track parcels and unsubscribe from mailing lists without leaving the app.
-- **Your choice of look.** Pick a design, a font, and light or dark mode in Settings.
-- **Keyboard first.** Move, reply, archive and search without the mouse.
+Boltmail has a Model Context Protocol (MCP) server inside the app. Open **Settings → Agents**, choose **Connect**, and restart your AI client. There is no key to copy.
+
+**Works with:** Claude Code, the Claude desktop app on Windows, Codex, Antigravity, Grok Build, Prime Agent and Pi. Other MCP clients can connect with a local key.
+
+Your agent gets 30 tools:
+
+| It can | Examples to ask |
+| --- | --- |
+| Search and read mail | "Find the invoice from March" · "Summarize this conversation" |
+| See what needs attention | "Who hasn't replied in 5 days?" · "What did I promise to send?" |
+| Write mail | "Draft a reply saying Friday works" · "Forward this to Priya" |
+| Tidy the inbox | "Archive these newsletters" · "Snooze this until Monday" · "Move this to Receipts" |
+| Use your calendar | "When am I free tomorrow?" · "Move the review to 3 PM" · "Accept the invitation" |
+| Track parcels | "What is arriving today?" |
+
+**You stay in control:**
+
+- Access is off until you turn it on.
+- Message text, Sent and Drafts each need their own permission.
+- Sending, deleting and calendar changes wait for your approval, unless you turn on **Run without review**.
+- Security codes and risky mail are left out of search results.
+
+Read the [MCP guide](docs/integrations.md#connect-a-local-mcp-client).
+
+## Built-in AI assistant
+
+Use OpenAI, Google Gemini or Anthropic with your own API key, Apple Intelligence on supported Macs, or a connected desktop agent.
+
+- **Ask Boltmail** (`Ctrl+J` or `⌘J`): ask about a conversation, find mail or check your day. Answers link to the original messages.
+- **Draft for me** (`Ctrl+D` or `⌘D`): get a suggested reply that follows your tone.
+- **Draft 10 replies:** prepare answers to the most important mail in one go. Only you can send them.
+- **Highlights:** a short summary at the top of a message.
+- **Labels:** sort mail by what it is. Local rules do this without any AI.
+
+See [what is shared with each provider](docs/intelligence.md#data-sent-for-each-request).
+
+## All features
+
+### Inbox
+
+- Tabs for **Needs reply**, **Priority**, **Notifications**, **Receipts** and **Subscriptions**
+- Several Gmail, Outlook and IMAP accounts, with shortcuts to switch between them
+- Conversations you can preview without marking them read
+- Quick Find (`Ctrl+K` or `⌘K`) across mail, calendar and deliveries
+- Copy a sign-in code straight from the message list
+- Archive, star, label, snooze and undo from the keyboard
+
+### Writing
+
+- Reply beside the original message, or in a full tab
+- Send later, and eight seconds to undo any send
+- Snippets that fill in the person's first name or today's date
+- Drag and drop up to 8 attachments, 25 MB in total
 
 ![Writing an email in Boltmail](docs/boltmail-compose.png)
 
-## AI email assistant, only if you want it
+### Follow-ups
 
-AI is off until you turn it on. Connect OpenAI, Anthropic, Gemini or Apple Intelligence with your own key to draft replies, label mail and ask questions about your inbox.
+- **Waiting** lists people who haven't answered you
+- **Remind me if nobody replies** after 1, 3, 7 or 14 days
+- **Promises** finds commitments such as "I'll send the contract on Friday"
 
-Boltmail also has a built-in **MCP server**, so Claude, Codex, Antigravity and other local agents can search your mail. You choose what they may read, and nothing is sent, changed or deleted without your approval unless you turn review off. See [Integrations and privacy](docs/integrations.md).
+### Calendar
+
+- Day, week, month and agenda views
+- Drag to create or move events, add guests and add Google Meet
+- Answer invitations without leaving the app
+- Events found in your mail, such as bookings
+
+![Week view of the Boltmail calendar with a delivery slot](docs/boltmail-calendar.png)
+
+### Deliveries and subscriptions
+
+- Parcels from your order emails, with the expected day in your calendar
+- Paid plans with monthly and yearly costs
+- Mailing lists by sender, with mute and unsubscribe
+
+![Paid plans found in billing emails, with monthly and yearly costs](docs/boltmail-subscriptions.png)
+
+### Make it yours
+
+- Eight designs: Boltmail, Paper, High contrast, Graphite, Voltage, Aurora, Forest and Ocean, each in light and dark
+- Accent colors, and any installed font for the app and for your mail
+- Shortcuts you can change, and optional sounds
 
 ## Private by design
 
@@ -66,6 +139,12 @@ Boltmail also has a built-in **MCP server**, so Claude, Codex, Antigravity and o
 
 **Does Boltmail work with Gmail and Outlook?**
 Yes. It also supports Microsoft 365, Fastmail with an app password, and any mailbox with IMAP and SMTP.
+
+**Can I use Boltmail with Claude or Codex?**
+Yes. Boltmail has a built-in MCP server. Connect your client in **Settings → Agents** and choose what it may read.
+
+**Do I need AI to use it?**
+No. AI and agent access are both off until you turn them on.
 
 **Does it work offline?**
 Yes. You can read and search the mail already stored on your computer.
