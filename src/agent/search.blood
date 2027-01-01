@@ -6,7 +6,7 @@ priv struct AgentHit { id: str, when: i64, data: str }
 priv struct AgentScan {
     terms: Vec<str>, thread: str = "", only: str = "", label: str = "", category: str = "",
     limit: u64, cursor: str, cutoff: i64 = 0, index: u64 = 0, size: u64 = 0,
-    folders: bool = false, started: i64 = 0, resident: Map<str, bool> = [], hits: Vec<AgentHit> = []
+    folders: bool = false, started: i64 = 0, resident: Map<str, bool> = [], members: Set<str> = [], hits: Vec<AgentHit> = []
 }
 
 priv fn agent_category(group: Focus) -> str {
@@ -43,7 +43,7 @@ priv fn agent_term(m: Mail, term: str, folders: bool) -> bool {
 }
 
 priv fn agent_matches(q: AgentScan, m: Mail) -> bool {
-    if !q.only.is_empty() && m.id != q.only || !q.thread.is_empty() && m.thread != q.thread { return false }
+    if (!q.only.is_empty() && m.id != q.only || !q.thread.is_empty() && m.thread != q.thread) && !q.members.contains(m.id) { return false }
     if !q.label.is_empty() && !m.labels.contains(q.label) { return false }
     for term in q.terms {
         if term.starts_with("-") && term.len() > 1 {
@@ -83,6 +83,22 @@ priv fn agent_page(s: App, q: AgentScan) -> ToolReply {
     tool_ok("{\"scope\":\"local_cache\",\"indexComplete\":$indexed,\"timeZone\":${quote(s.zone)},\"asOf\":${quote(agent_time(s.now))},\"nextCursor\":$cursor,\"items\":[${std.text.join(list, ",")}]}")
 }
 
+// IMAP has no conversation ID, so each message starts out as its own thread.
+// Use the links the inbox already found. Every hit still passes agent_allowed.
+priv fn conversation_ids(s: App, source: u64) -> Set<str> {
+    let ids: Set<str> = []
+    let start = thread_position(s, source) ?? return move ids
+    let index = s.library.threads
+    let size = if index.indexed { s.library.entries.len() } else { s.store.mail.len() }
+    let at = start
+    loop {
+        if at < size { ids.insert(if index.indexed { s.library.lookup.at(at).to_owned() } else { s.store.mail[at].id.clone() }) }
+        at = index.nodes[at].next.to_u64()
+        if at == start { break }
+    }
+    move ids
+}
+
 priv fn search_for_agent(mut s: App, name: str, args: std.json.Cursor) -> ToolReply {
     let q = AgentScan { terms: search_terms(field(args, "query")), label: field(args, "label"),
         category: field(args, "category"), limit: args.u64_or("limit", 10) ?? 10, cursor: field(args, "cursor"),
@@ -104,6 +120,7 @@ priv fn search_for_agent(mut s: App, name: str, args: std.json.Cursor) -> ToolRe
         if !agent_visible(s, i) { return tool_error("Message unavailable.") }
         q.thread = s.store.mail[i].thread.clone()
         if q.thread.is_empty() { q.only = id }
+        q.members = conversation_ids(s, i)
     }
     for i in 0..s.store.mail.len() {
         let m = s.store.mail[i]

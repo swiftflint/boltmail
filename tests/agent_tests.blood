@@ -200,8 +200,10 @@ test "agent replies reject cross-domain routing, updated headers and newly hidde
     }
 }
 
-priv fn test_search(mut s: App, raw: str) -> ToolReply needs { Platform } {
-    let found = invoke_tool(mut s, "mail_search", std.json.Cursor.new(raw))
+priv fn test_search(mut s: App, raw: str) -> ToolReply needs { Platform } { scan_tool(mut s, "mail_search", raw) }
+
+priv fn scan_tool(mut s: App, name: str, raw: str) -> ToolReply needs { Platform } {
+    let found = invoke_tool(mut s, name, std.json.Cursor.new(raw))
     let q = std.mem.replace(mut s.agents.search, .None) ?? return move found
     while q.index < q.size {
         if !scan_headers(s, mut q) { return tool_error("bad index") }
@@ -246,6 +248,51 @@ test "Agents can page through the full protected index without moving the UI or 
         assert detail.data.contains("Workshop 698") && detail.data.contains("permission_required")
         assert s.store.mail.len() == 35 && s.store.mail[s.rows[0]].id == "m0" && s.counts.inbox == 700
         assert s.sync.pending.is_empty() && !s.library.entries[698].opened
+    }
+}
+
+// Every proxy letter has its own thread ID, as IMAP mail does.
+test "Agents see a whole linked conversation without a provider thread ID" {
+    provide { Platform } {
+        let s = App { demo_only: true, store: Store { account: "me@example.test" } }
+        for i in 0..6 { s.store.mail.push(proxy_letter(i)) }
+        s.store.mail.push(sample_message("other", "Sam Rivers", "sam@example.net", "Lunch on Friday then?", "Hi", "Hi", 31000020, false, false))
+        rebuild_mail(mut s)
+        s.prefs.mcp = true
+        for id in ["p0", "p2", "p4"] {
+            let found = scan_tool(mut s, "mail_thread", "{\"id\":\"$id\"}").data
+            for want in ["p0", "p2", "p4"] { assert found.contains("\"id\":\"$want\"") }
+            for hidden in ["p1", "p3", "p5", "other"] { assert !found.contains("\"id\":\"$hidden\"") }
+        }
+        s.prefs.share_folders = true
+        let all = scan_tool(mut s, "mail_thread", r#"{"id":"p4"}"#).data
+        for i in 0..6 { assert all.contains("\"id\":\"p$i\"") }
+        assert !all.contains("\"id\":\"other\"")
+        // A linked message that is private on its own stays out.
+        s.store.mail[2].snippet = "Your verification code"
+        let less = scan_tool(mut s, "mail_thread", r#"{"id":"p4"}"#).data
+        assert !less.contains("\"id\":\"p2\"") && less.contains("\"id\":\"p0\"")
+        assert scan_tool(mut s, "mail_thread", r#"{"id":"other"}"#).data.contains("\"id\":\"other\"")
+    }
+}
+
+test "Agents page through a linked conversation held in the protected index" {
+    provide { Platform } {
+        let s = cached_proxy(false)
+        s.prefs.mcp = true
+        s.prefs.share_folders = true
+        assert s.store.mail.len() == 1
+        let all = scan_tool(mut s, "mail_thread", r#"{"id":"p5"}"#)
+        assert !all.failed
+        for i in 0..6 { assert all.data.contains("\"id\":\"p$i\"") }
+        let first = scan_tool(mut s, "mail_thread", r#"{"id":"p5","limit":4}"#).data
+        assert field(std.json.Cursor.new(first), "nextCursor") == "p2" && !first.contains("\"id\":\"p1\"")
+        let rest = scan_tool(mut s, "mail_thread", r#"{"id":"p5","limit":4,"cursor":"p2"}"#).data
+        assert rest.contains("\"id\":\"p1\"") && rest.contains("\"id\":\"p0\"") && !rest.contains("\"id\":\"p2\"")
+        s.prefs.share_folders = false
+        let received = scan_tool(mut s, "mail_thread", r#"{"id":"p4"}"#)
+        assert received.failed || !received.data.contains("\"id\":\"p5\"")
+        assert s.sync.pending.is_empty()
     }
 }
 

@@ -33,6 +33,25 @@ static bool antigravity_app(const char *caller, const char *path) {
     return n > 0 && agent_at(dir, n, "language_server", server) && !_stricmp(caller, server);
 }
 
+// The Claude desktop app runs its own copy of Claude Code, which reads the
+// same server list as the CLI. Its folder is named after the version and build,
+// so accept only claude.exe exactly two folders below the app's own directory.
+static bool claude_app(const char *caller, const char *path) {
+    const char *base = strrchr(path, '\\');
+    if (!base || _stricmp(base, "\\claude.exe")) return false;
+    const wchar_t *local = _wgetenv(L"LOCALAPPDATA");
+    wchar_t dir[APP_PATH];
+    AppPath root;
+    int n = local && *local ? swprintf(dir, APP_PATH, L"%ls\\Claude-Data\\claude_pzs8sxrjxfjjc\\claude-code\\", local) : 0;
+    if (n <= 0 || !app_utf8(dir, root)) return false;
+    size_t len = strlen(root);
+    if (_strnicmp(caller, root, len)) return false;
+    const char *version = caller + len, *build = strchr(version, '\\');
+    if (!build || build == version || *version == '.') return false;
+    const char *file = strchr(++build, '\\');
+    return file && file != build && *build != '.' && !_stricmp(file, "\\claude.exe");
+}
+
 static bool launched_by(DWORD pid, const char *path, bool pi_grant) {
     (void)pi_grant;
     AppPath own, other;
@@ -46,7 +65,7 @@ static bool launched_by(DWORD pid, const char *path, bool pi_grant) {
     }
     CloseHandle(all);
     return parent && parent != atomic_load(&bm_classifier_pid) && program_for(parent, other) &&
-        (!_stricmp(path, other) || antigravity_app(other, path));
+        (!_stricmp(path, other) || antigravity_app(other, path) || claude_app(other, path));
 }
 #else
 #include <fcntl.h>

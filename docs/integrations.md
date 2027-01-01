@@ -64,7 +64,7 @@ Boltmail invokes the installed program’s user-level MCP command with a unique 
 
 | Client | Required command |
 | --- | --- |
-| [Claude Code](https://code.claude.com/docs/en/mcp) | `claude mcp add --scope user --transport stdio` |
+| [Claude Code](https://code.claude.com/docs/en/mcp) CLI, and the Claude desktop app on Windows | `claude mcp add --scope user --transport stdio` |
 | [Codex](https://developers.openai.com/codex/mcp/) | `codex mcp add` |
 | [Antigravity](https://antigravity.google/docs/mcp) app and CLI | `agy mcp add` |
 | [Grok Build](https://docs.grok.com/build/features/mcp-servers) | `grok mcp add` |
