@@ -36,6 +36,60 @@ test "the waiting list follows the chosen days and remembers dismissed mail" {
     }
 }
 
+priv fn answer_note(change: u64, now: i64) -> Mail {
+    let m = promise_note("answer", "Here you go.", now - 7 * DAY, false)
+    m.subject = "Re: Proofs"
+    m.message_id = "<answer@example.com>"
+    match change {
+        // A colleague, someone else who cites the exact message, and the person with others in Cc.
+        0 => m.address = "jo@example.com",
+        1 => { m.address = "helpdesk@example.net"; m.subject = "Ticket 41"; m.references = "<old@example.com> <sent@example.com>" },
+        2 => m.cc = "sam@example.com",
+        // None of these is an answer.
+        3 => m.when = now - 10 * DAY,
+        4 => m.subject = "Proofs",
+        5 => m.subject = "Re: Invoice",
+        6 => m.automated = true,
+        7 => m.auth_failed = true,
+        8 => m.address = "priya@example.net",
+        9 => m.flags.spam = true,
+        10 => { m.subject = "Automatic reply: Proofs"; m.in_reply_to = "<sent@example.com>" },
+        11 => { m.address = "mailer-daemon@example.com"; m.in_reply_to = "<sent@example.com>" },
+        12 => { m.report = true; m.in_reply_to = "<sent@example.com>" },
+        _ => m.flags.trash = true
+    }
+    move m
+}
+
+test "waiting mail is dropped once the person or a colleague answers outside the conversation" {
+    provide { Platform } {
+        let now = 20000 * DAY + 600
+        for indexed in [false, true] {
+            for change in 0..14 {
+                let sent = promise_note("sent", "Sharing the proofs.", now - 9 * DAY, true)
+                sent.message_id = "<sent@example.com>"
+                sent.cc = "sam@example.com"
+                let s = App { sample: false, store: Store { account: "alex@example.com" }, now, seconds: now * 60 }
+                if indexed {
+                    s.library.transient = true
+                    let block = MailBlock {}
+                    assert pack_mail(mut block, sent, .Personal, "") && pack_mail(mut block, answer_note(change, now), .Personal, "")
+                    assert publish_block(mut s.library, move block)
+                    s.library.book.complete = true
+                } else {
+                    s.store.mail.push(move sent)
+                    s.store.mail.push(answer_note(change, now))
+                }
+                rebuild_mail(mut s)
+                assert s.library.threads.indexed == indexed
+                assert waiting_ids(s, 5).is_empty() == (change < 3)
+            }
+        }
+        // Two people at a public mail service are strangers to each other.
+        assert answer_parties("sam@gmail.com").len() == 1 && answer_parties("sam@example.com").len() == 2
+    }
+}
+
 test "scans find mail that is only in the local index and bring back just the chosen message" {
     provide { Platform } {
         let s = indexed_fixture(300)

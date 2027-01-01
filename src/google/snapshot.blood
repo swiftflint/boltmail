@@ -58,6 +58,8 @@ priv fn header_snapshot(mut dst: Snapshot, m: Mail) {
     if m.misleading_link { punctuation(mut dst, ",\"misleading_link\":true") }
     if m.opened { punctuation(mut dst, ",\"opened\":true") }
     if m.bulk { punctuation(mut dst, ",\"bulk\":true") }
+    if m.automated { punctuation(mut dst, ",\"automated\":true") }
+    if m.report { punctuation(mut dst, ",\"report\":true") }
     if m.one_click { punctuation(mut dst, ",\"one_click\":true") }
     if !m.attachments.is_empty() {
         punctuation(mut dst, ",\"attachments\":[")

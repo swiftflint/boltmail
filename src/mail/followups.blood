@@ -10,8 +10,12 @@ priv struct RankedMail { mail: Mail, score: i64 }
 priv struct MailScan {
     kind: ScanKind = .Waiting, days: i64 = 0, limit: u64 = 0,
     active: bool = false, indexed: bool = false, incomplete: bool = false,
-    cursor: u64 = 0, size: u64 = 0, file: u32 = 0, block: str = "", rows: Vec<RankedMail> = []
+    cursor: u64 = 0, size: u64 = 0, file: u32 = 0, block: str = "", rows: Vec<RankedMail> = [],
+    answers: Answers = Answers {}
 }
+
+// Waiting mail takes two passes: first the received replies, then sent mail.
+priv struct Answers { ready: bool = false, ids: Set<str> = [], topics: Map<u64, i64> = [] }
 
 priv struct WaitingList { stale: bool = false, ready: bool = false, incomplete: bool = false, scan: MailScan = MailScan {}, rows: Vec<Mail> = [] }
 
@@ -50,8 +54,11 @@ priv fn conversation_moved(s: App, pos: u64, kind: ScanKind) -> bool {
     false
 }
 
+priv fn finding_answers(q: MailScan) -> bool { q.kind == .Waiting && !q.answers.ready }
+
 priv fn in_scan(s: App, q: MailScan, f: Flags, when: i64) -> bool {
     if f.trash || f.spam || f.draft || f.scheduled { return false }
+    if finding_answers(q) { return !f.sent && when >= s.now - WAIT_WINDOW * DAY }
     if q.kind == .Waiting { return f.sent && when <= s.now - q.days * DAY && when >= s.now - WAIT_WINDOW * DAY }
     f.inbox && !f.sent && when >= s.now - IMPORTANT_WINDOW * DAY
 }
@@ -81,13 +88,72 @@ priv fn reply_score(s: App, m: Mail) -> i64 {
     std.num.max(1, score - std.num.max(0, s.now - m.when) / DAY)
 }
 
+priv fn answer_topic(subject: str) -> str {
+    let name = conversation_subject(subject).lower()
+    if name == "(no subject)" { "" } else { move name }
+}
+
+// Headers saved by earlier versions don't say that a message was automatic.
+priv fn automatic_answer(m: Mail) -> bool {
+    let address = m.address.ascii_lower_str()
+    let subject = m.subject.trim().ascii_lower_str()
+    if address.starts_with("mailer-daemon@") || address.starts_with("postmaster@") { return true }
+    for start in ["automatic reply", "auto-reply", "autoreply", "auto:", "out of office"] {
+        if subject.starts_with(start) { return true }
+    }
+    false
+}
+
+// Conversations leave out group mail and answers from another address, so a
+// stranger can't join one. This only decides whether to stop waiting, so it
+// also accepts a reply to the exact message, or on the same subject from the
+// person or their organisation. Automatic replies are not answers.
+priv fn note_answer(mut a: Answers, m: Mail) {
+    if m.auth_failed || m.misleading_link || m.automated || m.report || automatic_answer(m) { return }
+    let cited = false
+    for ref in "${m.in_reply_to} ${m.references}".split_whitespace() {
+        if valid_mid(ref) { a.ids.insert(ref.clone()); cited = true }
+    }
+    let topic = answer_topic(m.subject)
+    let reply = cited || conversation_subject(m.subject).len() < m.subject.trim().len()
+    if m.bulk || !reply || topic.is_empty() || !email_address(m.address) { return }
+    let address = m.address.ascii_lower_str()
+    for party in answer_parties(address) {
+        let key = thread_hash("answer:$party:$topic")
+        if m.when > (a.topics.get_cloned(key) ?? 0) { a.topics.put(key, m.when) }
+    }
+}
+
+// Addresses at a public mail service have nothing else in common.
+priv fn answer_parties(address: str) -> Vec<str> {
+    let list: Vec<str> = [address.clone()]
+    let domain = sender_domain(address)
+    if logo_domain(domain) { list.push("@$domain") }
+    move list
+}
+
+priv fn was_answered(s: App, a: Answers, m: Mail) -> bool {
+    if valid_mid(m.message_id) && a.ids.contains(m.message_id) { return true }
+    let topic = answer_topic(m.subject)
+    if topic.is_empty() { return false }
+    for part in recipient_addresses("${m.recipient}, ${m.cc}", s.store.account, "").split(",") {
+        let address = part.trim().ascii_lower_str()
+        if address.is_empty() { continue }
+        for party in answer_parties(address) {
+            if (a.topics.get_cloned(thread_hash("answer:$party:$topic")) ?? 0) > m.when { return true }
+        }
+    }
+    false
+}
+
 priv fn trim_scan(mut q: MailScan) {
     q.rows.sort_by { a, b => if a.score == b.score { b.mail.when.cmp(a.mail.when) } else { b.score.cmp(a.score) } }
     q.rows.truncate(std.num.min(q.rows.len(), q.limit))
 }
 
 priv fn consider_mail(s: App, mut q: MailScan, m: Mail) {
-    let score = if q.kind == .Waiting { if awaits_person(s, m) { m.when } else { 0i64 } } else { reply_score(s, m) }
+    if finding_answers(q) { note_answer(mut q.answers, m); return }
+    let score = if q.kind == .Waiting { if awaits_person(s, m) && !was_answered(s, q.answers, m) { m.when } else { 0i64 } } else { reply_score(s, m) }
     if score <= 0 { return }
     q.rows.push(RankedMail { mail: m.clone(), score })
     if q.rows.len() >= q.limit * 2 { trim_scan(mut q) }
@@ -98,19 +164,26 @@ priv fn scan_mail(s: App, mut q: MailScan, stop: i64) needs { Platform } {
     let index = s.library.threads
     if index.invalid || index.indexed != q.indexed || index.nodes.len() < q.size || q.indexed && s.library.entries.len() < q.size {
         q.incomplete = true
+        q.answers.ready = true
         q.cursor = q.size
     }
-    while q.cursor < q.size {
+    loop {
+        if q.cursor >= q.size {
+            if !finding_answers(q) { break }
+            q.answers.ready = true
+            q.cursor = 0
+            continue
+        }
         if stop > 0 && q.cursor % 24 == 0 && Platform.millis() >= stop { return }
         let i = q.cursor
         q.cursor += 1
         if !q.indexed {
             let m = s.store.mail[i]
-            if in_scan(s, q, m.flags, m.when) && !conversation_moved(s, i, q.kind) { consider_mail(s, mut q, m) }
+            if in_scan(s, q, m.flags, m.when) && (finding_answers(q) || !conversation_moved(s, i, q.kind)) { consider_mail(s, mut q, m) }
             continue
         }
         let row = s.library.entries[i]
-        if row.removed || row.file == 0 || !in_scan(s, q, row.flags, row.when) || conversation_moved(s, i, q.kind) { continue }
+        if row.removed || row.file == 0 || !in_scan(s, q, row.flags, row.when) || (!finding_answers(q) && conversation_moved(s, i, q.kind)) { continue }
         if q.file != row.file {
             q.file = row.file
             q.block = library_read(s.library, MAIL_HEADERS + row.file.to_i32())
