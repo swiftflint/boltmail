@@ -1,0 +1,160 @@
+namespace boltmail
+
+priv fn status_of(s: App, id: str) -> SentState {
+    let i = sent_index(s.receipts.book, id) ?? return .Sent
+    sent_state(s.receipts.book.items[i])
+}
+
+priv fn sent_caption(state: SentState) -> str {
+    match state {
+        .Sent => "Sent", .Delayed => "Delayed", .Failed => "Bounced",
+        .Delivered => "Delivered", .Opened => "Opened",
+        .Displayed => "Read receipt", .Replied => "Replied"
+    }
+}
+
+priv fn sent_hint(state: SentState) -> str {
+    match state {
+        .Sent => "Message sent", .Delayed => "Delivery is taking longer than usual",
+        .Failed => "This message couldn’t be delivered", .Delivered => "The mail server confirmed delivery",
+        .Opened => "The tracking image loaded. Some mail apps preload images.",
+        .Displayed => "The recipient’s mail app sent a read receipt", .Replied => "The recipient replied"
+    }
+}
+
+priv fn message_status_hint(s: App, id: str, state: SentState) -> str {
+    if state == .Opened && sent_index(s.receipts.book, id) is .Some(i) {
+        if s.receipts.book.items[i].recipient.is_empty() { return "The shared image loaded. Individual opens are private." }
+    }
+    sent_hint(state)
+}
+
+priv fn status_color(f: Frame, state: SentState) -> u32 {
+    match state {
+        .Delayed => f.p.yellow, .Failed => f.p.red, .Sent => f.p.secondary, .Delivered => f.p.blue,
+        .Opened => if f.dark { 0xc3aceau32 } else { 0x7343c7u32 },
+        .Displayed | .Replied => if f.dark { 0x82adffu32 } else { 0x3268d5u32 },
+    }
+}
+
+priv fn status_mark(state: SentState, x: i64, y: i64, color: u32) needs { Window } {
+    if state is .Delivered | .Displayed {
+        glyph("check", x - 3, y, 14, color)
+        glyph("check", x + 3, y, 14, color)
+        return
+    }
+    let mark = match state {
+        .Delayed => "clock", .Failed => "alert-circle", .Opened => "eye", .Replied => "reply", _ => "check"
+    }
+    glyph(mark, x, y, 14, color)
+}
+
+priv fn sent_row(s: App, mut f: Frame, i: u64, x: i64, y: i64, full: bool) -> i64 needs { Window } {
+    let status = status_of(s, s.store.mail[i].id)
+    let color = status_color(f, status)
+    let label = sent_caption(status)
+    let text = full || f.w - f.side >= 755
+    let w = if text { 33 + Window.measure(label, 12, 480) } else { 28i64 }
+    let r = rect(if full { x - 5 } else { x - w }, y - 12, w, 24)
+    let action = Action.OpenStatus(i)
+    let heat = warmth(f, action)
+    if heat > 0 { tint(r, 7, color, tween(0, 22, heat)) }
+    status_mark(status, r.x + 14, y, color)
+    if text { Window.text(label, r.x + 27, y, w - 29, 12, 480, color, 0) }
+    if s.picks.ids.is_empty() {
+        hit(mut f, r, action)
+        if f.hover == action { hint(mut f, message_status_hint(s, s.store.mail[i].id, status), r.x + w / 2, y) }
+    }
+    w + 6
+}
+
+priv fn sent_toggle(s: App, mut f: Frame, id: str, end: i64, y: i64, action: Action) -> i64 needs { Window } {
+    let state = status_of(s, id)
+    let color = status_color(f, state)
+    let text = sent_caption(state)
+    let width = Window.measure(text, 13, 510) + 52
+    let r = rect(end - width + 5, y - 13, width, 26)
+    let hot = warmth(f, action)
+    let open = action == .SentStatus && s.reader.receipts
+    if open || hot > 0 { tint(r, 7, color, tween(if open { 19 } else { 0 }, 30, hot)) }
+    status_mark(state, r.x + 15, y, color)
+    label(text, r.x + 29, y, width - 49, 13, 510, color)
+    disclosure(open, end - 7, y, f.p.icon)
+    hit(mut f, r, action)
+    if f.hover == action { hint(mut f, message_status_hint(s, id, state), r.x + width / 2, y) }
+    width + 8
+}
+
+priv fn receipt_time(s: App, seconds: i64, precise: bool) -> (str, str) {
+    let t = seconds / 60 + s.offset
+    let day = day_of(t)
+    let date = if day == day_of(s.now) { "Today" } else if day == day_of(s.now) - 1 { "Yesterday" } else { iso(day) }
+    let clock = clock_text(t)
+    (move date, if precise { "$clock:${two(seconds % 60)}" } else { move clock })
+}
+
+priv fn receipt_line(s: App, f: Frame, r: Rect, y: i64, mark: SentState, text: str, time: i64, precise: bool) needs { Window } {
+    let waiting = mark == .Opened && time == 0
+    let color = if waiting { f.p.muted } else { status_color(f, mark) }
+    let cx = r.x + 21
+    if y > r.y + 23 { box(cx, y - 19, 1, 8, 0, blend(f.p.paper, f.p.ink, 14)) }
+    tint(rect(cx - 10, y - 10, 20, 20), 10, color, if f.dark { 24 } else { 22 })
+    if waiting { glyph("eye", cx, y, 14, color) }
+    else { status_mark(mark, cx, y, color) }
+    let end = r.x + r.w - 15
+    let w = std.num.min(176i64, r.w / 2)
+    let ink = if mark == .Failed { f.p.red } else if time == 0 { f.p.secondary } else { f.p.ink }
+    label(text, r.x + 41, y, r.w - w - 62, 13, 500, ink)
+    if time > 0 {
+        let (date, clock) = receipt_time(s, time, precise)
+        let span = if precise { 62i64 } else { 40i64 }
+        right(date, end - w, y, w - span - 8, 12, 430, f.p.muted)
+        right(clock, end - span, y, span, 12, numerals(), f.p.secondary)
+    } else if waiting {
+        right(if s.receipts.offline { "Reconnecting…" } else { "Active" }, end - w, y, w, 12, 440, f.p.muted)
+    }
+}
+
+priv fn receipt_panel(s: App, mut f: Frame, m: Mail, x: i64, y: i64, width: i64, view: Rect) -> i64 needs { Window } {
+    let pos = sent_index(s.receipts.book, m.id)
+    let report = if pos is .Some(i) { s.receipts.book.items[i].clone() }
+        else { SentEvidence { id: "", mid: "", recipient: "", accepted: 0 } }
+    let delivery = delivery_state(report)
+    let pending = pending_signal(report, s.seconds)
+    let track = pending || report.opened > 0
+    let extra: i64 = (if delivery.is_some() { 1 } else { 0 }) + (if track { 1 } else { 0 }) +
+        (if report.displayed > 0 { 1 } else { 0 }) + (if report.replied > 0 { 1 } else { 0 })
+    // Keep the text anchored when a pending signal turns into an open.
+    let r = rect(x, y, width, 46 + 30 * extra)
+    let fraction = f.motion.receipts.value.x
+    let height = tween(0, r.h, fraction)
+    let visible = intersect(view, rect(x, y, width, height))
+    let next = y + height + tween(0, 14, fraction)
+    if visible.h <= 0 { return next }
+    clip(visible)
+    let p = f.p
+    fill(r, 11, blend(p.paper, p.ink, if f.dark { 4 } else { 3 }))
+    let at = if report.accepted > 0 { report.accepted } else { (m.when - s.offset) * 60 }
+    let cy = y + 23
+    receipt_line(s, f, r, cy, .Sent, sent_caption(.Sent), at, report.accepted > 0)
+    if delivery is .Some(state) {
+        cy += 30
+        let stamp = if state == .Failed { report.failed } else if state == .Delivered { report.delivered } else { report.delayed }
+        receipt_line(s, f, r, cy, state, sent_caption(state), stamp, false)
+    }
+    if track {
+        cy += 30
+        let title = if pending { "Open tracking" } else { sent_caption(.Opened) }
+        receipt_line(s, f, r, cy, .Opened, title, report.opened, true)
+    }
+    if report.displayed > 0 {
+        cy += 30
+        receipt_line(s, f, r, cy, .Displayed, "Read receipt", report.displayed, false)
+    }
+    if report.replied > 0 {
+        cy += 30
+        receipt_line(s, f, r, cy, .Replied, "Replied", report.replied, false)
+    }
+    clip(view)
+    next
+}

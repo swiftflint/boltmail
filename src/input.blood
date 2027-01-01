@@ -1,0 +1,325 @@
+namespace boltmail
+
+priv fn cycle_field(mut form: Form, back: bool, hide_cc: bool, all_day: bool) {
+    let count = form.fields.len()
+    if count == 0 { return }
+    let index = form.focus
+    for _ in 0..count {
+        index = if back { (index + count - 1) % count } else { (index + 1) % count }
+        if hide_cc && (index == 1 || index == 2) { continue }
+        if all_day && (index == 2 || index == 4) { continue }
+        break
+    }
+    focus_field(mut form, index, index != form.multiline)
+}
+
+priv fn text_click(mut s: App, f: Frame, action: Action, input: Input) needs { Window } {
+    if s.saving { return }
+    if s.popup == .GoogleClient {
+        if !(s.oauth.page is .Credentials | .Microsoft | .Fastmail | .Mailbox | .Services) { return }
+        if action == .Field(1) || action is .EditText(1, _) { s.oauth.reveal_until = 0 }
+    }
+    if s.popup == .Provider {
+        if s.ai.testing || s.ai.removing { return }
+        if action == .Field(1) || action is .EditText(1, _) { s.ai.reveal_until = 0 }
+    }
+    if s.page == .Compose && s.popup == .None {
+        s.aid.selecting = contains(f.reference_view, input.x, input.y)
+        if s.aid.selecting {
+            if action is .EditText(field, i) { text_position(mut s.aid.reference, f, field, i, input) }
+            s.selecting = true
+            return
+        }
+        s.aid.hidden = false
+    }
+    if action is .EditText(field, i) {
+        if s.popup == .None && shortcuts_open(s) {
+            s.keys.focus = -1
+            text_position(mut s.keys.search, f, field, i, input)
+        } else if s.popup == .Fonts { text_position(mut s.typefaces.search, f, field, i, input) }
+        else if s.popup == .Account { text_position(mut s.account_menu.search, f, field, i, input) }
+        else if s.popup == .Pages { text_position(mut s.pager.jump, f, field, i, input) }
+        else if s.popup == .Find { text_position(mut s.finder.form, f, field, i, input) }
+        else if s.popup == .GoogleClient { text_position(mut s.oauth.entry, f, field, i, input) }
+        else if s.popup == .Provider { text_position(mut s.ai.entry, f, field, i, input) }
+        else if s.popup == .MeetLink { text_position(mut s.meet_form, f, field, i, input) }
+        else if s.popup == .LabelEditor { text_position(mut s.label_form, f, field, i, input) }
+        else if s.popup == .Schedule { text_position(mut s.schedule, f, field, i, input) }
+        else if s.page == .Mail && s.searching {
+            s.menu_choice = -1
+            text_position(mut s.search, f, field, i, input)
+        } else { text_position(mut s.form, f, field, i, input) }
+    } else if action is .Field(field) {
+        if s.popup == .GoogleClient { focus_field(mut s.oauth.entry, field, field == 0) }
+        else if s.popup == .Provider { focus_field(mut s.ai.entry, field, field == 0) }
+        else if s.popup == .MeetLink { focus_field(mut s.meet_form, field, false) }
+        else if s.popup == .LabelEditor { focus_field(mut s.label_form, field, false) }
+        else if s.popup == .Schedule { focus_field(mut s.schedule, field, false) }
+        else { focus_field(mut s.form, field, false) }
+    }
+    s.selecting = true
+}
+
+priv fn typing(mut s: App, input: Input, insert: str) -> Action needs { Window, Platform } {
+    let ctrl = input.mods & CTRL != 0
+    let shift = input.mods & SHIFT != 0
+    let key = input.key
+    if s.popup == .ReadAll { return if key == 27 { .Dismiss } else { .None } }
+    if s.popup == .Shortcut { return recorder_input(mut s, input) }
+    if input.mods == CTRL && key == 113 { return .Close }
+    if s.popup == .GoogleClient { return client_input(mut s, input, insert) }
+    if s.popup == .Fonts { return font_input(mut s, input, insert) }
+    if input.kind == KEY && input.delta == 0 && (s.popup == .Account || s.popup == .None && welcome_screen(s) == .Syncing) {
+        let c = Chord { key, mods: input.mods & (CTRL | SHIFT | ALT) }
+        if editor_chord(c) && key_index(s, WORKSPACE, c, false) is .Some(i) {
+            let b = SHORTCUTS[i]
+            if b.action is .UseAccount(_) || b.id == "account-next" || b.id == "account-prev" { return run_binding(mut s, b) }
+            if b.action == .Account && account_total(s) > 1 && s.popup == .None { return .Account }
+        }
+    }
+    if s.popup == .Account { return account_input(mut s, input, insert) }
+    if s.popup == .Appointment && input.kind == KEY && input.mods == 0 &&
+        (key == 13 || key == UP || key == DOWN || key == HOME || key == END || key == 27 && s.appointment.answering) {
+        if input.delta != 0 && key == 13 { return .None }
+        return appointment_key(mut s.appointment,key)
+    }
+    if onboarding(s) { return welcome_key(s, input) }
+    if visible_arrival(s) != 0 && key == 27 { return .DismissArrival }
+    let scope = key_scope(s)
+    if scope == IN_SETTINGS && shortcuts_open(s) {
+        if shortcut_input(mut s, input, insert) is .Some(action) { return action }
+    }
+    if scope == IN_COMPOSE && !s.saving {
+        if key == 27 && s.writer.pending { return .StopDraft }
+        if input.delta == 0 && (if std.os.macos() { input.mods == CTRL && account_total(s) < 2 } else { input.mods == ALT }) &&
+            key >= 49 && key <= 53 && recent_choices(s) && (key - 49).to_u64() < s.aid.people.len() {
+            let width = recent_columns(compose_bounds(s).w)
+            let slot = (key - 49).to_u64()
+            let index = contact_first(s, width) + slot
+            if slot < width && index < address_total(s) { return .Recipient(index) }
+        }
+        if !ctrl && !shift && (contact_key(mut s, key) || topic_key(mut s, key)) { return .None }
+    }
+    if input.kind == KEY && key != 27 {
+        let chord = Chord { key, mods: input.mods & (CTRL | SHIFT | ALT) }
+        if app_shortcut(mut s, chord, input.delta == 1) is .Some(action) { return action }
+    }
+    if scope == IN_CHAT { return chat_key(mut s.chat, input, insert) }
+    if s.popup == .Provider && s.ai.choosing { return model_keys(mut s.ai, key) }
+    if key == 27 {
+        if s.popup == .Connect { return .CancelLogin }
+        if s.popup != .None { return .Dismiss }
+        if s.page == .Mail && !s.picks.ids.is_empty() { return .ChooseMail(.None) }
+        if s.page == .Mail && s.searching { return .Clear }
+        if s.page == .Mail && s.menu_choice == -2 { s.menu_choice = -1; return .None }
+        return .Back
+    }
+    if s.popup == .HistoryConsent { return .None }
+    if s.popup == .Provider {
+        if s.ai.testing || s.ai.removing { return .None }
+        if agent_source(s.ai.selected) {
+            if key == 13 { return .TestModel }
+            if s.ai.selected != .Mcp { return .None }
+            if key == 9 { cycle_field(mut s.ai.entry, shift, false, false); return .None }
+            if insert.len() < 4096 && edit_key(mut s.ai.entry, input, insert, false) { s.error = "" }
+            return .None
+        }
+        if s.ai.entry.focus == 1 && (key == DOWN || key == UP || key == 32) { return .ChooseModel }
+        if key == 13 { return .TestModel }
+        if key == 9 { s.ai.reveal_until = 0; cycle_field(mut s.ai.entry, shift, false, false); return .None }
+        if s.ai.entry.focus == 1 || ctrl && (key == 99 || key == 120) { return .None }
+        if !insert.is_empty() && s.ai.entry.focus < s.ai.entry.fields.len() {
+            let span = selection(s.ai.entry)
+            let current = s.ai.entry.fields[s.ai.entry.focus].len() - (span.end - span.start)
+            let cap = if s.ai.entry.focus == 0 { 1024u64 } else { 100u64 }
+            if current + insert.len() > cap { s.error = "That value is too long."; return .None }
+        }
+        if edit_key(mut s.ai.entry, input, insert, false) {
+            s.error = ""
+            if s.ai.entry.focus == 0 {
+                s.ai.entry.edits.clear()
+                s.ai.entry.step = 0
+                s.ai.entry.memory = 0
+            }
+        }
+        return .None
+    }
+    if s.popup == .MeetLink {
+        if key == 13 { return .UseMeet }
+        if insert.len() <= 2048 && edit_key(mut s.meet_form, input, insert, false) { s.error = "" }
+        return .None
+    }
+    if s.popup == .Preview {
+        if key == UP || key == DOWN { scroll_file(mut s, if key == UP { -2 } else { 2 }); return .None }
+        if key == 32 || key == 13 { return .Dismiss }
+        return .None
+    }
+    if s.popup == .SyncDetails && key == 13 {
+        if !s.seed.issue.is_empty() && !showing_contacts(s) { return .SyncRetry }
+        return if can_retry_contacts(s) { .RetryContacts } else { .Dismiss }
+    }
+    if s.popup == .Pages {
+        if key == 13 { return .GoPage }
+        if key == UP || key == DOWN {
+            let at = jump_target(s.pager) ?? s.pager.current.index
+            let next = if key == UP { std.num.min(mail_page_count(s.pager), at + 2) } else { std.num.max(1u64, at) }
+            s.pager.jump.fields[0] = "$next"
+            focus_field(mut s.pager.jump, 0, true)
+        } else {
+            if insert.len() > 9 { return .None }
+            if !ctrl { for cp in insert.chars() { if cp < 48 || cp > 57 { return .None } } }
+            let _ = edit_key(mut s.pager.jump, input, insert, false)
+        }
+        return .None
+    }
+    if s.popup == .Picker { return when_key(mut s, key) }
+    if s.popup == .Find { return result_key(mut s, input, insert) }
+    if filter_key(mut s, input, insert) { return .None }
+    if s.popup == .CalendarViews {
+        let c = Chord { key, mods: input.mods & (CTRL | SHIFT | ALT) }
+        if key_index(s, IN_CALENDAR, c, false) is .Some(i) {
+            if SHORTCUTS[i].action is .Period(_) { return SHORTCUTS[i].action }
+        }
+    }
+    if is_menu(s.popup) { return menu_keys(mut s, key) }
+    if s.popup == .LabelEditor {
+        if key == 13 { return .SaveLabel }
+        if ctrl && key >= 49 && key <= 53 { return .Tone((key - 48).to_u64()) }
+        if !s.saving && edit_key(mut s.label_form, input, insert, false) { s.error = "" }
+        return .None
+    }
+    if s.popup == .SnippetEditor {
+        if ctrl && key == 13 { return .SaveSnippet }
+        if key == 9 || key == 13 && s.form.focus == 0 { cycle_field(mut s.form, shift, false, false); return .None }
+        if edit_key(mut s.form, input, insert, false) { s.error = "" }
+        return .None
+    }
+    if s.popup == .Signature {
+        if ctrl && key == 13 { return .SaveSignature }
+        let _ = edit_key(mut s.form, input, insert, false)
+        return .None
+    }
+    if s.popup == .Schedule {
+        if key == DOWN && input.mods & ALT != 0 { return .PickWhen(s.schedule.focus) }
+        if key == 13 { return .SetSchedule }
+        if key == 9 { cycle_field(mut s.schedule, shift, false, false) }
+        else { let _ = edit_key(mut s.schedule, input, insert, false) }
+        return .None
+    }
+    if s.popup != .None {
+        if s.popup == .Connect && key == 13 && !s.sync.validating && !s.demo_only {
+            return if s.bound == "locked" { .Connect } else { .SignIn }
+        }
+        return .None
+    }
+    if s.page is .Compose | .Edit {
+        if s.saving { return .None }
+        if s.page == .Compose && s.aid.selecting {
+            if ctrl && (key == 97 || key == 99 || key == 120) {
+                let _ = edit_key(mut s.aid.reference, input, insert, true)
+                return .None
+            }
+            s.aid.selecting = false
+        }
+        if s.page == .Edit && (key == DOWN || key == UP) && adjust_date(mut s, if key == UP { 1 } else { -1 }) {
+            s.error = ""
+            return .None
+        }
+        if key == 9 && !shift && !ctrl && expand_snippet(mut s) { return .None }
+        if key == 9 || key == 13 && s.form.focus != s.form.multiline {
+            let hide_cc = s.page == .Compose && !s.cc_open
+            let all_day = s.page == .Edit && s.editing.all_day
+            if s.page == .Compose && !shift && s.form.focus == 3 && compose_stage(s) == .Topic { write_body(mut s) }
+            else { cycle_field(mut s.form, shift, hide_cc, all_day) }
+        } else {
+            if edit_key(mut s.form, input, insert, false) {
+                s.error = ""
+                if s.page == .Compose && s.form.dirty { s.recovery_due = s.seconds + 2 }
+            }
+        }
+        return .None
+    }
+    if scope == IN_SEARCH {
+        if key == DOWN { select_mail(mut s, 1); return .None }
+        if key == 13 { return .Refresh }
+        if edit_key(mut s.search, input, insert, false) {
+            if s.query != s.search.fields[0] {
+                s.query = s.search.fields[0].clone()
+                reset_pages(mut s)
+                if !s.sample { s.sync.search_due = Platform.millis() + 350 }
+                filter_mail(mut s)
+            }
+        }
+        return .None
+    }
+    if s.page == .Reader && ctrl {
+        if key == 97 && thread_mode(s) { select_letter(mut s) }
+        else { let _ = edit_key(mut s.form, input, insert, true) }
+    }
+    .None
+}
+
+priv fn scroll_by(mut s: App, f: Frame, input: Input) -> bool {
+    if s.popup == .Account { return scroll_accounts(mut s, input.delta) }
+    if s.popup == .Appointment { return !s.appointment.answering && scroll_appointment(mut s.appointment,input.delta) }
+    if s.popup == .Fonts { return scroll_fonts(mut s, input) }
+    if in_chat(s, input) { return scroll_chat(mut s, f, input) }
+    if scroll_contacts(mut s, f, input) { return true }
+    if s.popup == .Preview {
+        let old = s.files.top
+        scroll_file(mut s, if input.delta > 0 { 3 } else { -3 })
+        return old != s.files.top
+    }
+    if s.popup == .Picker {
+        let step = if input.delta > 0 { 1i64 } else { -1i64 }
+        if s.picker.time { scroll_picker(mut s.picker, step) }
+        else { move_picker_month(mut s.picker, step) }
+        return true
+    }
+    if s.popup == .Find {
+        let old = s.finder.current
+        move_result(mut s, if input.delta > 0 { 1 } else { -1 })
+        return old != s.finder.current
+    }
+    if s.popup == .ConfirmLists {
+        let last = std.num.max(0, selection_counts(s.lists).0.to_i64() - list_view_size(s))
+        s.menu_scroll = std.num.clamp(s.menu_scroll + (if input.delta > 0 { 1 } else { -1 }), 0, last)
+    } else if is_menu(s.popup) {
+        let last = std.num.max(0, menu_entries(s).len().to_i64() - menu_max(s))
+        s.menu_scroll = std.num.clamp(s.menu_scroll + (if input.delta > 0 { 1 } else { -1 }), 0, last)
+        s.menu_choice = -1
+    } else if s.popup == .Order && s.expanded {
+        let count = s.store.orders[s.order].items.len().to_i64()
+        let maximum = max_items(s).to_i64()
+        s.item_scroll = std.num.clamp(s.item_scroll + (if input.delta > 0 { 1 } else { -1 }), 0, std.num.max(0, count - maximum))
+    } else if (s.popup is .Signature | .SnippetEditor) && contains(f.text_scroll, input.x, input.y) {
+        s.form.follow = false
+        s.form.top = std.num.clamp(s.form.top + input.delta, 0, f.text_extent)
+    } else if s.popup != .None { return false }
+    else if (s.page == .Calendar || side_editor(s)) && f.side > 8 && input.x < f.side {
+        let next = std.num.clamp(s.mini.scroll + input.delta, 0, calendar_list_extent(s))
+        if next == s.mini.scroll { return false }
+        s.mini.scroll = next
+    } else if contains(f.reference_view, input.x, input.y) {
+        let next = std.num.clamp(s.aid.scroll + input.delta, 0, f.reference_extent)
+        if next == s.aid.scroll { return false }
+        s.aid.scroll = next
+    } else if contains(f.text_scroll, input.x, input.y) {
+        s.form.follow = false
+        s.form.top = std.num.clamp(s.form.top + input.delta, 0, f.text_extent)
+    } else if s.page == .Edit && (!side_editor(s) || input.x >= calendar_width(s) - 8) { return false }
+    else if (s.page == .Calendar || side_editor(s)) && (s.period is .Day | .Week) {
+        s.reveal_day = .None
+        s.cal_scroll = std.num.clamp(s.cal_scroll + input.delta, 0, f.extent)
+    } else if s.page == .Mail {
+        let next = std.num.clamp(s.list_scroll + input.delta, 0, f.extent)
+        if s.list_scroll == next { return false }
+        s.list_scroll = next
+    } else {
+        let next = std.num.clamp(s.scroll + input.delta, 0, f.extent)
+        if thread_mode(s) { release_position(mut s.conversation.flow) }
+        if s.scroll == next { return false }
+        s.scroll = next
+    }
+    true
+}

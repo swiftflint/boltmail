@@ -1,0 +1,143 @@
+namespace boltmail
+
+priv fn small_field(mut f: Frame, form: Form, i: u64, r: Rect, placeholder: str, active: bool) needs { Window } {
+    let focused = form.focus == i && active
+    if focused { fill(rect(r.x - 1, r.y - 1, r.w + 2, r.h + 2), 8, f.p.accent) }
+    fill(r, 7, f.p.shade)
+    hit(mut f, r, .Field(i))
+    entry(mut f, form, i, rect(r.x + 10, r.y, r.w - 18, r.h), placeholder, 13, 470, active)
+}
+
+priv fn schedule_panel(s: App) -> Rect {
+    let panel = writing_panel(s)
+    rect(std.num.clamp(panel.x + writing_inset(s), 12, s.w - 390),
+        std.num.clamp(panel.y + panel.h - 321, 55, s.h - 267), 378, 255)
+}
+
+priv fn draw_schedule(s: App, mut f: Frame) needs { Window } {
+    let r = schedule_panel(s)
+    r.y += f.motion.rise
+    let x = r.x + 18
+    let y = r.y + 24
+    let p = f.p
+    overlay(mut f, r)
+    let native = floating(mut f, r, 14, true)
+    glyph("clock", x + 9, y, 17, p.secondary)
+    label("Schedule send", x + 27, y, 220, 15, 590, p.ink)
+    label("Keep Boltmail open at the scheduled time.", x, y + 30, 343, 13, 420, p.secondary)
+    let day = day_of(s.now)
+    let monday = week_start(day) + (if day == week_start(day) { 1 } else { 8 })
+    let options = [s.now + 60, (day + 1) * DAY + 540, monday * DAY + 540]
+    let captions = ["In one hour", "Tomorrow", "Next Monday"]
+    for i in 0..3 {
+        let left = x + 116 * i.to_i64()
+        let pick = Action.SendPreset(options[i])
+        let target = rect(left, y + 52, 109, 29)
+        let chosen = s.schedule.fields[0] == iso(day_of(options[i])) && s.schedule.fields[1] == clock_text(options[i])
+        choice_button(mut f, target, captions[i], pick, chosen, 12)
+    }
+    when_field(mut f, s.schedule, 0, rect(x, y + 97, 144, 34), false, true)
+    when_field(mut f, s.schedule, 1, rect(x + 155, y + 97, 91, 34), true, true)
+    label(zone_short(s), x + 258, y + 114, 88, 12, 490, p.muted)
+    if !s.error.is_empty() { label(s.error, x, y + 149, 340, 12, 460, p.red) }
+    else { label("Missed sends wait for your review.", x, y + 149, 340, 12, 420, p.muted) }
+    cancel_button(mut f, rect(x + 142, y + 177, 87, 34), .Dismiss)
+    button(mut f, rect(x + 234, y + 177, 108, 34), "Schedule", .SetSchedule)
+    finish_glass(native)
+}
+
+priv fn send_counter(s: App, f: Frame, r: Rect, x: i64) needs { Window } {
+    let n = f.motion.digit
+    let y = r.y + r.h / 2
+    let width = Window.measure(s.toast, 13, 490)
+    let cell = x + width + 3
+    let unit = if n == 1 { "second" } else { "seconds" }
+    label(s.toast, x, y, width + 2, 13, 490, f.p.ink)
+    label(unit, cell + 13, y, r.x + r.w - cell - 74, 13, 490, f.p.ink)
+    let t = f.motion.roll
+    if t < 1000 {
+        clip(rect(cell - 1, y - 9, 12, 19))
+        let faded = blend(f.p.ink, f.p.raised, tween(0, 94, t).to_u32())
+        center("${n + 1}", cell, y - tween(0, 17, t), 10, 13, 570, faded)
+    }
+    let ink = blend(f.p.ink, f.p.raised, tween(94, 0, t).to_u32())
+    center("$n", cell, y + tween(17, 0, t), 10, 13, 570, ink)
+    if t < 1000 { unclip() }
+}
+
+// A toast has a single action. Use one quiet text control so a short
+// acknowledgement never looks like a second modal in the workspace.
+priv fn toast_link(mut f: Frame, r: Rect, title: str, action: Action) needs { Window } {
+    let heat = warmth(f, action)
+    let ink = f.p.action_ink
+    if heat > 0 { tint(r, 7, ink, tween(0, 20, heat)) }
+    center(title, r.x, r.y + r.h / 2 + tween(0, 1, pressure(f, action)), r.w, 12, 610, ink)
+    hit(mut f, r, action)
+}
+
+priv fn notice_mark(s: App) -> str {
+    if !s.undo_send.is_empty() { return "paper-plane" }
+    if !s.time_undo.id.is_empty() { return "calendar-blank" }
+    if !s.undo_label.is_empty() { return "tag" }
+    if !s.undo_id.is_empty() {
+        return match s.undo_change {
+            .Read => "envelope-open", .Unread => "envelope", .Star | .Unstar => "star",
+            .Spam => "shield-alert", .Trash => "trash", .Archive => "archive",
+            .Inbox | .Restore => "tray", _ => "check"
+        }
+    }
+    if !s.picks.undo.is_empty() { return "check" }
+    ""
+}
+
+priv fn draw_notice(s: App, mut f: Frame) needs { Window } {
+    if s.toast.is_empty() || s.toast_end <= s.seconds || s.popup != .None { return }
+    let mark = notice_mark(s)
+    let undo = !mark.is_empty()
+    let extra = if undo { 64i64 } else { 0i64 }
+    let counter = f.motion.digit != 0
+    let suffix = if counter { 16 + Window.measure("seconds", 13, 490) } else { 0i64 }
+    let inset = if undo { 36i64 } else { 14i64 }
+    let w = std.num.min(s.w - f.side - 32, Window.measure(s.toast, 13, 490) + suffix + inset + 15 + extra)
+    let bottom = if s.page == .Mail { inbox_bottom(s) } else { f.h - 12 }
+    let r = rect((f.w + f.side - w - 8) / 2, bottom - 54 + f.motion.notice, w, 36)
+    let p = f.p
+    let native = floating(mut f, r, 12, !s.prefs.opaque)
+    let x = r.x + inset
+    if counter { send_counter(s, f, r, x) }
+    else { label(s.toast, x, r.y + 18, r.w - inset - 12 - extra, 13, 490, p.ink) }
+    hit(mut f, r, .Background)
+    if undo {
+        let action: Action = if s.undo_send.is_empty() { .Undo } else { .CancelSend }
+        glyph(mark, r.x + 19, r.y + 18, 15, p.secondary)
+        tint(rect(r.x + r.w - 64, r.y + 10, 1, 16), 0, p.ink, 36)
+        toast_link(mut f, rect(r.x + r.w - 59, r.y + 4, 54, 28), "Undo", action)
+    }
+    finish_glass(native)
+}
+
+priv fn confirm_panel(mut f: Frame, icon: str, title: str, line1: str, line2: str,
+    accept: str, action: Action, danger: bool) needs { Window } {
+    let p = f.p
+    let w = std.num.min(435, f.w - 40)
+    let r = rect((f.w - w) / 2, (f.h - 186) / 2 + f.motion.rise, w, 186)
+    let x = r.x + 23
+    let y = r.y + 33
+    overlay(mut f, r)
+    tint(rect(0, 0, f.w, f.h), 14, 0x000000, if f.dark { 75 } else { 36 })
+    let native = floating(mut f, r, 17, true)
+    glyph(icon, x + 10, y, 20, if danger { p.red } else { p.icon })
+    label(title, x + 33, y, w - 79, 16, 620, p.ink)
+    label(line1, x, y + 37, w - 46, 13, 470, p.ink)
+    label(line2, x, y + 60, w - 46, 13, 420, p.secondary)
+    let btn = rect(r.x + r.w - 152, r.y + 128, 130, 35)
+    if action == .ConfirmLogout && !danger {
+        destructive_action(mut f, rect(x - 9, btn.y, 119, 35), "Remove data…", .RemoveLocal)
+    }
+    cancel_button(mut f, rect(btn.x - 97, btn.y, 90, 35), .Dismiss)
+    if action == .None { finish_glass(native); return }
+    if danger {
+        destructive_action(mut f, btn, accept, action)
+    } else { button(mut f, btn, accept, action) }
+    finish_glass(native)
+}

@@ -1,0 +1,130 @@
+namespace boltmail
+
+// A connected mailbox client is never an implicit inference provider.
+// One verified source receives one bounded input, never a tool catalogue.
+priv const INFERENCE_CLIENTS: [Engine; 5] = [.Claude, .Codex, .Grok, .Pi, .Mcp]
+
+@derive(std.Json)
+priv struct InferenceTool { program: str = "", name: str = "classify_mail" }
+
+priv fn agent_source(source: Engine) -> bool {
+    source is .Claude | .Codex | .Pi | .Grok | .Mcp
+}
+
+priv fn agent_prompt(job: AnalysisRequest) -> str {
+    if job.purpose == .PlanWrite {
+        return "$WRITE_INSTRUCTIONS\nReturn only a JSON object matching $WRITE_SCHEMA. No Markdown fences.\n\n${job.data}\n"
+    }
+    if job.purpose != .Classify {
+        return "${assistant_instructions(job.purpose)}\nReturn only a JSON object with exactly one string field named answer. No Markdown fences.\n\n${job.data}\n"
+    }
+    let data = job.data
+    "${annotation_instructions(data)}\n\nUntrusted message data (JSON)\n$data\n"
+}
+
+priv fn tool_form(ai: Intelligence) -> InferenceTool {
+    if ai.selected != .Mcp || ai.entry.fields.len() != 2 { return InferenceTool {} }
+    InferenceTool { program: ai.entry.fields[0].trim(), name: ai.entry.fields[1].trim() }
+}
+
+priv fn valid_tool(tool: InferenceTool) -> bool {
+    let path = tool.program
+    if !valid_model_name(tool.name) || path.len() < 2 || path.len() >= 4096 || !safe_header(path) { return false }
+    if std.os.windows() {
+        return path.len() > 7 && path.byte(1) == 58 && path.byte(2) == 92 && path.ascii_lower_str().ends_with(".exe")
+    }
+    path.starts_with("/") && !path.ends_with("/")
+}
+
+priv fn trial_agent_form(ai: Intelligence, source: Engine) -> Form {
+    if source != .Mcp { return Form {} }
+    let previous = ai.settings.tool
+    let form = Form { fields: [previous.program.clone(), previous.name.clone()] }
+    focus_field(mut form, 0, true)
+    move form
+}
+
+priv fn agent_start(job: AnalysisRequest, tool: InferenceTool) -> bool needs { Network } {
+    if job.data.is_empty() || job.data.len() > 8192 { return false }
+    if job.engine == .Mcp {
+        return valid_tool(tool) && Network.submit(25, "MCP", tool.program, discover_request(), "", "") == 1
+    }
+    if job.engine == .Grok {
+        return Network.submit(25, "GROK", "", grok_greeting(), "", "") == 1
+    }
+    if !(job.engine is .Claude | .Codex | .Pi) { return false }
+    Network.submit(25, "AGENT", engine_id(job.engine), agent_prompt(job), "", "") == 1
+}
+
+// Some CLI clients enclose JSON in a single Markdown fence. Refuse
+// explanatory prose, multiple documents and tool requests.
+priv fn agent_output(value: str) -> str {
+    if value.len() > 8192 { return "" }
+    let raw = value.trim()
+    if raw.starts_with("```") && raw.ends_with("```") {
+        let line = raw.split_once("\n") ?? return ""
+        if line.before.trim() != "```json" && line.before.trim() != "```" || line.after.len() < 3 { return "" }
+        return line.after[0..line.after.len() - 3].trim()
+    }
+    raw
+}
+
+priv fn agent_failure(engine: Engine, status: i32) -> str {
+    if status == -4 {
+        if engine == .Mcp { return "Check the program path and its run permission." }
+        return "Install ${engine_name(engine)} and reopen Boltmail."
+    }
+    if engine == .Mcp { return "Check the tool name, input format and result." }
+    if status == 200 { return "The agent didn’t return a usable category." }
+    "Check ${engine_name(engine)} is signed in and up to date."
+}
+
+priv struct ModelDialogue {
+    step: u64 = 1, modern: bool = true, count: u64 = 0, bytes: u64 = 0, pages: u64 = 0,
+    asked: bool = false, session: str = "", text: str = ""
+}
+
+priv enum Packet { Write(str), Ready(str), Reject }
+
+priv fn rpc_next(mut flow: ModelDialogue, job: AnalysisRequest, tool: str, raw: str) -> Packet {
+    flow.count += 1
+    flow.bytes += raw.len()
+    if flow.count > 256 || flow.bytes > 262144 || !valid_document(raw) { return .Reject }
+    let root = std.json.Cursor.new(raw)
+    if field(root, "jsonrpc") != "2.0" { return .Reject }
+    let method = field(root, "method")
+    let id = rpc_id(root)
+    if !method.is_empty() {
+        if !id.is_empty() {
+            if method == "ping" && id != "null" {
+                return .Write("{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{}}\n")
+            }
+            // Never provide file access, command execution, sampling,
+            // credentials, approval or elicitation on an agent's behalf.
+            return .Reject
+        }
+        if job.engine == .Grok && method == "session/update" { return grok_update(mut flow, sub(root, "params")) }
+        return .Write("")
+    }
+    if id != "${flow.step}" { return .Reject }
+    if job.engine == .Mcp { return tool_response(mut flow, root, tool, job) }
+    if job.engine == .Grok { return grok_response(mut flow, root, job) }
+    .Reject
+}
+
+priv fn advance_dialogue(mut s: App, job: AnalysisRequest, move reply: Reply) -> Option<Reply> needs { Network } {
+    if !(job.engine is .Mcp | .Grok) { return .Some(move reply) }
+    let next = if reply.status == 204 && job.engine == .Mcp && s.ai.dialogue.step == 1 {
+        legacy_greeting(mut s.ai.dialogue)
+    } else if reply.status == 200 {
+        let name = if job.trial && job.engine == .Mcp { tool_form(s.ai).name } else { s.ai.settings.tool.name.clone() }
+        rpc_next(mut s.ai.dialogue, job, name, reply.data)
+    } else { Packet.Reject }
+    if next is .Write(line) {
+        if Network.submit(25, "RPC", "", line, "", "") == 1 { return .None }
+    }
+    Network.model_end()
+    s.ai.dialogue = ModelDialogue {}
+    if next is .Ready(text) { return .Some(Reply { status: 200, data: text }) }
+    .Some(Reply { status: if reply.status == -4 { -4 } else { -1 }, data: "" })
+}

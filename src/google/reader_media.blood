@@ -1,0 +1,257 @@
+namespace boltmail
+
+// This state lives outside Reader so the window can retire work even after
+// navigation has dropped the previous message, approval and layout.
+priv struct ReaderMedia {
+    generation: u64 = 0, owner: str = "", from_reader: bool = false, busy: bool = false, discard: bool = false,
+    awaiting: bool = false, external: bool = false, slot: u64 = 0, pixels: u64 = 0
+}
+
+@derive(Copy)
+priv struct ImageSize { width: i64 = 0, height: i64 = 0, requested: bool = false, reuse: u64 = 0 }
+
+priv fn picture_slot(sizes: Vec<ImageSize>, index: u64) -> i32 {
+    if index < sizes.len() && sizes[index].reuse > 0 { return (sizes[index].reuse - 1).to_i32() }
+    index.to_i32()
+}
+
+// Several cards in a digest often share reaction icons and avatars. A single
+// surface can serve all their links without reporting extra remote loads.
+priv fn shared_image(m: Mail, sizes: Vec<ImageSize>, index: u64) -> Option<ImageSize> {
+    let pic = m.pictures[index]
+    if pic.source.is_empty() || pic.source.len() > 8192 { return .None }
+    for i in 0..index {
+        if !sizes[i].requested || sizes[i].width <= 0 { continue }
+        let other = m.pictures[i]
+        if pic.round != other.round || pic.portrait.is_empty() != other.portrait.is_empty() ||
+            pic.source != other.source || pic.part != other.part { continue }
+        let copy = sizes[i]
+        copy.reuse = i + 1
+        return .Some(copy)
+    }
+    .None
+}
+
+priv fn media_source(s: App) -> Option<u64> {
+    let i = visible_message(s)?
+    if reader_visible(s) {
+        if !selected_open(s.conversation) { return .None }
+        return .Some(i)
+    }
+    let simple = if s.sheet.open { s.sheet.prior_aid.simple } else { s.aid.simple }
+    if simple || s.store.mail[i].paper.is_empty() { return .None }
+    .Some(i)
+}
+
+priv fn reflow_images(mut s: App) {
+    s.reader.layout.reflow = true
+    s.aid.article.reflow = true
+    s.sheet.prior_aid.article.reflow = true
+}
+
+priv fn current_image(s: App, job: Job) -> bool {
+    let source = media_source(s) ?? return false
+    s.media.owner == job.id && s.store.mail[source].id == job.id &&
+        s.reader.media_id == job.generation && s.media.generation == job.generation &&
+        job.page < s.reader.images.len() && s.media.slot == job.page && s.media.awaiting
+}
+
+priv fn clear_media(mut s: App) needs { Network } {
+    if s.media.busy && !s.media.discard {
+        Network.media_cancel()
+        s.media.discard = true
+    }
+    Network.picture_clear()
+    s.media.owner = ""
+    s.media.from_reader = false
+    s.media.external = false
+    s.media.awaiting = false
+    s.media.pixels = 0
+    s.reader.images.clear()
+    s.reader.media_id = 0
+    s.reader.remote = false
+    reflow_images(mut s)
+    s.sync.background.retain { job => job.task != .InlineImage }
+}
+
+priv fn missing_image(mut s: App, job: Job) {
+    if !current_image(s, job) { return }
+    s.media.awaiting = false
+    s.reader.images[job.page].width = -1
+    reflow_images(mut s)
+}
+
+priv fn decode_inline(data: [u8]) -> bool needs { Network } {
+    if data.len() > 2796204 { return false }
+    let bytes = unbase64(data) ?? return false
+    Network.submit(20, "DECODE", "", bytes, "", "") == 1
+}
+
+priv fn receive_image(mut s: App, job: Job, root: std.json.Cursor) needs { Network } {
+    if !current_image(s, job) { return }
+    let source = media_source(s) ?? return
+    let encoded = sub(root, "data")
+    let raw = encoded.as_str_raw() ?? return missing_image(mut s, job)
+    if raw.len() > 2796204 || !decode_inline(raw) { missing_image(mut s, job); return }
+    // Reuse small Gmail parts under the same eviction budget as the body.
+    // Remote-host bytes are never retained after this reader closes.
+    if raw.len() <= 131072 && job.page < s.store.mail[source].pictures.len() {
+        let part = s.store.mail[source].pictures[job.page].part
+        if part > 0 && part <= s.store.mail[source].attachments.len() {
+            s.store.mail[source].attachments[part - 1].data = field(root, "data")
+        }
+    }
+    s.media.awaiting = false
+    s.media.busy = true
+}
+
+priv fn image_request(m: Mail, index: u64, generation: u64) -> Option<Job> {
+    if !valid_id(m.id) || index >= m.pictures.len() { return .None }
+    let part = m.pictures[index].part
+    if part == 0 || part > m.attachments.len() { return .None }
+    let a = m.attachments[part - 1]
+    if !a.data.is_empty() || !photo_mime(a.mime) || a.size > 2097152 || a.id.is_empty() || a.id.len() > 2048 || !safe_header(a.id) { return .None }
+    let url = "$GMAIL/messages/${encode(m.id)}/attachments/${encode(a.id)}?fields=size%2Cdata"
+    .Some(Job { task: .InlineImage, request: Request { url }, background: true,
+        id: m.id.clone(), page: index, generation })
+}
+
+priv fn start_picture(m: Mail, index: u64, remote: bool) -> bool needs { Network } {
+    let pic = m.pictures[index]
+    if pic.part > 0 && pic.part <= m.attachments.len() {
+        return decode_inline(m.attachments[pic.part - 1].data)
+    }
+    if pic.source.starts_with("data:image/") {
+        let start = (pic.source.find(";base64,") ?? return false) + 8
+        let bytes = std.enc.base64_decode_vec(pic.source[start..pic.source.len()], .Standard) ?? return false
+        return Network.submit(20, "DECODE", "", bytes, "", "") == 1
+    }
+    remote && https_host(pic.source).is_some() && Network.submit(19, "GET", pic.source, "", "", "") == 1
+}
+
+priv fn has_external_images(m: Mail) -> bool {
+    for pic in m.pictures { if pic.icon.is_empty() && pic.source.starts_with("https://") { return true } }
+    false
+}
+
+priv fn displayed_remote(reader: Reader, m: Mail) -> bool {
+    if !folded_reply(reader.reply) { return has_external_images(m) }
+    for pic in m.pictures {
+        if pic.icon.is_empty() && pic.source.starts_with("https://") && !folded_image(reader, m, pic.at) { return true }
+    }
+    false
+}
+
+// A manual exception lasts only for this reader. Re-evaluate the automatic
+// path on every media step in case a late model decision flags the message.
+priv fn remote_allowed(s: App, m: Mail) -> bool {
+    let source = media_source(s) ?? return false
+    if s.sample || s.demo_only || !m.loaded || s.store.mail[source].id != m.id { return false }
+    // Restoring an editor alone must never initiate remote tracking.
+    if s.page != .Reader && (!s.media.from_reader || s.media.owner != m.id || s.reader.media_id != s.media.generation) { return false }
+    if s.reader.remote { return true }
+    if !s.prefs.remote_images || !can_read_part(m) || m.auth_failed || m.misleading_link ||
+        source >= s.insights.len() { return false }
+    let info = s.insights[source]
+    info.group != .Review && info.risk == 0
+}
+
+priv const READER_PIXELS: u64 = 1572864
+
+priv fn image_weight(pic: MailPicture) -> u64 {
+    if !pic.icon.is_empty() { return 0 }
+    if !pic.portrait.is_empty() || pic.width > 0 && pic.width <= 128 { return 1 }
+    if pic.height > pic.width && pic.width >= 300 { return 12 }
+    if pic.width >= 320 || pic.height >= 240 { return 6 }
+    3
+}
+
+// Share the fixed surface budget. A single high-DPI banner must never
+// consume the space needed by all subsequent panels of a newsletter.
+priv fn image_share(s: App, m: Mail, index: u64, remote: bool) -> i32 {
+    let own = image_weight(m.pictures[index])
+    let total = own
+    for i in index + 1..std.num.min(m.pictures.len(), MAX_PICTURES) {
+        let p = m.pictures[i]
+        if remote || !p.source.starts_with("https://") { total += image_weight(p) }
+    }
+    if total == 0 || s.media.pixels >= READER_PIXELS { return 0 }
+    ((READER_PIXELS - s.media.pixels) * own / total).to_i32()
+}
+
+priv fn media_step(mut s: App) -> bool needs { Network } {
+    let source = media_source(s) ?? s.store.mail.len()
+    let showing = source < s.store.mail.len() && !onboarding(s) &&
+        s.store.mail[source].loaded && !s.store.mail[source].pictures.is_empty()
+    if !s.media.owner.is_empty() && (!showing || s.reader.media_id != s.media.generation ||
+        s.media.owner != s.store.mail[source].id) { clear_media(mut s) }
+    let allow_remote = showing && remote_allowed(s, s.store.mail[source])
+    let revoked = s.media.external && !allow_remote
+    if revoked { clear_media(mut s) }
+    let redraw = revoked
+    if s.media.busy {
+        if Network.media_status() == 0 { return redraw }
+        let index = s.media.slot
+        let use = !s.media.discard && showing && index < s.reader.images.len()
+        let face = use && index < s.store.mail[source].pictures.len() &&
+            (s.store.mail[source].pictures[index].round || !s.store.mail[source].pictures[index].portrait.is_empty())
+        let dimensions = Network.picture_finish(if use { index.to_i32() } else { -1 }, if face { 1 } else { 0 })
+        if use {
+            let w = dimensions >> 32
+            let h = dimensions & 4294967295
+            s.reader.images[index] = ImageSize { width: if w == 0 { -1i64 } else { w.to_i64() },
+                height: h.to_i64(), requested: true }
+            s.media.pixels += w * h
+            reflow_images(mut s)
+            redraw = true
+        }
+        s.media.discard = false
+        s.media.busy = false
+    }
+    if !showing || s.media.awaiting { return redraw }
+    let m = s.store.mail[source]
+    if s.media.owner.is_empty() {
+        s.media.generation += 1
+        s.reader.media_id = s.media.generation
+        s.media.owner = m.id.clone()
+        s.media.from_reader = s.page == .Reader
+        for _ in 0..std.num.min(m.pictures.len(), MAX_PICTURES) { s.reader.images.push(ImageSize {}) }
+    }
+    for i in 0..s.reader.images.len() {
+        if s.reader.images[i].requested || !m.pictures[i].icon.is_empty() { continue }
+        if !allow_remote && m.pictures[i].source.starts_with("https://") { continue }
+        if reader_visible(s) && folded_image(s.reader, m, m.pictures[i].at) { continue }
+        if shared_image(m, s.reader.images, i) is .Some(copy) {
+            s.reader.images[i] = copy
+            reflow_images(mut s)
+            redraw = true
+            continue
+        }
+        s.reader.images[i].requested = true
+        if m.pictures[i].width >= 280 && m.pictures[i].height >= 48 {
+            reflow_images(mut s)
+            redraw = true
+        }
+        s.media.slot = i
+        let budget = image_share(s, m, i, allow_remote)
+        if budget > 0 {
+            Network.picture_budget(budget)
+            if !s.sample && !s.sync.paused {
+                if image_request(m, i, s.media.generation) is .Some(job) {
+                    s.media.awaiting = true
+                    s.sync.background.insert(0, move job) ?? break
+                    break
+                }
+            }
+            if start_picture(m, i, allow_remote) {
+                if m.pictures[i].source.starts_with("https://") { s.media.external = true }
+                s.media.busy = true
+                break
+            }
+        }
+        s.reader.images[i].width = -1
+        reflow_images(mut s)
+        redraw = true
+    }
+    redraw
+}

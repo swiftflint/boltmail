@@ -1,0 +1,369 @@
+namespace boltmail
+
+// This state lives only while an event is open. The editor keeps the source
+// strings, including the original HTML and the organizer's booking template.
+priv struct EventDescription { room: str = "", place: str = "", notes: str = "" }
+
+priv struct AppointmentRow {
+    mark: str, label: str, value: str = "", action: Action = .None, tip: str = "", nested: bool = false
+}
+
+priv struct AppointmentCard {
+    ready: bool = false, calendar: str = "", id: str = "", etag: str = "",
+    width: i64 = 0, height: i64 = 0, closed_height: i64 = 0, header: i64 = 0, footer: i64 = 0,
+    title: str = "", title_lines: Vec<TextLine> = [], room: str = "", link: str = "",
+    rows: Vec<AppointmentRow> = [], notes: str = "", note_lines: Vec<TextLine> = [],
+    scroll: i64 = 0, extent: i64 = 0, guests_open: bool = false, notes_open: bool = false,
+    answering: bool = false, reply: i64 = -1, editable: bool = false, invited: bool = false,
+    from_mail: bool = false, save_copy: bool = false, web: bool = false
+}
+
+priv fn open_appointment(mut s: App, index: u64, x: i64, y: i64) {
+    if index >= s.shown.len() { return }
+    s.event = index
+    s.menu_x = x
+    s.menu_y = y
+    s.appointment = AppointmentCard {}
+    s.popup = .Appointment
+}
+
+priv fn may_rsvp(e: Event, me: str, calendars: Vec<Calendar>) -> bool {
+    if calendar_index(calendars, e.calendar) is .Some(i) {
+        if !calendars[i].writable { return false }
+    }
+    !e.id.is_empty() && e.calendar != MAIL_CAL && !me.is_empty() && !e.organizer.eq_ignore_ascii_case(me) &&
+        !e.organizer.eq_ignore_ascii_case(e.calendar) &&
+        (e.response == "accepted" || e.response == "needsAction" || e.response == "tentative" || e.response == "declined")
+}
+
+// Only promote a recognizable meeting path on a known host. A reservation
+// page, meeting provider's home page, or nested URL is not a call.
+priv fn video_link(url: str) -> bool {
+    let host = https_host(url) ?? return false
+    let at = url.find_from("/", 8) ?? return false
+    let end = std.num.min(url.find_from("?", at) ?? url.len(), url.find_from("#", at) ?? url.len())
+    let path = url[at..end].clone().ascii_lower_str()
+    if path.contains("..") || path.contains("//") || path.contains("%2e") { return false }
+    if host == "meet.google.com" { return !canonical_meet(url).is_empty() }
+    if host == "app.cal.com" || host == "cal.com" { return path.starts_with("/video/") && path.len() > 7 }
+    if service_domain(host, "zoom.us") || service_domain(host, "zoom.com") {
+        return (path.starts_with("/j/") || path.starts_with("/s/") || path.starts_with("/my/")) && path.len() > 4
+    }
+    if host == "teams.microsoft.com" || host == "teams.live.com" {
+        return (path.starts_with("/l/meetup-join/") && path.len() > 15) ||
+            (path.starts_with("/meet/") && path.len() > 6)
+    }
+    if service_domain(host, "webex.com") { return path.starts_with("/meet/") && path.len() > 6 }
+    false
+}
+
+priv fn same_room_link(a: str, b: str) -> bool {
+    if a.is_empty() || b.is_empty() { return false }
+    if a == b { return true }
+    if a.starts_with(MEET_SITE) && b.starts_with(MEET_SITE) {
+        let room = canonical_meet(a)
+        return !room.is_empty() && canonical_meet(b) == room
+    }
+    false
+}
+
+// Plain-text links must start at a word boundary. In particular, never
+// extract an invite from a redirect target or a nested link in a query.
+priv fn note_room(text: str, content: Content) -> str {
+    if content.misleading_link { return "" }
+    let room = ""
+    for url in content.links {
+        if !video_link(url) { continue }
+        if !room.is_empty() && !same_room_link(room, url) { return "" }
+        room = url.clone()
+    }
+    let links: Vec<str> = []
+    let spans: Vec<MailSpan> = []
+    plain_links(text, mut links, mut spans)
+    for span in spans {
+        if span.link == 0 || span.link > links.len() { continue }
+        if span.start > 0 {
+            let b = text.byte(span.start - 1)
+            if b > 32 && b != 34 && b != 39 && b != 40 && b != 60 && b != 91 { continue }
+        }
+        let url = links[span.link - 1]
+        if !video_link(url) { continue }
+        if !room.is_empty() && !same_room_link(room, url) { return "" }
+        room = url.clone()
+    }
+    move room
+}
+
+priv fn event_description(e: Event, invitation: str) -> EventDescription {
+    let info = EventDescription { place: e.location.trim() }
+    if https_host(e.meet).is_some() { info.room = e.meet.clone() }
+    else if video_link(info.place) { info.room = info.place.clone() }
+    else if https_host(invitation).is_some() { info.room = invitation.clone() }
+    if same_room_link(info.place, info.room) { info.place = "" }
+    if e.notes.is_empty() { return move info }
+
+    let text = bounded(e.notes, 16384)
+    let content = Content {}
+    if text_match(text, "<a ") || text_match(text, "<br") || text_match(text, "<div") ||
+        text_match(text, "</p>") || text_match(text, "</span>") || text_match(text, "</b>") ||
+        text_match(text, "</strong>") || text_match(text, "</li>") || text_match(text, "</table>") {
+        read_html(text, mut content)
+        text = std.mem.replace(mut content.rich, "")
+    }
+    if info.room.is_empty() { info.room = note_room(text, content) }
+    // Suppress only rows already shown by the card, preserving actual notes.
+    let title = clean_line(e.title)
+    let notes = ""
+    for line in text.lines() {
+        let value = clean_line(line)
+        if value.is_empty() || value.eq_ignore_ascii_case(title) || same_room_link(value, info.room) { continue }
+        if (try value.split_once(":")) is .Ok(parts) {
+            let key = parts.before.trim().ascii_lower_str()
+            let detail = parts.after.trim()
+            if (key == "what" || key == "title" || key == "subject") && detail.eq_ignore_ascii_case(title) { continue }
+            if (key == "location" || key == "where") && (detail == info.place || same_room_link(detail, info.room)) { continue }
+            if (key == "join" || key == "video call" || key == "meeting link" || key == "join meeting") &&
+                same_room_link(detail, info.room) { continue }
+            if key == "organizer" && detail.eq_ignore_ascii_case(e.organizer) { continue }
+        }
+        if !info.room.is_empty() {
+            // A room may be a prefix of a different URL. Remove only an
+            // entire, standalone repetition, never part of a longer note.
+            if value.ends_with(info.room) && value.len() > info.room.len() {
+                let start = value.len() - info.room.len()
+                if value.byte(start - 1) == 32 { value = value[0..start].trim() }
+            }
+            let key = value.ascii_lower_str()
+            if key.is_empty() || key == "join the call" || key == "join meeting" || key == "join video call" ||
+                key == "google meet" || key == "join with google meet" { continue }
+        }
+        if !notes.is_empty() { notes.push("\n") }
+        notes.push(value)
+    }
+    info.notes = move notes
+    move info
+}
+
+priv fn appointment_date(e: Event, today: i64) -> (str, str) {
+    let first = day_of(e.start)
+    let last = day_of(e.end) - (if e.all_day { 1 } else { 0 })
+    let start = std.time.civil_from_days(first)
+    let end = std.time.civil_from_days(last)
+    let date = "${weekday(first)} ${start.day.to_i64()} ${std.time.month_long(start.month)}"
+    if last > first {
+        let a = if start.month == end.month { "${start.day.to_i64()}" }
+            else { "${start.day.to_i64()} ${std.time.month_short(start.month)}" }
+        date = "$a – ${end.day.to_i64()} ${std.time.month_short(end.month)}"
+    }
+    if start.year != end.year {
+        let a = "${start.day.to_i64()} ${std.time.month_short(start.month)} ’${two(start.year.to_i64() % 100)}"
+        let b = "${end.day.to_i64()} ${std.time.month_short(end.month)} ’${two(end.year.to_i64() % 100)}"
+        date = "$a – $b"
+    }
+    else if start.year != std.time.civil_from_days(today).year { date.push(" ${start.year}") }
+    let time = if e.all_day { "All day" } else { "${clock_text(e.start)} to ${clock_text(e.end)}" }
+    (date, time)
+}
+
+priv fn appointment_location(place: str) -> (str, str) {
+    for sep in [" · ", " — ", " | ", ", "] {
+        if (try place.split_once(sep)) is .Ok(parts) {
+            let first = parts.before.trim()
+            let detail = parts.after.trim()
+            if !first.is_empty() && !detail.is_empty() && detail.len() <= 30 { return (first, detail) }
+        }
+    }
+    (place.clone(), "")
+}
+
+priv fn appointment_reminder(e: Event, calendars: Vec<Calendar>) -> str {
+    if e.reminder == -2 { return "" }
+    let first = e.reminder
+    let count = 1 + e.additional_alerts.len()
+    if first == -1 {
+        let i = calendar_index(calendars, e.calendar) ?? return ""
+        let defaults = calendars[i].reminders
+        if defaults.is_empty() { return "" }
+        first = defaults[0]
+        count = defaults.len()
+    }
+    if first < 0 { return "" }
+    let title = alert_title(first)
+    if count > 1 { title.push("  +${count-1}") }
+    move title
+}
+
+priv fn event_file_detail(file: EventFile) -> str {
+    match file.mime {
+        "application/pdf" => "PDF",
+        "application/vnd.google-apps.document" => "Google Docs",
+        "application/vnd.google-apps.spreadsheet" => "Google Sheets",
+        "application/vnd.google-apps.presentation" => "Google Slides",
+        _ => if (https_host(file.url) ?? "") == "drive.google.com" { "Drive" } else { "" }
+    }
+}
+
+// Only draw file metadata already held by the linked, verified invitation.
+// No Drive scopes or extra message fetches on opening a calendar entry.
+priv fn invitation_source(s: App, event: Event, record: MailEvent) -> Option<u64> {
+    if record.uid.is_empty() || record.uid != event.uid || record.source.is_empty() ||
+        record.dismissed || record.suppressed || record.cancelled { return .None }
+    let i = find_mail(s.store.mail, record.source)?
+    let m = s.store.mail[i]
+    if !m.loaded || m.attachments.is_empty() || !mail_event_allowed(m, s.prefs) { return .None }
+    .Some(i)
+}
+
+priv fn invitation_files(mut card: AppointmentCard, e: Event, m: Mail) {
+    for i in 0..std.num.min(m.attachments.len(), 25u64) {
+        let file = m.attachments[i]
+        let title = clean_line(file.name)
+        if title.is_empty() || inline_part(m, i) || file.mime.starts_with("text/calendar") ||
+            title.ascii_lower_str().ends_with(".ics") { continue }
+        // Keep the Calendar destination when the email includes a copy.
+        let duplicate = for saved in e.files { if saved.title.eq_ignore_ascii_case(title) { break true } } else { false }
+        if duplicate { continue }
+        let value = if file.size == 0 { "" } else { file_size(file.size) }
+        let tip = if preview_kind(file) != .None { "Preview in email" } else { "View in email" }
+        card.rows.push(AppointmentRow { mark: "paperclip", label: bounded(title, 256), value, action: .InvitationFile(i), tip })
+    }
+}
+
+priv fn open_invitation_file(mut s: App, index: u64) {
+    if s.popup != .Appointment || s.event >= s.shown.len() { return }
+    let e = s.shown[s.event]
+    let i = email_event_index(s, e) ?? return
+    let row = invitation_source(s, e, s.store.invitations[i]) ?? return
+    if index >= s.store.mail[row].attachments.len() { return }
+    read_message(mut s, row)
+    if s.page == .Reader && s.current == row { show_file(mut s, index) }
+}
+
+priv fn rsvp_label(status: str) -> str {
+    match status {
+        "accepted" => "You’re going", "tentative" => "You might go",
+        "declined" => "You’re not going", _ => "Will you attend?"
+    }
+}
+
+// Calendar info in a read-only event should identify a human or a named
+// calendar without exposing an internal group identifier.
+priv fn appointment_source(calendars: Vec<Calendar>, e: Event) -> str {
+    if e.editable || e.calendar == MAIL_CAL { return "" }
+    if !e.organizer.is_empty() && e.organizer != e.calendar && !e.organizer.ends_with(".calendar.google.com") {
+        return e.organizer.clone()
+    }
+    if calendar_index(calendars, e.calendar) is .Some(i) {
+        let name = calendars[i].name
+        if name != e.calendar && !name.ends_with(".calendar.google.com") { return name.clone() }
+    }
+    ""
+}
+
+priv fn appointment_people(mut card: AppointmentCard, e: Event, me: str, calendars: Vec<Calendar>) {
+    let source = appointment_source(calendars, e)
+    let attendees = e.guests.split(",")
+    let visited: Set<str> = []
+    let rows: Vec<AppointmentRow> = []
+    let going = 0u64
+    let known = true
+    for i in 0..attendees.len() {
+        let email = attendees[i].trim()
+        if email.is_empty() || email.eq_ignore_ascii_case(me) || email.ends_with(".calendar.google.com") { continue }
+        let key = email.ascii_lower_str()
+        if visited.contains(key) { continue }
+        visited.insert(move key)
+        let role = ""
+        let name = email.clone()
+        if i < e.guest_info.len() {
+            let item = e.guest_info[i]
+            if item.resource { continue }
+            if !item.name.is_empty() { name = item.name.clone() }
+            role = match item.status {
+                "accepted" => "Going", "declined" => "Declined", "tentative" => "Maybe",
+                "needsAction" => "Pending", _ => ""
+            }
+        }
+        if role == "Going" { going += 1 }
+        if role.is_empty() { known = false }
+        if e.organizer.eq_ignore_ascii_case(email) { role = "Organizer" }
+        rows.push(AppointmentRow { mark: "user", label: name, value: role, tip: email, nested: true })
+    }
+    if rows.is_empty() {
+        if !source.is_empty() && !source.eq_ignore_ascii_case(me) {
+            let personal = source == e.organizer
+            card.rows.push(AppointmentRow { mark: if personal { "user" } else { "calendar-blank" },
+                label: source, value: if personal { "Organizer" } else { "" } })
+        }
+        return
+    }
+    let count = rows.len()
+    let extra_host = !source.is_empty() && source == e.organizer && !source.eq_ignore_ascii_case(me) &&
+        !visited.contains(source.ascii_lower_str())
+    if count == 1 && !extra_host && !e.guests_omitted {
+        let person = rows.remove(0) ?? return
+        person.nested = false
+        card.rows.push(move person)
+        return
+    }
+    let label = if count == 1 { "1 guest" } else { "$count guests" }
+    let value = if known { "$going going" } else { "" }
+    if e.guests_omitted { label = "Guests"; value = "Partial list" }
+    card.rows.push(AppointmentRow { mark: "users", label, value, action: .EventGuests,
+        tip: if card.guests_open { "Hide guest list" } else { "Show guest list" } })
+    if !card.guests_open { return }
+    if extra_host {
+        card.rows.push(AppointmentRow { mark: "user", label: source, value: "Organizer", nested: true })
+    }
+    for row in move rows { card.rows.push(move row) }
+}
+
+priv fn change_appointment(mut s: App, action: Action) {
+    if s.popup != .Appointment || s.event >= s.shown.len() { return }
+    let event = s.shown[s.event]
+    match action {
+        .EventGuests => {
+            s.appointment.guests_open = !s.appointment.guests_open
+            s.appointment.ready = false
+        },
+        .EventNotes => {
+            s.appointment.notes_open = !s.appointment.notes_open
+            s.appointment.ready = false
+        },
+        .EventReplies => {
+            if !may_rsvp(event, s.store.account, s.store.calendars) { return }
+            s.appointment.answering = !s.appointment.answering
+            s.appointment.reply = -1
+        },
+        .InvitationFile(i) => open_invitation_file(mut s, i),
+        .OpenEventFile(i) => {
+            if i < event.files.len() { set_link(mut s, event.files[i].url.clone()) }
+        },
+        .EventLocation => {
+            let url = s.appointment.link.clone()
+            if !url.is_empty() { set_link(mut s, url) }
+        },
+        _ => {}
+    }
+}
+
+priv fn scroll_appointment(mut card: AppointmentCard, delta: i64) -> bool {
+    let old = card.scroll
+    card.scroll = std.num.clamp(old + delta, 0, card.extent)
+    old != card.scroll
+}
+
+priv fn appointment_key(mut card: AppointmentCard, key: i64) -> Action {
+    if card.answering {
+        if key == 27 { return .EventReplies }
+        if key == DOWN { card.reply = (card.reply + 1) % 3 }
+        if key == UP { card.reply = if card.reply <= 0 { 2 } else { card.reply - 1 } }
+        if key == 13 && card.reply >= 0 { return .Rsvp(card.reply.to_u64()) }
+    } else {
+        if key == 13 && card.invited { return .EventReplies }
+        if key == DOWN || key == UP { let _ = scroll_appointment(mut card, if key == DOWN { 34 } else { -34 }) }
+        if key == HOME { card.scroll = 0 }
+        if key == END { card.scroll = card.extent }
+    }
+    .None
+}

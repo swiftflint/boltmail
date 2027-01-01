@@ -1,0 +1,27 @@
+namespace boltmail
+
+priv fn draw_event_alert(s: App, mut f: Frame) needs { Window } {
+    if s.alerts.ready.is_empty() || s.popup != .None || s.grid.mode != .Idle || s.saving { return }
+    let i = alert_index(s.store, s.alerts.ready[0], s.now) ?? return
+    let e = s.store.events[i]
+    let p = f.p
+    let r = rect(window_width(s) - 320, 54, 304, 56)
+    let x = r.x + 24
+    let y = r.y
+    let native = floating(mut f, r, 13, s.toast_end <= s.seconds && !s.prefs.opaque)
+    hit(mut f, r, .ViewAlert)
+    let n = s.alerts.ready.len()
+    box(r.x + 12, y + 12, 4, 32, 2, event_color(f, e.color))
+    tool(mut f, r.x + r.w - 19, y + 17, "x", "Dismiss reminder", .DismissAlert, p.icon)
+    let title = if n > 1 { "1/$n  ·  ${e.title}" } else { e.title.clone() }
+    label(title, x, y + 18, r.w - 62, 13, 610, p.ink)
+    let detail = if day_of(e.start) != day_of(s.now) { "${date_short(day_of(e.start))} · ${time_range(e)}" }
+        else if e.all_day { "Today · All day" } else if e.start == s.now { "Starting now" }
+        else if e.start < s.now { "In progress · ${time_range(e)}" }
+        else if e.start - s.now < 60 { "In ${e.start - s.now} min · ${clock_text(e.start)}" }
+        else { time_range(e) }
+    let can_defer = e.end > s.now + 5 && s.alerts.deferred.len() < 32
+    label(detail, x, y + 37, if can_defer { 167 } else { 264 }, 12, 460, p.secondary)
+    if can_defer { toast_link(mut f, rect(r.x + 201, y + 26, 96, 25), "Snooze 5 min", .DeferAlert) }
+    finish_glass(native)
+}

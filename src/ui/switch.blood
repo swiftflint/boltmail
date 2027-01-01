@@ -1,0 +1,25 @@
+namespace boltmail
+
+// All switches share one 38 × 22 pt pill. The round thumb stretches toward
+// its destination while pressed.
+priv const SWITCH_WIDTH: i64 = 38
+priv const SWITCH_RADIUS: i64 = 11
+
+priv fn switch_bounds(x: i64, cy: i64) -> Rect {
+    rect(x, cy - 11, SWITCH_WIDTH, 22)
+}
+
+priv fn small_toggle(mut f: Frame, x: i64, cy: i64, on: bool, action: Action) needs { Window } {
+    let t = switch_position(mut f.motion, action, on)
+    let press = pressure(f, action)
+    let heat = warmth(f, action)
+    let r = switch_bounds(x, cy)
+    let off = if f.dark { 0x4b5161u32 } else { 0xb9bfca }
+    let track = hover_color(off, f.p.button, t)
+    fill(r, SWITCH_RADIUS, hover_color(track, blend(track, 0xffffff, 9), heat))
+    let w = 16 + tween(0, 3, press)
+    let left = x + 3 + tween(0, r.w - w - 6, t)
+    tint(rect(left, r.y + 4, w, 16), 8, 0, 34)
+    fill(rect(left, r.y + 3, w, 16), 8, hover_color(0xffffff, f.p.on_button, t))
+    hit(mut f, rect(x - 3, cy - 14, SWITCH_WIDTH + 6, 28), action)
+}

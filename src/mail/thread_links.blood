@@ -1,0 +1,426 @@
+namespace boltmail
+
+// These are local join keys, never addresses or Gmail IDs for a request.
+// Keeping them in the encrypted index avoids reading every header on launch.
+@derive(Copy, Eq, std.Json)
+priv struct ThreadKey {
+    ready: bool = false, millis: u16 = 0, native: u64 = 0, message: u64 = 0, parent: u64 = 0, root: u64 = 0,
+    topic: u64 = 0, relay: bool = false, response: bool = false
+}
+
+// Most bulk messages have a Gmail conversation ID but no eligible reply
+// references. Keep those rows at 16 bytes of thread state. A row reuses
+// its one-based detail slot across metadata refreshes and body downloads.
+// The encrypted format continues to use the original ThreadKey.
+@derive(Copy)
+priv struct ThreadStamp {
+    native: u64 = 0, detail: u32 = 0, millis: u16 = 0, ready: bool = false, hints: u8 = 0
+}
+
+@derive(Copy)
+priv struct ThreadRefs {
+    message: u64 = 0, parent: u64 = 0, root: u64 = 0, topic: u64 = 0
+}
+
+// A standalone direct email often has only a Message-ID. Store that key
+// alone until a refresh supplies a topic or explicit reply references.
+// Once upgraded the row always reuses its full slot.
+priv const THREAD_ID_ONLY: u8 = 4
+priv struct ThreadReferences {
+    ids: Vec<u64> = [], full: Vec<ThreadRefs> = []
+}
+
+priv fn thread_stamp(mut extras: ThreadReferences, key: ThreadKey, prior: ThreadStamp) -> ThreadStamp {
+    let at = prior.detail
+    let small = prior.hints & THREAD_ID_ONLY != 0
+    let hints = (if key.relay { 1u8 } else { 0u8 }) | (if key.response { 2u8 } else { 0u8 })
+    if (at == 0 || small) && key.parent == 0 && key.root == 0 && key.topic == 0 {
+        if at > 0 { extras.ids[at.to_u64()-1] = key.message }
+        else if key.message != 0 {
+            extras.ids.push(key.message)
+            at = extras.ids.len().to_u32()
+        }
+        if at > 0 { hints |= THREAD_ID_ONLY }
+    } else {
+        let details = ThreadRefs { message: key.message, parent: key.parent, root: key.root, topic: key.topic }
+        if at == 0 || small {
+            extras.full.push(details)
+            at = extras.full.len().to_u32()
+        } else { extras.full[at.to_u64()-1] = details }
+    }
+    ThreadStamp { native: key.native, detail: at, millis: key.millis, ready: key.ready, hints }
+}
+
+priv fn stored_refs(extras: ThreadReferences, stamp: ThreadStamp) -> ThreadRefs {
+    if stamp.detail == 0 { return ThreadRefs {} }
+    let i = stamp.detail.to_u64() - 1
+    if stamp.hints & THREAD_ID_ONLY != 0 { return ThreadRefs { message: extras.ids[i] } }
+    extras.full[i]
+}
+
+priv fn thread_restore(extras: ThreadReferences, stamp: ThreadStamp) -> ThreadKey {
+    let refs = stored_refs(extras, stamp)
+    ThreadKey { native: stamp.native, millis: stamp.millis, ready: stamp.ready,
+        relay: stamp.hints & 1 != 0, response: stamp.hints & 2 != 0,
+        message: refs.message, parent: refs.parent, root: refs.root, topic: refs.topic }
+}
+
+priv fn replace_thread_key(mut lib: Library, i: u64, key: ThreadKey) {
+    let stamp = thread_stamp(mut lib.thread_refs, key, lib.entries[i].links)
+    lib.entries[i].links = stamp
+}
+
+priv fn thread_hash(value: str) -> u64 {
+    let h = 14695981039346656037u64
+    for i in 0..value.len() { h = (h ^ value.byte(i).to_u64()).wrapping_mul(1099511628211) }
+    if h == 0 { 1u64 } else { h }
+}
+
+priv fn conversation_subject(subject: str) -> str {
+    let text = subject.trim()
+    for _ in 0..16 {
+        let p = text.find(":") ?? break
+        if p > 10 { break }
+        let prefix = text[0..p].trim().ascii_lower_str()
+        if prefix != "re" && prefix != "aw" && prefix != "sv" && prefix != "答复" && prefix != "回复" { break }
+        text = text[p + 1..].trim()
+    }
+    move text
+}
+
+// Duck rewrites a correspondent as name_at_domain_alias@duck.com.
+// Decode for comparison only. Sending always uses the original headers.
+priv fn thread_peer(address: str) -> str {
+    let lower = address.ascii_lower_str()
+    if !lower.ends_with("@duck.com") { return move lower }
+    let parts = lower.rsplit_once("_at_") ?? return move lower
+    let alias = parts.after.split_once("_") ?? return move lower
+    if alias.after.len() <= 9 { return move lower }
+    let peer = "${parts.before}@${alias.before}"
+    if email_address(peer) { move peer } else { move lower }
+}
+
+priv fn reply_key(peer: str, mid: str) -> u64 {
+    if !valid_mid(mid) { return 0 }
+    thread_hash("ref:$peer:$mid")
+}
+
+priv fn thread_key(m: Mail) -> ThreadKey {
+    let key = ThreadKey { ready: true, millis: m.millis }
+    if m.auth_failed || m.misleading_link { return key }
+    if valid_id(m.thread) { key.native = thread_hash("gmail:${m.thread}") }
+    if m.bulk || m.automated || !m.list_id.is_empty() || m.report ||
+        !m.unsubscribe.is_empty() || !m.cc.is_empty() || !m.bcc.is_empty() || m.recipient.contains(",") { return key }
+    let address = if m.flags.sent { parse_sender(m.recipient).1 } else { m.address.clone() }
+    if !email_address(address) { return key }
+    let peer = thread_peer(address)
+    if peer.contains("no-reply") || peer.contains("noreply") || peer.starts_with("notifications@") ||
+        peer.starts_with("mailer-daemon@") { return key }
+    let subject = conversation_subject(m.subject)
+    let name = subject.lower()
+    if name.is_empty() || name == "(no subject)" || name.starts_with("fwd:") || name.starts_with("fw:") { return key }
+    // A reference is useful even for a short subject. Scope IDs to the
+    // other party, so a forged reference from a third sender cannot join.
+    key.message = reply_key(peer, m.message_id)
+    key.parent = reply_key(peer, m.in_reply_to)
+    if !m.references.is_empty() && m.references.len() <= 16384 {
+        let last = 0u64
+        for ref in m.references.split_whitespace() {
+            if !valid_mid(ref) { continue }
+            last = reply_key(peer, ref)
+            if key.root == 0 { key.root = last }
+        }
+        if key.parent == 0 { key.parent = last }
+    }
+    key.response = subject.len() < m.subject.trim().len() || key.parent != 0 || key.root != 0
+    // Only a distinctive direct conversation is eligible for a missing
+    // header fallback. A repeated title on its own is never evidence.
+    if name.len() < 12 || name.len() > 320 || sensitive_excerpt(name) { return key }
+    let topic = ""
+    let words = 0u64
+    for word in name.split_whitespace() {
+        if words > 0 { topic.push(" ") }
+        words += 1
+        topic.push(word)
+    }
+    if words < 3 { return key }
+    key.topic = thread_hash("topic:$peer:$topic")
+    key.relay = address.ascii_lower_str().ends_with("@duck.com") ||
+        (!m.flags.sent && parse_sender(m.recipient).1.ascii_lower_str().ends_with("@duck.com"))
+    key
+}
+
+priv fn thread_eligible(f: Flags, group: Focus) -> bool {
+    !f.spam && !f.trash && !f.draft && !f.scheduled && group != .Review && group != .Quiet
+}
+
+priv fn threaded_folder(folder: Folder) -> bool {
+    folder is .Inbox | .Starred | .Sent | .Important | .Archive | .Labelled
+}
+
+// Each component has a circular list of members and a stable folder
+// representative (one-based). Joining walks only the smaller component.
+@derive(Copy)
+priv struct ThreadNode {
+    group: u32, next: u32, count: u32 = 1, head: u32 = 0, previous: u32 = 0, inferred: bool = false
+}
+
+// A reference may be seen before its owning Message-ID. Count actual
+// owners separately from the one-based representative used for joins.
+// Sharing this row avoids a second hash table for every direct message.
+@derive(Copy)
+priv struct ReferenceOwner { first: u32 = 0, field: u8 = 0, claims: u8 = 0 }
+priv struct ReferenceTable { slots: Vec<ReferenceOwner> = [], count: u64 = 0 }
+
+// The representative already stores the same key. Point at its Message-ID,
+// parent, or root instead of allocating another full key per table slot.
+priv fn reference_value(rows: Vec<MailRow>, extras: ThreadReferences, owner: ReferenceOwner) -> u64 {
+    let source = stored_refs(extras, rows[owner.first.to_u64()-1].links)
+    if owner.field == 0 { source.message } else if owner.field == 1 { source.parent } else { source.root }
+}
+
+priv fn reference_position(slots: Vec<ReferenceOwner>, rows: Vec<MailRow>, extras: ThreadReferences, key: u64) -> u64 {
+    let mask = slots.len() - 1
+    let at = key.wrapping_mul(0x9e3779b97f4a7c15u64).rotate_right(32) & mask
+    while slots[at].first > 0 && reference_value(rows, extras, slots[at]) != key { at = (at + 1) & mask }
+    at
+}
+
+priv fn reference_slot(mut refs: ReferenceTable, rows: Vec<MailRow>, extras: ThreadReferences, key: u64,
+    row: u64, field: u8) -> u64 {
+    if (refs.count+1) * 5 > refs.slots.len() * 4 {
+        let n = std.num.max(64u64, refs.slots.len() * 2)
+        let slots = Vec.filled(n, ReferenceOwner {})
+        for old in refs.slots {
+            if old.first == 0 { continue }
+            let at = reference_position(slots, rows, extras, reference_value(rows, extras, old))
+            slots[at] = old
+        }
+        refs.slots = move slots
+    }
+    let at = reference_position(refs.slots, rows, extras, key)
+    if refs.slots[at].first == 0 {
+        refs.slots[at] = ReferenceOwner { first: (row+1).to_u32(), field }
+        refs.count += 1
+    }
+    at
+}
+
+priv struct ThreadCatalog {
+    indexed: bool = false, invalid: bool = false, reorder: bool = false,
+    nodes: Vec<ThreadNode> = [], native: Vec<u32> = [], links: ReferenceTable = ReferenceTable {}, topics: Map<u64, u64> = []
+}
+
+priv fn link_messages(mut index: ThreadCatalog, left: u64, right: u64) {
+    let a = index.nodes[left].group.to_u64()
+    let b = index.nodes[right].group.to_u64()
+    if a == b { return }
+    if index.nodes[a].count < index.nodes[b].count { let tmp = a; a = b; b = tmp }
+    if index.nodes[b].head != 0 {
+        if index.nodes[a].head != 0 { index.reorder = true }
+        else { index.nodes[a].head = index.nodes[b].head }
+    }
+    let i = b
+    loop {
+        index.nodes[i].group = a.to_u32()
+        i = index.nodes[i].next.to_u64()
+        if i == b { break }
+    }
+    let next = index.nodes[a].next
+    index.nodes[a].next = index.nodes[b].next
+    index.nodes[b].next = next
+    index.nodes[a].count += index.nodes[b].count
+}
+
+// The dense mailbox already owns each native thread key. Keep just the
+// first row for that key. Message-ID references are a separate namespace.
+priv fn native_thread(mut slots: Vec<u32>, rows: Vec<MailRow>, row: u64) -> u64 {
+    let mask = slots.len() - 1
+    let key = rows[row].links.native
+    let at = key.wrapping_mul(0x9e3779b97f4a7c15u64).rotate_right(32) & mask
+    while slots[at] > 0 {
+        let i = slots[at].to_u64() - 1
+        if rows[i].links.native == key { return i }
+        at = (at + 1) & mask
+    }
+    slots[at] = (row+1).to_u32()
+    row
+}
+
+priv fn reserve_threads(mut index: ThreadCatalog, rows: Vec<MailRow>) {
+    if rows.len() * 4 <= index.native.len() * 3 { return }
+    let n = 64u64
+    while rows.len() * 4 > 3*n { n *= 2 }
+    let slots: Vec<u32> = Vec.filled(n, 0)
+    for entry in index.native {
+        if entry != 0 { let _ = native_thread(mut slots, rows, entry.to_u64() - 1) }
+    }
+    index.native = move slots
+}
+
+priv fn add_thread_key(mut index: ThreadCatalog, rows: Vec<MailRow>, extras: ThreadReferences, key: ThreadKey, include: bool) {
+    let i = index.nodes.len()
+    index.nodes.push(ThreadNode { group: i.to_u32(), next: i.to_u32() })
+    if !include { return }
+    if key.native != 0 {
+        let other = native_thread(mut index.native, rows, i)
+        if other != i { link_messages(mut index, other, i) }
+    }
+    let keys = [key.message, key.parent, key.root]
+    for field in 0..3 {
+        let value = keys[field]
+        if value == 0 { continue }
+        let at = reference_slot(mut index.links, rows, extras, value, i, field.to_u8())
+        let owner = index.links.slots[at]
+        if owner.claims > 1 { continue }
+        let other = owner.first.to_u64()-1
+        if other < i { link_messages(mut index, other, i) }
+        else if other > i {
+            // A reply arrived before an original in this same batch. The
+            // original gets its node later, so let it join the reply then.
+            index.links.slots[at].first = (i+1).to_u32()
+            index.links.slots[at].field = field.to_u8()
+        }
+    }
+    if key.topic == 0 { return }
+    if index.topics.get_cloned(key.topic) is .Some(previous) { index.nodes[i].previous = (previous + 1).to_u32() }
+    let _ = index.topics.put(key.topic, i)
+}
+
+// Work from a complete bucket, independent of fetch order. Refuse two
+// independent originals, distant mail, and repetitive automatic traffic.
+priv fn link_relay_topic(mut index: ThreadCatalog, rows: Vec<MailRow>, last: u64) {
+    let at = last + 1
+    let members: Vec<u64> = []
+    let relay = false
+    while at > 0 {
+        let i = at - 1
+        if members.len() >= 64 { return }
+        members.push(i)
+        relay = relay || rows[i].links.hints & 1 != 0
+        at = index.nodes[i].previous.to_u64()
+    }
+    if !relay || members.len() < 2 { return }
+    members.sort_by { a, b => rows[a].when.cmp(rows[b].when) }
+    let start = 0u64
+    while start < members.len() {
+        let first = members[start]
+        let end = start
+        let original = 0u64
+        let via = false
+        let reply = false
+        let ambiguous = false
+        while end < members.len() {
+            let i = members[end]
+            if rows[i].when - rows[first].when > 7 * DAY { break }
+            let key = rows[i].links
+            via = via || key.hints & 1 != 0
+            reply = reply || key.hints & 2 != 0
+            if key.hints & 2 == 0 {
+                if original > 0 && index.nodes[original - 1].group != index.nodes[i].group { ambiguous = true }
+                original = i + 1
+            }
+            end += 1
+        }
+        if via && reply && !ambiguous && (original == 0 || rows[original - 1].when == rows[first].when) {
+            for j in start + 1..end {
+                let i = members[j]
+                if index.nodes[first].group != index.nodes[i].group {
+                    link_messages(mut index, first, i)
+                    index.nodes[last].inferred = true
+                }
+            }
+        }
+        start = end
+    }
+}
+
+priv fn fill_threads(mut index: ThreadCatalog, rows: Vec<MailRow>, extras: ThreadReferences) {
+    let start = index.nodes.len()
+    if start == 0 { index.nodes.reserve(rows.len()) }
+    reserve_threads(mut index, rows)
+    // Some senders reuse Message-ID on independent messages. Establish
+    // uniqueness before using IDs or references, regardless of arrival order.
+    // A later collision can undo a join made during an earlier sync batch.
+    for i in start..rows.len() {
+        let row = rows[i]
+        if row.links.detail == 0 { continue }
+        let id = stored_refs(extras, row.links).message
+        if id == 0 || row.removed || !thread_eligible(row.flags, FOCUS[row.group.to_u64()]) { continue }
+        let at = reference_slot(mut index.links, rows, extras, id, i, 0)
+        let owner = index.links.slots[at]
+        if owner.claims > 1 { continue }
+        if owner.claims == 1 && owner.first.to_u64() <= start { index.invalid = true }
+        index.links.slots[at].claims += 1
+    }
+    for i in start..rows.len() {
+        let row = rows[i]
+        let include = !row.removed && thread_eligible(row.flags, FOCUS[row.group.to_u64()])
+        add_thread_key(mut index, rows, extras, thread_restore(extras, row.links), include)
+        let previous = index.nodes[i].previous.to_u64()
+        if previous != 0 && index.nodes[previous - 1].inferred {
+            // New evidence can disprove a previous inference. Rebuild only
+            // when it concerns a topic we actually joined by inference.
+            index.invalid = true
+        }
+    }
+    for i in start..rows.len() {
+        if index.nodes[i].previous == 0 { continue }
+        if index.topics.get_cloned(thread_restore(extras, rows[i].links).topic) == .Some(i) { link_relay_topic(mut index, rows, i) }
+    }
+}
+
+priv fn prepare_threads(mut lib: Library) {
+    if lib.threads.indexed && !lib.threads.invalid && lib.threads.nodes.len() <= lib.entries.len() {
+        fill_threads(mut lib.threads, lib.entries, lib.thread_refs)
+        if !lib.threads.invalid { return }
+    }
+    lib.threads = ThreadCatalog { indexed: true, reorder: true }
+    fill_threads(mut lib.threads, lib.entries, lib.thread_refs)
+}
+
+priv fn resident_threads(s: App) -> ThreadCatalog {
+    let rows: Vec<MailRow> = Vec.with_capacity(s.store.mail.len())
+    let extras = ThreadReferences {}
+    for i in 0..s.store.mail.len() {
+        let m = s.store.mail[i]
+        let group = if i < s.insights.len() { s.insights[i].group } else { Focus.All }
+        rows.push(MailRow { links: thread_stamp(mut extras, thread_key(m), ThreadStamp {}), when: m.when, flags: m.flags, group: focus_code(group).to_u8(),
+            file: 0, header: 0, body: 0, opened: m.opened, removed: false, delivery: false, model: 0,
+            publication: false, billing: false, reviewed: 0 })
+    }
+    let index = ThreadCatalog {}
+    fill_threads(mut index, rows, extras)
+    move index
+}
+
+// Fold only after applying mailbox and user filters, but before paginating.
+// Keep the exact matching message as the action target in each folder.
+priv fn fold_threads(mut index: ThreadCatalog, mut order: Vec<u64>) {
+    for node in mut index.nodes { node.head = 0 }
+    let size = 0u64
+    for pos in 0..order.len() {
+        let i = order[pos]
+        let root = index.nodes[i].group.to_u64()
+        if index.nodes[root].head != 0 { continue }
+        index.nodes[root].head = (i + 1).to_u32()
+        order[size] = i
+        size += 1
+    }
+    order.truncate(size)
+}
+
+priv fn thread_position(s: App, resident: u64) -> Option<u64> {
+    if resident >= s.store.mail.len() { return .None }
+    let index = s.library.threads
+    if index.invalid || index.indexed != local_mail(s) { return .None }
+    let position = if index.indexed { s.library.lookup.get_str(s.store.mail[resident].id) ?? return .None } else { resident }
+    if position >= index.nodes.len() { return .None }
+    .Some(position)
+}
+
+priv fn remember_thread(mut lib: Library, i: u64, m: Mail) {
+    replace_thread_key(mut lib, i, thread_key(m))
+    lib.threads.invalid = true
+    index_changed(mut lib, i)
+}

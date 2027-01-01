@@ -1,0 +1,213 @@
+namespace boltmail
+
+// A flat, preordered tree with exclusive subtree ends. Open element state
+// is temporary. On an overly complex message the regular text reader wins.
+priv fn paper_styles(mut b: PaperBuilder, source: str) {
+    if !b.enabled || source.len() > 98304 { return }
+    let text = source.ascii_lower_str()
+    let start = 0u64
+    let at = 0u64
+    let depth = 0u64
+    let fields = ""
+    let values = 0u64
+    while at < text.len() && b.rules.len() < 112 {
+        if text.byte(at) == 47 && at + 1 < text.len() && text.byte(at + 1) == 42 {
+            at = (text.find_from("*/", at + 2) ?? break) + 2
+            if depth == 0 { start = at }
+            continue
+        }
+        let ch = text.byte(at)
+        if ch == 123 {
+            if depth == 0 {
+                fields = text[start..at].trim()
+                values = at + 1
+            }
+            depth += 1
+        } else if ch == 125 && depth > 0 {
+            depth -= 1
+            if depth == 0 {
+                if at - values < 4096 && fields.len() < 1024 && !fields.starts_with("@") {
+                    for selector in fields.split(",") {
+                        let key = selector.trim()
+                        if key.is_empty() || key.len() > 80 || key.contains(" ") || key.contains(":") ||
+                            key.contains("[") || key.contains(">") || key.contains("*") { continue }
+                        b.rules.push(PaperRule { selector: key, values: text[values..at].clone() })
+                        if b.rules.len() >= 112 { break }
+                    }
+                }
+                start = at + 1
+            }
+        } else if depth == 0 && ch == 59 { start = at + 1 }
+        at += 1
+    }
+}
+
+priv fn paper_css(mut b: PaperBuilder, tag: str, name: str, inline: str) -> str {
+    if !b.enabled { return inline.clone() }
+    b.work += tag.len() + b.rules.len() * 4 + 128
+    if b.work > 2097152 { b.enabled = false; return inline.clone() }
+    if b.rules.is_empty() || tag.len() > 16384 { return inline.clone() }
+    let id = bounded(attr(tag, "id"), 80).ascii_lower_str()
+    let classes = bounded(attr(tag, "class"), 256).ascii_lower_str()
+    let result = ""
+    for rule in b.rules {
+        let key = rule.selector
+        let hit = key == name || !id.is_empty() && key == "#$id"
+        if !hit && !classes.is_empty() && key.contains(".") {
+            for part in classes.split_whitespace() {
+                if key == ".$part" || key == "$name.$part" { hit = true; break }
+            }
+        }
+        if !hit { continue }
+        if result.len() + rule.values.len() > 8192 { break }
+        result.push(rule.values)
+        result.push(";")
+    }
+    result.push(inline)
+    move result
+}
+
+priv fn paper_add(mut b: PaperBuilder, n: PaperNode) {
+    if b.nodes.len() >= PAPER_LIMIT { b.enabled = false; return }
+    b.nodes.push(n)
+}
+
+priv fn paper_close(mut b: PaperBuilder, name: str) {
+    let count = b.stack.len()
+    while count > 0 {
+        count -= 1
+        if b.stack[count].name != name { continue }
+        while b.stack.len() > count {
+            let frame = b.stack.pop() ?? return
+            if frame.start > 0 { b.nodes[frame.start - 1].end = b.nodes.len() }
+            b.font = frame.font
+            b.inset = frame.inset
+        }
+        return
+    }
+}
+
+priv fn paper_text(mut b: PaperBuilder, body: str, before: u64, link: u64) {
+    if !b.enabled || before >= body.len() { return }
+    let start = before
+    while start < body.len() && body.byte(start) == 10 { start += 1 }
+    if start == body.len() { return }
+    paper_add(mut b, PaperNode { kind: PAPER_TEXT, at: start, end: body.len(), font: b.font, link })
+}
+
+priv fn paper_tag(mut b: PaperBuilder, name: str, tag: str, css: str, link: u64, picture: u64) {
+    if !b.enabled { return }
+    if b.stack.len() >= 40 || b.nodes.len() >= PAPER_LIMIT || name == "pre" {
+        b.enabled = false
+        return
+    }
+    if name == "br" { paper_add(mut b, PaperNode { kind: PAPER_BREAK, font: b.font }); return }
+    let n = PaperNode { font: b.font, align: b.font.align, link }
+    match name {
+        "body" | "section" | "header" | "footer" | "main" | "article" | "div" | "address" | "figure" | "li" | "ul" | "ol" | "blockquote" => n.kind = PAPER_BLOCK,
+        "table" => { n.kind = PAPER_TABLE; n.font.align = 0 },
+        "tr" => n.kind = PAPER_ROW,
+        "td" | "th" => {
+            n.kind = PAPER_CELL
+            n.pad = PaperEdges { top: b.inset, right: b.inset, bottom: b.inset, left: b.inset }
+            if name == "th" { n.font.weight = 650 }
+        },
+        "p" => { n.kind = PAPER_BLOCK; n.margin.bottom = 12 },
+        "center" => { n.kind = PAPER_BLOCK; n.font.align = 1 },
+        "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
+            n.kind = PAPER_BLOCK
+            n.margin.bottom = 9
+            n.font.weight = 670
+            n.font.size = if name == "h1" { 25 } else if name == "h2" { 21 } else { 17 }
+        },
+        "strong" | "b" => n.font.weight = 650,
+        "small" => n.font.size = 12,
+        "u" => n.font.underline = true,
+        "a" => { if link != 0 { n.font.ink = 0x185acau32 } },
+        "font" | "span" | "i" | "em" | "label" => {},
+        "img" => { n.kind = PAPER_IMAGE; n.at = picture },
+        "hr" => { n.kind = PAPER_BLOCK; n.height = 1; n.paper = 0xe1e3e5; n.margin.top = 10; n.margin.bottom = 10 },
+        _ => return
+    }
+    let inset = b.inset
+    if tag.len() <= 16384 && tag.contains("=") {
+        let align = attr(tag, "align").ascii_lower_str()
+        if !align.is_empty() {
+            if name == "table" || name == "img" { n.align = paper_align(align) }
+            else { n.font.align = paper_align(align) }
+        }
+        if name == "table" {
+            n.gap = std.num.min(pixel_size(attr(tag, "cellspacing")), 30).to_i64()
+            inset = std.num.min(pixel_size(attr(tag, "cellpadding")), 40).to_i64()
+        }
+        if n.kind == PAPER_CELL {
+            let va = attr(tag, "valign").ascii_lower_str()
+            if va == "top" { n.valign = 0 }
+            if va == "bottom" { n.valign = 2 }
+        }
+        if name == "font" { n.font.ink = paper_color(attr(tag, "color").ascii_lower_str()) }
+        if n.kind != 0 {
+            let bg = attr(tag, "bgcolor").ascii_lower_str()
+            if !bg.is_empty() { n.paper = paper_color(bg) }
+            n.width = paper_size(attr(tag, "width"), n.font.size)
+            let height = paper_size(attr(tag, "height"), n.font.size)
+            if height > 0 { n.height = height }
+        }
+    }
+    paper_format(mut n, css)
+    if n.paper != CLEAR_INK {
+        n.font.surface = n.paper
+        n.font.marked = n.kind == 0 && name != "a"
+        n.font.fixed = name == "a"
+    }
+    if n.kind == PAPER_IMAGE || name == "img" {
+        n.kind = PAPER_IMAGE
+        paper_add(mut b, n)
+        return
+    }
+    if name == "a" && n.paper != CLEAR_INK && n.kind == 0 { n.kind = PAPER_BUTTON }
+    if n.kind == PAPER_BUTTON && (name != "a" || n.paper == CLEAR_INK && n.pad.left == 0 && n.pad.top == 0) {
+        n.kind = 0
+        if n.paper != CLEAR_INK { n.font.marked = true }
+    }
+    if n.kind == PAPER_TABLE && n.gap > 0 { n.pad.top += n.gap; n.pad.bottom += n.gap }
+    if n.kind == PAPER_ROW {
+        let j = b.stack.len()
+        while j > 0 {
+            j -= 1
+            if b.stack[j].name != "table" { continue }
+            let parent = b.stack[j].start
+            if parent == 0 { break }
+            let gap = b.nodes[parent - 1].gap
+            if parent != b.nodes.len() { n.margin.top += gap }
+            n.gap = std.num.max(n.gap, gap)
+            break
+        }
+    }
+    if n.kind == PAPER_TABLE || n.limit >= 240 || n.font.align == 1 || n.pad.top > 0 || n.pad.left > 0 { b.decorations += 1 }
+    if n.paper != CLEAR_INK || n.border > 0 || n.radius > 0 || n.limit >= 280 { b.styled = true }
+    let frame = PaperFrame { name: name.clone(), start: if n.kind > 0 { b.nodes.len() + 1 } else { 0 }, font: b.font, inset: b.inset }
+    if n.kind > 0 {
+        n.end = b.nodes.len() + 1
+        paper_add(mut b, n)
+    }
+    if name == "hr" || tag.ends_with("/") { return }
+    b.stack.push(move frame)
+    b.font = n.font
+    b.inset = inset
+}
+
+priv fn finish_paper(mut b: PaperBuilder, mut c: Content) {
+    if !b.enabled || !b.styled && b.decorations < 3 || b.nodes.is_empty() || c.rich.is_empty() { return }
+    while !b.stack.is_empty() {
+        let frame = b.stack.pop() ?? break
+        if frame.start > 0 { b.nodes[frame.start - 1].end = b.nodes.len() }
+    }
+    for n in b.nodes {
+        if n.kind == PAPER_IMAGE && n.at < c.pictures.len() && n.width > 0 && n.width <= 96 &&
+            n.radius >= n.width / 2 && (n.height == 0 || n.height == n.width) {
+            c.pictures[n.at].round = true
+        }
+    }
+    c.paper = std.mem.replace(mut b.nodes, [])
+}

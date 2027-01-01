@@ -1,0 +1,309 @@
+namespace boltmail
+
+priv fn indexed_folder(s: App) -> bool {
+    local_mail(s) && active_folder(s) != .Search
+}
+
+priv fn same_tags(tags: Vec<str>, labels: Vec<str>) -> bool {
+    let count: u64 = 0
+    for id in labels {
+        if !mailbox_label(id) { continue }
+        if count >= tags.len() || tags[count] != id { return false }
+        count += 1
+    }
+    count == tags.len()
+}
+
+priv fn same_details(lib: Library, i: u64, m: Mail) -> bool {
+    if lib.details.get_view(i) is .Some(extra) {
+        return extra.order == m.order && extra.draft == m.draft_id && same_tags(extra.labels, m.labels)
+    }
+    m.order.is_empty() && m.draft_id.is_empty() && same_tags([], m.labels)
+}
+
+// Reconcile the small working set after a Gmail delta or a local action.
+// A failed write's rollback comes through this same path. Eviction alone
+// never removes a record from the complete mailbox.
+priv fn sync_ref(mut lib: Library, m: Mail, group: Focus, unread_only: bool) {
+    if m.id.starts_with("local-") || !valid_id(m.id) { return }
+    let i = lib.lookup.get_str(m.id) ?? {
+        lib.fresh.push(lib.entries.len())
+        insert_ref(mut lib, make_ref(m, group))
+        return
+    }
+    let old = lib.entries[i]
+    if old.removed { return }
+    if !old.links.ready { remember_thread(mut lib, i, m) }
+    // Reading a message doesn't reorder a regular folder. Only the unread
+    // filter needs the page membership rebuilt for this flag.
+    if m.loaded && old.reviewed == 0 {
+        let review = review_result(m)
+        if review > 0 { lib.entries[i].reviewed = review; dirty_segment(mut lib, i) }
+    }
+    let comparable = old.flags
+    if !unread_only { comparable.unread = m.flags.unread }
+    if comparable == m.flags && old.when == m.when && old.group.to_u64() == focus_code(group) && same_details(lib, i, m) {
+        if old.opened != m.opened || old.flags.unread != m.flags.unread {
+            lib.entries[i].opened = m.opened
+            lib.entries[i].flags.unread = m.flags.unread
+            dirty_segment(mut lib, i)
+        }
+        return
+    }
+    let next = make_ref(m, group)
+    next.header = old.header.to_u64()
+    next.body = old.body.to_u64()
+    next.file = old.file.to_u64()
+    store_ref(mut lib, i, move next)
+    index_changed(mut lib, i)
+}
+
+priv fn sync_working_set(mut s: App) {
+    if !local_mail(s) || s.insights.len() != s.store.mail.len() { return }
+    for i in 0..s.store.mail.len() {
+        sync_ref(mut s.library, s.store.mail[i], s.insights[i].group, s.unread)
+    }
+}
+
+priv fn flush_headers(mut s: App) -> bool needs { Platform } {
+    if s.library.fresh.is_empty() { return true }
+    let chunk = MailBlock {}
+    for i in s.library.fresh {
+        let row = s.library.entries[i]
+        // A live arrival can have published its header and body together.
+        if row.removed || row.file > 0 { continue }
+        let index = find_mail(s.store.mail, s.library.lookup.at(i)) ?? return false
+        if !pack_mail(mut chunk, s.store.mail[index], FOCUS[row.group.to_u64()], "") { return false }
+        if chunk.refs.len() == 35 {
+            let full = std.mem.replace(mut chunk, MailBlock {})
+            if !publish_block(mut s.library, move full) { return false }
+        }
+    }
+    if !publish_block(mut s.library, move chunk) { return false }
+    s.library.fresh.clear()
+    true
+}
+
+priv fn indexed_inbox(s: App, i: u64, focus: Focus) -> bool {
+    let group = FOCUS[s.library.entries[i].group.to_u64()]
+    if !focus_match(group, focus) { return false }
+    let id = s.library.lookup.at(i)
+    if focus == .All && s.prefs.separate_spam && group == .Review && !kept(s.prefs, id) { return false }
+    !is_snoozed(s.prefs.later, id, s.seconds)
+}
+
+priv fn catalog_counts(s: App) -> MailCounts {
+    counts_from(s, 0, MailCounts { scheduled: s.queue.len() })
+}
+
+priv fn counts_from(s: App, start: u64, previous: MailCounts) -> MailCounts {
+    let counts = previous
+    for i in start..s.library.entries.len() {
+        let row = s.library.entries[i]
+        if row.removed || row.flags.trash { continue }
+        if row.flags.inbox && row.flags.unread && !row.flags.spam && !is_snoozed(s.prefs.later, s.library.lookup.at(i), s.seconds) { counts.groups[row.group.to_u64()] += 1 }
+        if row.flags.spam { counts.spam += 1 }
+        else if row.flags.scheduled { counts.scheduled += 1 }
+        else if row.flags.draft { counts.drafts += 1 }
+        else if row.flags.inbox && row.flags.unread && indexed_inbox(s, i, .All) { counts.inbox += 1 }
+    }
+    counts
+}
+
+priv fn belongs(s: App, i: u64, folder: Folder) -> bool {
+    let row = s.library.entries[i]
+    if row.removed || s.unread && !row.flags.unread || !in_section(row.flags, row.delivery, folder) { return false }
+    if folder == .Labelled { return indexed_label(s.library, i, s.label_view) }
+    folder != .Inbox || indexed_inbox(s, i, s.focus)
+}
+
+priv fn row_before(lib: Library, folder: Folder, a: u64, b: u64) -> bool {
+    let entries = lib.entries
+    if folder == .Inbox && entries[a].flags.starred != entries[b].flags.starred { return entries[a].flags.starred }
+    if entries[a].when != entries[b].when { return entries[a].when > entries[b].when }
+    if entries[a].links.millis != entries[b].links.millis { return entries[a].links.millis > entries[b].links.millis }
+    lib.lookup.at(a) > lib.lookup.at(b)
+}
+
+// The common batch is older than everything on screen. Append it in
+// constant time per row. Only out-of-order and pinned mail needs a search.
+priv fn extend_folder(mut s: App, start: u64) -> bool {
+    let folder = active_folder(s)
+    if folder is .Search | .Scheduled || s.pager.focus != s.focus { return false }
+    if s.library.threads.nodes.len() != start { return false }
+    prepare_threads(mut s.library)
+    if start == 0 && s.library.order.is_empty() { s.library.threads.reorder = false }
+    if s.library.threads.reorder { return false }
+    for i in start..s.library.entries.len() {
+        if !belongs(s, i, folder) { continue }
+        if threaded_folder(folder) {
+            let group = s.library.threads.nodes[i].group.to_u64()
+            let head = s.library.threads.nodes[group].head.to_u64()
+            if head > 0 {
+                if row_before(s.library, folder, head - 1, i) { continue }
+                // A new reply overtook the visible representative.
+                s.library.sorted = false
+                return false
+            }
+            s.library.threads.nodes[group].head = (i + 1).to_u32()
+        }
+        let hi = s.library.order.len()
+        if hi == 0 || row_before(s.library, folder, s.library.order[hi - 1], i) {
+            s.library.order.push(i)
+            continue
+        }
+        let lo = 0u64
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2
+            if row_before(s.library, folder, s.library.order[mid], i) { lo = mid + 1 }
+            else { hi = mid }
+        }
+        s.library.order.insert(lo, i) ?? return false
+    }
+    s.library.sorted = true
+    s.counts = counts_from(s, start, s.counts)
+    true
+}
+
+priv fn sorted_mail(s: App, folder: Folder) -> Vec<u64> {
+    let order: Vec<u64> = []
+    let entries = s.library.entries
+    for i in 0..entries.len() {
+        if belongs(s, i, folder) { order.push(i) }
+    }
+    if folder == .Scheduled {
+        for i in 0..s.store.mail.len() {
+            let m = s.store.mail[i]
+            if m.id.starts_with("local-") && m.flags.scheduled && (!s.unread || m.flags.unread) { order.push(i + entries.len()) }
+        }
+        order.sort_by { a, b =>
+            let aa = if a < entries.len() { entries[a].when } else { s.store.mail[a - entries.len()].when }
+            let bb = if b < entries.len() { entries[b].when } else { s.store.mail[b - entries.len()].when }
+            aa.cmp(bb)
+        }
+    } else {
+        order.sort_by { a, b =>
+            if a == b { .Equal } else if row_before(s.library, folder, a, b) { .Less } else { .Greater }
+        }
+    }
+    move order
+}
+
+priv fn indexed_rows(mut s: App) -> Vec<u64> {
+    let rows: Vec<u64> = []
+    s.library.pending = false
+    for id in s.pager.current.ids {
+        if find_mail(s.store.mail, id) is .Some(i) { rows.push(i) }
+        else { s.library.pending = true }
+    }
+    move rows
+}
+
+priv fn select_local_page(mut s: App) -> Vec<u64> {
+    let folder = active_folder(s)
+    if !s.library.sorted || s.library.threads.reorder || s.pager.focus != s.focus || folder == .Scheduled {
+        s.library.order = sorted_mail(s, folder)
+        if threaded_folder(folder) { fold_threads(mut s.library.threads, mut s.library.order) }
+        s.library.threads.reorder = false
+        s.pager.focus = s.focus
+        s.library.sorted = true
+    }
+    s.pager.local_rows = s.library.order.len()
+    let last = mail_page_count(s.pager) - 1
+    if s.pager.current.index > last {
+        s.pager.current.index = last
+        s.list_scroll = 0
+        s.selected = 0
+    }
+    let start = s.pager.current.index * MAIL_PAGE_SIZE
+    let ids: Vec<str> = []
+    for pos in start..std.num.min(start + MAIL_PAGE_SIZE, s.pager.local_rows) {
+        let i = s.library.order[pos]
+        if i < s.library.entries.len() { ids.push(s.library.lookup.at(i).to_owned()) }
+        else { ids.push(s.store.mail[i - s.library.entries.len()].id.clone()) }
+    }
+    s.pager.current.ids = move ids
+    indexed_rows(mut s)
+}
+
+// This runs between input and paint, outside the network queue. Keep the
+// current reader and pending writes resident while filling only missing rows.
+priv fn read_local_page(mut s: App) -> bool needs { Platform } {
+    if !s.library.pending || !indexed_folder(s) { return true }
+    let file: u32 = 0
+    let block = ""
+    let loaded: Vec<Mail> = []
+    let discovered = false
+    for id in s.pager.current.ids {
+        if find_mail(s.store.mail, id).is_some() { continue }
+        let i = s.library.lookup.get_str(id) ?? return false
+        let row = s.library.entries[i]
+        if row.file == 0 || row.removed { return false }
+        if row.file != file {
+            file = row.file
+            block = library_read(s.library, MAIL_HEADERS + file.to_i32())
+        }
+        let m = cached_header(block, expand_ref(s.library, i)) ?? return false
+        if !row.links.ready { remember_thread(mut s.library, i, m); discovered = true }
+        loaded.push(move m)
+    }
+    reserve_headers(mut s, loaded.len())
+    reserve_mail_slots(mut s, loaded.len(), [])
+    for m in move loaded {
+        let i = s.store.mail.len()
+        s.store.mail.push(move m)
+        update_insight(mut s, i)
+    }
+    if discovered { filter_mail(mut s); return true }
+    s.rows = indexed_rows(mut s)
+    index_sections(mut s)
+    reconcile_picks(mut s)
+    !s.library.pending
+}
+
+priv fn read_local_body(mut s: App, job: Job) -> bool needs { Platform } {
+    if !local_mail(s) || !(job.task is .Message | .ThreadBody) { return false }
+    let i = s.library.lookup.get_str(job.id) ?? return false
+    let entry = s.library.entries[i]
+    if entry.removed || entry.body == 0 || entry.file == 0 { return false }
+    let block = library_read(s.library, MAIL_BODIES + entry.file.to_i32())
+    let data = cached_payload(block, entry.body.to_u64()) ?? return false
+    let root = std.json.Cursor.new(data)
+    if field(root, "id") != job.id { return false }
+    if job.task == .ThreadBody { receive_sibling(mut s, job, root) }
+    else { ingest_message(mut s, job, root) }
+    true
+}
+
+// Preserve each full MIME response we already paid to download. A history
+// batch can also contain errors, and a pending request can outlive a change
+// to the cache preference. Only publish validated rows that still need data.
+priv fn retain_arrivals(mut s: App, job: Job, data: str) needs { Platform } {
+    if !local_mail(s) || s.library.transient || s.sync.session_only ||
+        !s.prefs.keep_cache { return }
+    let parts: Vec<BatchPart> = if job.task == .Batch { batch_parts(data, job.ids.len()) }
+        else { [BatchPart { status: 200, start: 0, end: data.len() }] }
+    let chunk = MailBlock {}
+    for i in 0..parts.len() {
+        let part = parts[i]
+        if part.status != 200 { continue }
+        let id = if job.task == .Batch { job.ids[i] } else if job.task == .Metadata { job.aux } else { job.id }
+        let raw = data[part.start..part.end]
+        if !pack_arrival(mut s, mut chunk, id, raw) { return }
+    }
+    if !publish_block(mut s.library, move chunk) { notice(mut s, "Couldn’t save new mail for offline reading") }
+}
+
+priv fn pack_arrival(mut s: App, mut chunk: MailBlock, id: str, raw: str) -> bool needs { Platform } {
+    let ref = s.library.lookup.get_str(id) ?? return true
+    let row = s.library.entries[ref]
+    if row.removed || row.body != 0 { return true }
+    let n = find_mail(s.store.mail, id) ?? return true
+    let root = std.json.Cursor.new(raw)
+    if field(root, "id") != id { return true }
+    let payload = sub(root, "payload")
+    if (sub(payload, "body").kind() ?? .Null) != .Object && (sub(payload, "parts").kind() ?? .Null) != .Array { return true }
+    if pack_received(mut s.library, mut chunk, s.store.mail[n], FOCUS[row.group.to_u64()], raw) { return true }
+    notice(mut s, "Couldn’t save new mail for offline reading")
+    false
+}

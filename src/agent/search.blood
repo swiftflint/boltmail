@@ -1,0 +1,158 @@
+namespace boltmail
+
+// Keep the newest limit+1 matches. An opaque cursor is the final visible
+// Gmail ID, stable across arrival of new mail and UI pagination.
+priv struct AgentHit { id: str, when: i64, data: str }
+priv struct AgentScan {
+    terms: Vec<str>, thread: str = "", only: str = "", label: str = "", category: str = "",
+    limit: u64, cursor: str, cutoff: i64 = 0, index: u64 = 0, size: u64 = 0,
+    folders: bool = false, started: i64 = 0, resident: Map<str, bool> = [], hits: Vec<AgentHit> = []
+}
+
+priv fn agent_category(group: Focus) -> str {
+    match group {
+        .Personal => "personal", .Priority => "priority", .Reply => "reply", .Orders => "receipt",
+        .Updates => "notification", .Lists => "subscription", _ => ""
+    }
+}
+
+priv fn agent_scope(f: Flags, folders: bool) -> bool {
+    !f.spam && !f.trash && !f.scheduled && (folders || !f.sent && !f.draft)
+}
+
+priv fn agent_allowed(s: App, m: Mail, group: Focus) -> bool {
+    if !agent_scope(m.flags, s.prefs.share_folders) || m.auth_failed || m.misleading_link ||
+        group == .Review || group == .Quiet || is_snoozed(s.prefs.later, m.id, s.seconds) { return false }
+    !private_topic("${m.subject} ${m.snippet}") && (!m.loaded || !private_topic(m.body))
+}
+
+// A term must not act as an oracle for a field the client may not read.
+// Plain text scans names, domains and subjects. Never search snippets,
+// recipients, filenames or the body under the default metadata grant.
+priv fn agent_term(m: Mail, term: str, folders: bool) -> bool {
+    if term.starts_with("from:") {
+        let q = term[5..term.len()]
+        return text_match(m.sender, q) || text_match(sender_domain(m.address), q)
+    }
+    if term.starts_with("to:") { return folders && text_match(m.recipient, term[3..term.len()]) }
+    if term.starts_with("subject:") || term.starts_with("in:") || term.starts_with("is:") ||
+       term.starts_with("before:") || term.starts_with("after:") || term == "has:attachment" {
+        return contains_term(m, term)
+    }
+    text_match(m.subject, term) || text_match(m.sender, term) || text_match(sender_domain(m.address), term)
+}
+
+priv fn agent_matches(q: AgentScan, m: Mail) -> bool {
+    if !q.only.is_empty() && m.id != q.only || !q.thread.is_empty() && m.thread != q.thread { return false }
+    if !q.label.is_empty() && !m.labels.contains(q.label) { return false }
+    for term in q.terms {
+        if term.starts_with("-") && term.len() > 1 {
+            if agent_term(m, term[1..term.len()], q.folders) { return false }
+        } else if !agent_term(m, term, q.folders) { return false }
+    }
+    true
+}
+
+priv fn agent_candidate(q: AgentScan, when: i64, id: str) -> bool {
+    if !q.cursor.is_empty() && (when > q.cutoff || when == q.cutoff && id.cmp(q.cursor) != .Greater) { return false }
+    if q.hits.len() <= q.limit { return true }
+    let last = q.hits[q.limit]
+    when > last.when || when == last.when && id.cmp(last.id) == .Less
+}
+
+priv fn add_agent_hit(s: App, mut q: AgentScan, m: Mail, info: Insight) {
+    if !info.code.is_empty() || !agent_allowed(s, m, info.group) ||
+        !q.category.is_empty() && agent_category(info.group) != q.category { return }
+    let item = AgentHit { id: m.id.clone(), when: m.when, data: shared_mail(s, m, info.group, false) }
+    let at = q.hits.len()
+    while at > 0 {
+        let prev = q.hits[at - 1]
+        if prev.when > m.when || prev.when == m.when && prev.id.cmp(m.id) != .Greater { break }
+        at -= 1
+    }
+    q.hits.insert(at, move item) ?? return
+    if q.hits.len() > q.limit + 1 { q.hits.truncate(q.limit + 1) }
+}
+
+priv fn agent_page(s: App, q: AgentScan) -> ToolReply {
+    let list: Vec<str> = []
+    let n = std.num.min(q.limit, q.hits.len())
+    for i in 0..n { list.push(q.hits[i].data.clone()) }
+    let cursor = if n < q.hits.len() && n > 0 { quote(q.hits[n - 1].id) } else { "null" }
+    let indexed = s.library.book.complete || s.demo_only
+    tool_ok("{\"scope\":\"local_cache\",\"indexComplete\":$indexed,\"timeZone\":${quote(s.zone)},\"asOf\":${quote(agent_time(s.now))},\"nextCursor\":$cursor,\"items\":[${std.text.join(list, ",")}]}")
+}
+
+priv fn search_for_agent(mut s: App, name: str, args: std.json.Cursor) -> ToolReply {
+    let q = AgentScan { terms: search_terms(field(args, "query")), label: field(args, "label"),
+        category: field(args, "category"), limit: args.u64_or("limit", 10) ?? 10, cursor: field(args, "cursor"),
+        folders: s.prefs.share_folders, size: s.library.entries.len(), started: s.seconds }
+    if !q.cursor.is_empty() {
+        if find_mail(s.store.mail, q.cursor) is .Some(i) {
+            if !agent_visible(s, i) { return tool_error("Search cursor expired.") }
+            q.cutoff = s.store.mail[i].when
+        } else {
+            let i = s.library.lookup.get_str(q.cursor) ?? return tool_error("Search cursor expired.")
+            let row = s.library.entries[i]
+            if row.removed || !agent_scope(row.flags, q.folders) { return tool_error("Search cursor expired.") }
+            q.cutoff = row.when
+        }
+    }
+    if name == "mail_thread" {
+        let id = field(args, "id")
+        let i = find_mail(s.store.mail, id) ?? return tool_error("Message unavailable.")
+        if !agent_visible(s, i) { return tool_error("Message unavailable.") }
+        q.thread = s.store.mail[i].thread.clone()
+        if q.thread.is_empty() { q.only = id }
+    }
+    for i in 0..s.store.mail.len() {
+        let m = s.store.mail[i]
+        if q.size > 0 { q.resident.put(m.id.clone(), true) }
+        if i >= s.insights.len() || !agent_candidate(q, m.when, m.id) || !agent_matches(q, m) { continue }
+        add_agent_hit(s, mut q, m, s.insights[i])
+    }
+    if q.size == 0 { return agent_page(s, q) }
+    s.agents.search = .Some(move q)
+    tool_ok("")
+}
+
+// Search one small slice between native events. This job never changes
+// the visible folder, pages in bodies, marks mail read or contacts Google.
+priv fn scan_headers(s: App, mut q: AgentScan) -> bool needs { Platform } {
+    let stop = Platform.millis() + 3
+    let block = ""
+    let file: u32 = 0
+    let ids = s.library.lookup
+    while q.index < q.size {
+        let i = q.index
+        q.index += 1
+        let row = s.library.entries[i]
+        if row.removed || row.file == 0 || !agent_scope(row.flags, q.folders) ||
+            !agent_candidate(q, row.when, ids.at(i)) || q.resident.contains_str(ids.at(i)) { continue }
+        if !q.label.is_empty() && !indexed_label(s.library, i, q.label) { continue }
+        if file != row.file {
+            file = row.file
+            block = library_read(s.library, MAIL_HEADERS + file.to_i32())
+        }
+        let m = cached_header(block, expand_ref(s.library, i)) ?? return false
+        if agent_matches(q, m) {
+            let info = mail_insight(s, m)
+            add_agent_hit(s, mut q, m, info)
+        }
+        if Platform.millis() >= stop { break }
+    }
+    true
+}
+
+priv fn continue_search(mut s: App) -> bool needs { Platform } {
+    let q = std.mem.replace(mut s.agents.search, .None) ?? return false
+    let aborted = q.folders != s.prefs.share_folders || q.size > s.library.entries.len() ||
+        s.seconds >= q.started + 10 || !s.prefs.mcp || !scan_headers(s, mut q)
+    if !aborted && q.index < q.size {
+        s.agents.search = .Some(move q)
+        return false
+    }
+    let answer = if aborted { tool_error("The index changed or was unavailable. Run a narrower search.") } else { agent_page(s, q) }
+    Platform.agent_answer(std.json.encode(answer))
+    true
+}

@@ -1,0 +1,109 @@
+namespace boltmail
+
+priv fn review_interval(start: i64, end: i64) -> str {
+    if day_of(start) == day_of(end) { "${review_time(start)}–${clock_text(end)}" }
+    else { "${review_time(start)} to ${review_time(end)}" }
+}
+
+// A provider can identify the event, never choose the user's answer.
+priv fn invitation_choice(question: str) -> str {
+    let q = command_text(question).replace(":", " ").replace(",", " ")
+    let words = q.split_whitespace()
+    if words.is_empty() { return "" }
+    let i = if words[0] == "rsvp" { 1u64 } else { 0u64 }
+    if i >= words.len() { return "" }
+    match words[i].trim_matches(".").trim_matches("?") {
+        "accept" | "accepted" | "yes" => "accepted",
+        "decline" | "declined" | "no" => "declined",
+        "tentative" | "tentatively" | "maybe" => "tentative",
+        _ => ""
+    }
+}
+
+priv fn calendar_review(s: App, mut card: ChatReview, plan: WritePlan, question: str) -> str needs { Platform } {
+    let kind = plan.action
+    let event = Event {}
+    let previous = 0i64
+    let duration = 30i64
+    let response = kind == "rsvp"
+    let insert = kind == "event"
+    if insert {
+        let added = calendar_index(s.store.calendars, "primary") ?? return "Refresh your primary calendar before creating an event."
+        let cal = s.store.calendars[added]
+        event.calendar = cal.id.clone()
+        event.title = plan.subject.trim()
+        event.notes = plan.body.trim()
+        event.color = added
+        if plan.value == "meet" {
+            if !cal.meet_allowed || s.sample { return "This calendar doesn’t support creating a Meet link." }
+            card.item.value = "meet"
+        }
+        if !plan.to.is_empty() || !explicit_addresses(question).is_empty() {
+            event.guests = verified_destination(question, plan.to) ?? return "Include the exact email address of each guest."
+        }
+        if !plan.to.is_empty() && !addresses(plan.to) { return "Include each guest’s email address." }
+    } else {
+        let pos = review_source(s, plan) ?? return "Specify the event title and its current date."
+        let source = s.chat.turns[s.chat.turns.len() - 1].sources[pos]
+        if source.kind != .Event { return "Choose a calendar event." }
+        let i = event_index(s.store.events, source.calendar, source.id) ?? return "This event is no longer available."
+        event = s.store.events[i].clone()
+        if event.calendar == MAIL_CAL || !event.source_order.is_empty() || !share_event(s, event) ||
+            event.id.is_empty() || !s.sample && event.etag.is_empty() ||
+            event_index(s.sync.shifted, event.calendar, event.id).is_some() { return "Refresh Calendar and try again." }
+        if response {
+            if invitation_choice(question) != plan.value {
+                return "Please say Accept, Decline or RSVP Maybe for this invitation."
+            }
+            let caption = rsvp_caption(plan.value)
+            if event.response.is_empty() || caption.is_empty() || event.response == plan.value ||
+                event.end <= s.now { return "Choose a pending invitation and a new response." }
+            card.item.caption = move caption
+            card.item.value = plan.value.clone()
+        } else if !draggable(event) || !event.recurring.is_empty() {
+            return "Open Calendar to move this event or a repeating series."
+        }
+        previous = event.start
+        duration = event.end - event.start
+        card.original = .Some(appointment_snapshot(event, ""))
+        card.item.target = event.organizer.clone()
+    }
+    let index = calendar_index(s.store.calendars, event.calendar) ?? return "This calendar is unavailable."
+    let cal = s.store.calendars[index]
+    if !cal.visible || s.prefs.hidden.contains(event.calendar) || !response && !cal.writable ||
+        !clean_preview(cal.name, false) || !clean_preview(event.title, false) || !clean_preview(event.organizer, false) {
+        return "Choose a visible, editable calendar."
+    }
+    card.calendar = cal.name.clone()
+    review_note(mut card, "Account", s.store.account)
+    review_note(mut card, "Calendar", cal.name)
+    review_note(mut card, "Event", event.title)
+    if response {
+        review_note(mut card, "Organizer", event.organizer)
+        review_note(mut card, "When", if event.all_day { "${iso(day_of(event.start))} · All day" } else { review_interval(event.start, event.end) })
+        review_note(mut card, "Response", rsvp_caption(plan.value))
+    } else {
+        let start = local_stamp(plan.date, plan.time) ?? return "Specify a local date and time."
+        let minutes = if plan.minutes.is_empty() { duration } else { std.num.parse_i64(plan.minutes) ?? 0 }
+        if minutes < 1 || minutes > DAY || start <= s.now || start > s.now + 730 * DAY ||
+            local_instant(start, s.offset).is_none() || local_instant(start + minutes, s.offset).is_none() {
+            return "Choose a future time and a duration of up to 24 hours."
+        }
+        if !insert {
+            if previous == start && minutes == duration { return "That event is already scheduled for this time." }
+            review_note(mut card, "Was", review_interval(event.start, event.end))
+        }
+        event.start = start
+        event.end = start + minutes
+        event.utc_start = 0
+        if insert && !validate_event(event).is_empty() { return validate_event(event) }
+        review_note(mut card, "When", review_interval(event.start, event.end))
+        if !insert { review_note(mut card, "Updates", "Time only · no guest emails") }
+        if insert && !event.guests.is_empty() { review_note(mut card, "Invite", event.guests) }
+        if plan.value == "meet" { review_note(mut card, "Meet", "Create a Google Meet link") }
+    }
+    if !s.zone.is_empty() { review_note(mut card, "Zone", s.zone) }
+    if insert { review_note(mut card, "", event.notes) }
+    card.event = .Some(move event)
+    ""
+}

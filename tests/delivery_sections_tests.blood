@@ -1,0 +1,59 @@
+namespace boltmail
+
+test "In progress, the badge, review and upcoming queries count only open delivery windows" {
+    let day = (date_key("2026-12-27") ?? 0) * DAY
+    let s = App { sample: false, now: day + 600, page: .Deliveries }
+    s.store.orders = [
+        Order { key: "received", vendor: "Received", verified: true, stage: DELIVERED, start: day, end: day + DAY },
+        Order { key: "unknown", vendor: "No date", verified: true },
+        Order { key: "expired", vendor: "Expired", verified: true, stage: SHIPPED, note: "Out for delivery", start: day - DAY, end: day, all_day: true },
+        Order { key: "ended", vendor: "Earlier", verified: true, stage: SHIPPED, start: day + 540, end: day + 600 },
+        Order { key: "today", vendor: "Today", verified: true, start: day, end: day + DAY, all_day: true },
+        Order { key: "enroute", vendor: "En route", verified: true, stage: SHIPPED, start: day + 540, end: day + 660 },
+        Order { key: "future", vendor: "Later", verified: true, start: day + DAY, end: day + 2 * DAY, all_day: true },
+        Order { key: "closed", vendor: "Stopped", verified: true, note: "Cancelled", start: day + DAY, end: day + 2 * DAY },
+        Order { key: "marked", vendor: "Marked", verified: true, marked_at: day + 30, start: day, end: day + DAY }
+    ]
+    assert count_in(s, .Deliveries) == 3
+    let plan = FindPlan { kind: .Orders, upcoming: true }
+    let next = special_rows(s, plan)
+    assert next == [4u64, 5u64, 6u64]
+    plan.upcoming = false
+    assert special_rows(s, plan).len() == 9
+    let rows = review_now(s)
+    assert rows.len() == 3
+    let result = agent_list(s, "delivery_list", std.json.Cursor.new("{}"))
+    assert !result.failed && result.data.contains("En route") && result.data.contains("Later")
+    assert !result.data.contains("Expired") && !result.data.contains("No date") && !result.data.contains("Earlier")
+    s.now += 60
+    assert count_in(s, .Deliveries) == 2
+    s.now = day + DAY
+    assert count_in(s, .Deliveries) == 1
+    s.now += DAY
+    assert count_in(s, .Deliveries) == 0
+    assert pending_delivery(s.store.orders[2]) && delivery_badge(s.store.orders[2]) != "Delivered"
+}
+
+test "an expired forecast can return with a valid new window without leaving a stale active order" {
+    let day = date_key("2026-12-31") ?? return assert_failed()
+    let s = App { sample: false, day, now: day * DAY, page: .Deliveries }
+    ingest_parcel(mut s, flipkart_notice())
+    assert count_in(s, .Deliveries) == 0 && s.store.orders.len() == 1
+    ingest_parcel(mut s, parcel_change("change", "2026-12-31", "New delivery date: January 2, 2027"))
+    assert s.store.orders.len() == 1 && count_in(s, .Deliveries) == 1
+    ingest_parcel(mut s, parcel_change("closed", "2027-01-01", "Order cancelled"))
+    assert count_in(s, .Deliveries) == 0 && s.store.orders.len() == 1
+}
+
+test "the sidebar wakes at a timed delivery boundary with a nonzero device offset" {
+    let s = App { offset: 330, now: 29001080, seconds: (29001080 - 330) * 60 + 41 }
+    let idle = s.seconds + 5000
+    s.store.orders = [Order {}, Order { start: s.now - 200, end: s.now - 10 },
+        Order { start: s.now, end: s.now + 1, stage: DELIVERED }]
+    assert delivery_wake(s, idle) == idle
+    s.store.orders.push(Order { start: s.now - 15, end: s.now + 2 })
+    assert delivery_wake(s, idle) == s.seconds + 79
+    assert delivery_wake(s, s.seconds + 4) == s.seconds + 4
+    assert !delivery_changed(s.store.orders, s.now, s.now + 1)
+    assert delivery_changed(s.store.orders, s.now + 1, s.now + 2)
+}

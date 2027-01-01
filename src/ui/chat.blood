@@ -1,0 +1,172 @@
+namespace boltmail
+
+priv fn chat_toggle(s: App, mut f: Frame, x: i64) needs { Window } {
+    let y = f.header_y
+    let heat = warmth(f, .ToggleChat)
+    let press = pressure(f, .ToggleChat)
+    let shade = if s.chat.open { f.p.accent } else { f.p.ink }
+    let ink = if s.chat.open { f.p.accent } else { hover_color(f.p.secondary, f.p.ink, heat) }
+    tint(rect(x - 16, y - 16, 32, 32), 10, shade, (if s.chat.open { 27 } else { 0 }) + tween(0, 17, heat))
+    glyph("sparkles", x, y, tween(18, 15, press), ink)
+    hit(mut f, rect(x - 17, y - 17, 34, 34), .ToggleChat)
+    if f.hover == .ToggleChat { hint(mut f, "Ask Boltmail", x, y) }
+}
+
+priv fn chat_mark(f: Frame, x: i64, cy: i64) needs { Window } {
+    let p = f.p
+    let color = brief_accent(f.dark)
+    // Tiny stacked sheets, drawn at native resolution in either appearance.
+    tint(rect(x - 21, cy - 31, 42, 30), 8, color, 28)
+    tint(rect(x - 27, cy - 25, 54, 35), 9, color, 44)
+    let r = rect(x - 32, cy - 18, 64, 43)
+    panel_shadow(r, 11, 3, 2, f.dark)
+    fill(r, 11, blend(p.paper, color, if f.dark { 48 } else { 33 }))
+    box(x - 31, cy - 17, 62, 41, 10, blend(p.paper, color, if f.dark { 20 } else { 7 }))
+    glyph("envelope", x - 2, cy + 3, 23, blend(p.ink, color, 65))
+    box(x + 13, cy + 5, 28, 28, 14, p.paper)
+    box(x + 15, cy + 7, 24, 24, 12, if f.dark { 0xc6acff } else { 0x7751c7 })
+    glyph("sparkles", x + 27, cy + 19, 14, if f.dark { 0x25183b } else { 0xffffff })
+}
+
+priv fn chat_start(s: App, mut f: Frame, view: Rect, ready: bool) needs { Window } {
+    let p = f.p
+    let spacious = view.h >= 294
+    let top = view.y + std.num.max(0, (view.h - (if spacious { 281 } else { 157 })) / 2) - if view.h > 420 { 18 } else { 0 }
+    let cy = top + if spacious { 100 } else { 16 }
+    if spacious { chat_mark(f, view.x + view.w / 2, top + 39) }
+    let title = if !ready { "Search this account" } else if s.page == .Reader { "Ask about this thread" }
+        else if s.page == .Calendar { "Plan your day" } else { "Ask your inbox" }
+    center(title, view.x, cy, view.w, 19, 600, p.ink)
+    let note = if !ready { "Choose a model below for AI answers." }
+        else if s.page == .Reader { "Use this email and earlier replies." }
+        else { "Ask questions or review an action." }
+    center(note, view.x, cy + 25, view.w, 13, 410, p.secondary)
+    let y = cy + if spacious { 54 } else { 45 }
+    let width = std.num.min(276, view.w - 6)
+    let x = view.x + (view.w - width) / 2
+    let spacing = if spacious { 42i64 } else { 35i64 }
+    for i in 0..3 {
+        if y + spacing > view.y + view.h + 4 { break }
+        let (mark, question) = chat_suggestion(s, i)
+        let r = rect(x, y, width, spacing - 3)
+        let action = Action.ChatSuggestion(i)
+        let heat = warmth(f, action)
+        let mid = y + r.h / 2
+        tint(r, 10, p.ink, tween(0, 17, heat))
+        glyph(mark, x + 18, mid, 16, hover_color(p.muted, p.accent, heat))
+        label(question, x + 37, mid, width - 63, 13, 490, p.ink)
+        glyph("chevron-right", x + width - 15 + tween(0, 2, heat), mid, 12, hover_color(p.ghost, p.accent, heat))
+        hit(mut f, r, action)
+        y += spacing
+    }
+}
+
+// Use the native editor for paste, grapheme-aware selection and undo.
+// Redirect its text targets and leave the underlying editor bounds intact.
+priv fn chat_entry(mut s: App, mut f: Frame, r: Rect, ready: bool) -> i64 needs { Window } {
+    if s.chat.entry.fields.is_empty() { s.chat.entry = Form { fields: [""], multiline: 0 } }
+    let p = f.p
+    let width = r.w - 86
+    wrap_text(mut s.chat.entry, width, 0)
+    let h = LINE_HEIGHT * std.num.clamp(s.chat.entry.lines.len().to_i64(), 1, if s.h < 510 { 2 } else { 4 })
+    wrap_text(mut s.chat.entry, width, h)
+    let panel = rect(r.x + 13, r.y + r.h - 56 - h, r.w - 26, h + 22)
+    let active = s.chat.focus && s.popup == .None
+    let border = if active { blend(p.shade, p.accent, if f.dark { 38 } else { 34 }) } else { blend(p.shade, p.ink, 7) }
+    fill(panel, 15, border)
+    box(panel.x + 1, panel.y + 1, panel.w - 2, panel.h - 2, 14, if f.dark { p.raised } else { p.paper })
+    let view = rect(panel.x + 14, panel.y + 11, width, h)
+    f.chat_input = view
+    hit(mut f, panel, .ChatFocus)
+    let count = f.hits.len()
+    let old = f.text_scroll
+    let extent = f.text_extent
+    let placeholder = if pending_review(s.chat).is_some() {
+            if s.chat.remind { "Use the buttons on the preview" } else { "Ask something else…" }
+        }
+        else if s.chat.task is .Some(task) {
+            match task.step {
+                .Recipient => "Name or email address…", .Pick => "Choose a name or type a number…",
+                .Wording => "Write your message…", .Source => "Sender, subject or title…",
+                .Details => "Add the missing details…", .Retry => "Start a new request…", .Preparing => "Ask about mail or events…"
+            }
+        }
+        else if ready { "Ask about mail or events…" } else { "Search mail and events…" }
+    paragraph(mut f, s.chat.entry, view, s.chat.entry.top, placeholder, active, false)
+    f.text_scroll = old
+    f.text_extent = extent
+    for i in count..f.hits.len() {
+        if f.hits[i].action is .EditText(_, index) { f.hits[i].action = .ChatText(index) }
+        else { f.hits[i].action = .ChatFocus }
+    }
+    let busy = chat_busy(s.chat)
+    let enabled = busy || !s.chat.entry.fields[0].trim().is_empty()
+    let action = if busy { Action.ChatStop } else { Action.ChatSend }
+    let send = rect(panel.x + panel.w - 37, panel.y + panel.h - 37, 29, 29)
+    if enabled { button_face(mut f, send, action) }
+    else { fill(send, 10, p.shade) }
+    let ink = if enabled { p.on_button } else { p.muted }
+    if busy { box(send.x + 10, send.y + 10, 9, 9, 2, ink) }
+    else { glyph(if ready { "paper-plane" } else { "magnifier" }, send.x + 14, send.y + 14, 15, ink) }
+    if f.hover == action { hint(mut f, if busy { "Stop" } else { "Ask" }, send.x + 14, send.y) }
+    let engine = active_engine(s.ai)
+    let provider = if !ready { "Set up Intelligence" } else { assistant_name(engine) }
+    let cy = r.y + r.h - 16
+    let text = if !ready { "Local search" } else if engine == .Automatic { "On this Mac" } else { "Uses matching excerpts" }
+    let w = Window.measure(provider, 11, 500)
+    let tx = panel.x + 2
+    let color = if f.hover == .ChatSettings || !ready { p.accent } else { p.secondary }
+    label(provider, tx, cy, w + 3, 11, 500, color)
+    glyph("chevron-down", tx + w + 10, cy + 1, 11, color)
+    hit(mut f, rect(tx - 4, cy - 11, w + 26, 22), .ChatSettings)
+    if f.hover == .ChatSettings { hint(mut f, "Intelligence settings", tx + w / 2, cy) }
+    right(text, tx + w + 20, cy, panel.w - w - 24, 11, 410, p.muted)
+    panel.y
+}
+
+priv fn draw_chat(mut s: App, mut f: Frame) needs { Window } {
+    let now = f.motion.clock.now
+    let toggled = f.motion.chat != s.chat.open
+    if toggled { f.motion.chat_start = if s.foreground && !f.motion.reduced && !s.prefs.reduce_motion { now } else { -1 }; f.motion.chat = s.chat.open }
+    if !s.chat.open && f.motion.chat_start < 0 { return }
+    // The main pane reflows just once. Only the trailing panel moves.
+    let enabled = f.motion.clock.enabled
+    if toggled && f.motion.chat_start >= 0 { f.motion.clock.enabled = true }
+    let eased = motion_progress(mut f.motion.clock, f.motion.chat_start, if s.chat.open { 205 } else { 125 })
+    f.motion.clock.enabled = enabled
+    if !s.chat.open && eased == 1000 { f.motion.chat_start = -1; return }
+    let level = if s.chat.open { eased } else { 1000 - eased }
+    let width = panel_width(s)
+    let p = f.p
+    let side = window_width(s) - width
+    let r = rect(side + tween(if floating_chat(s) { 50 } else { 20 }, 0, level), 48, width - 8, f.h - 56)
+    let hits = f.hits.len()
+    if floating_chat(s) {
+        tint(rect(0, 48, s.w, s.h - 48), 0, 0, tween(0, 56, level))
+        hit(mut f, rect(0, 48, s.w, s.h - 48), .ToggleChat)
+        panel_shadow(r, 14, 3, 3, f.dark)
+    }
+    if !f.dark { tint(rect(r.x - 1, r.y - 1, r.w + 2, r.h + 2), 15, p.ink, 20) }
+    tint(r, 14, p.paper, if f.material && !floating_chat(s) { 235 } else { 255 })
+    hit(mut f, r, .Background)
+    if s.chat.open && (floating_chat(s) || s.chat.focus) { f.modal_start = f.hits.len() }
+    hit(mut f, rect(side - 7, r.y + 8, 10, r.h - 16), .ChatResize)
+    if f.hover == .ChatResize || s.chat.dragging { tint(rect(side - 5, r.y + r.h / 2 - 20, 2, 40), 1, p.accent, 136) }
+    let end = r.x + r.w
+    let cy = r.y + 24
+    glyph("sparkles", r.x + 23, cy, 16, brief_accent(f.dark))
+    label("Ask Boltmail", r.x + 40, cy, r.w - 121, 14, 560, p.ink)
+    if !s.chat.turns.is_empty() { tool(mut f, end - 54, cy, "pencil-square", "New chat", .ChatClear, p.icon) }
+    tool(mut f, end - 23, cy, "x", "Close chat", .ChatClose, p.icon)
+    let ready = assistant_ready(s)
+    let bottom = chat_entry(mut s, mut f, r, ready)
+    let view = rect(r.x + 14, r.y + 48, r.w - 28, bottom - r.y - 58)
+    if s.chat.turns.is_empty() { chat_start(s, mut f, view, ready) }
+    else { chat_transcript(mut s.chat, mut f, view) }
+    if level < 1000 { tint(r, 14, p.chrome, tween(210, 0, level)) }
+    if !s.chat.open { f.hits.truncate(hits) }
+    else if level < 1000 && (pending_review(s.chat).is_some() || session_wait(s.chat).is_some()) {
+        // A reopened pane should never move an action under a click.
+        f.hits.retain { item => !(item.action is .ChatPerson(_, _) | .ChatCancel(_) | .ChatApprove(_) | .ChatReject(_) | .ChatEdit(_)) }
+    }
+}

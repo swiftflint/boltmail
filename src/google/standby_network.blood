@@ -1,0 +1,222 @@
+namespace boltmail
+
+priv fn standby_reply() -> Option<Reply> needs { Network } {
+    let status = Network.standby_status()
+    if status == 0 { return .None }
+    let n = Network.standby_size()
+    let retry_after = Network.standby_retry_after()
+    let bytes: Vec<u8> = []
+    if (status >= 200 && status < 300 || status == 403 && n <= 16384) && n > 0 && n <= 4194304 { bytes.resize_u8(n, 0) }
+    if Network.standby_collect(mut bytes) != bytes.len() || n > 4194304 { return .Some(Reply { status: -1, data: "" }) }
+    let data = std.Vec.into_str(move bytes) ?? ""
+    .Some(Reply { status: gmail_status(status, data), data, retry_after })
+}
+
+priv fn passive_request(a: Accounts, i: u64, task: PassiveTask) -> Option<Request> {
+    let login = a.book.items[i].login
+    if !usable_client(login.client) { return .None }
+    let box = a.background.boxes[i]
+    match task {
+        .Refresh => .Some(refresh_access(login.client, login.refresh)),
+        .Verify => .Some(Request { url: "$GMAIL/profile" }),
+        .History => {
+            let fields = encode("historyId,nextPageToken,history(messagesAdded(message(id)),messagesDeleted(message(id)),labelsAdded(message(id),labelIds),labelsRemoved(message(id),labelIds))")
+            let url = "$GMAIL/history?maxResults=50&fields=$fields&startHistoryId=${encode(box.history)}"
+            .Some(Request { url })
+        },
+        .Inbox => .Some(message_list(.Inbox, "", "")),
+        .Batch => if box.inbox.ids.is_empty() { .None } else {
+            .Some(gmail_batch_prefix(box.inbox.ids, box.inbox.bodies, false))
+        },
+        .Count => .Some(Request { url: "$GMAIL/labels/INBOX?fields=messagesUnread" }),
+        .Header => if box.headers.is_empty() { .None } else { .Some(message_get(box.headers[0], false)) },
+        _ => .None
+    }
+}
+
+priv fn start_passive(mut s: App, i: u64) -> bool needs { Platform, Network } {
+    let now = account_time(s)
+    let task = passive_task(s.accounts.background.boxes[i], s.accounts.book.items[i], now)
+    s.accounts.background.id = ""
+    if task == .Send {
+        if !start_passive_send(mut s, i) { return false }
+    } else {
+        let request = passive_request(s.accounts, i, task) ?? return false
+        let box = s.accounts.background.boxes[i]
+        let kind = if request.form { 1i32 } else if task == .Batch { 2i32 } else { 0i32 }
+        let login = s.accounts.book.items[i].login
+        let sent = if provider_transport(login.client, request.form) {
+            let access = if !request.form { box.token.clone() } else if login.client.provider == "imap" { login.refresh.clone() } else { "" }
+            Network.standby_submit(12, request.method, request.url, request.body, provider_auth(login.client, access, login.account))
+        } else { Network.standby_submit(kind, request.method, request.url,
+            request.body, if request.form { "" } else { box.token.clone() }) }
+        if sent != 1 {
+            s.accounts.background.boxes[i].retry_at = now + 60000
+            return false
+        }
+        if task == .Header { s.accounts.background.id = box.headers[0].clone() }
+    }
+    s.accounts.background.active = task
+    s.accounts.background.owner = s.accounts.book.items[i].login.account.clone()
+    true
+}
+
+priv fn passive_refresh(mut s: App, i: u64, root: std.json.Cursor) -> bool needs { Platform } {
+    let local = App { seconds: s.seconds }
+    let login = s.accounts.book.items[i].login
+    local.sync.client = login.client.clone()
+    // An omitted scope preserves the original grant. An explicit narrower
+    // refresh must also disable bulk IMAP for the inactive worker.
+    let imap = !external_client(login.client) && (login.imap || login.can_imap)
+    local.sync.imap = imap
+    if !accept_token(mut local, root, .None) { return false }
+    let rotated = !local.sync.refresh.is_empty() && login.refresh != local.sync.refresh
+    if rotated || imap != local.sync.imap {
+        if rotated { s.accounts.book.items[i].login.refresh = move local.sync.refresh }
+        s.accounts.book.items[i].login.imap = local.sync.imap
+        s.accounts.book.items[i].login.can_imap = local.sync.imap
+        if !write_book(s.accounts.key, s.accounts.book, s.sync.storage) {
+            notice(mut s, "Unlock storage to save your account")
+        }
+    }
+    s.accounts.background.boxes[i].verified = false
+    s.accounts.background.boxes[i].token = move local.sync.token
+    s.accounts.background.boxes[i].expires = local.sync.expires
+    true
+}
+
+// Accounts added before background inbox refresh have no cache flag in
+// the roster. Ask the original encrypted settings after the provider confirms
+// the address. Missing or unreadable settings always mean headers only.
+priv fn saved_mail_cache(saved: str) -> bool {
+    if !valid_document(saved) { return false }
+    std.json.Cursor.new(saved).bool_or("keep_cache", false) ?? false
+}
+
+priv fn restore_passive_cache(mut s: App, i: u64) -> bool needs { Platform } {
+    let current = s.accounts.book.current
+    if s.accounts.key.is_empty() || current == i || s.accounts.book.items[i].cache_mail { return true }
+    let allowed = false
+    if select_profile(s.accounts.book.items[i]) {
+        allowed = saved_mail_cache(read_slot(SETTINGS))
+    }
+    if !resume_profile(s.accounts.book.items[current]) { locked_account(mut s); return false }
+    s.accounts.book.items[i].cache_mail = allowed
+    true
+}
+
+priv fn accept_passive(mut s: App, i: u64, task: PassiveTask, reply: Reply) -> bool needs { Platform, Network, Window } {
+    let now = account_time(s)
+    let root = std.json.Cursor.new(reply.data)
+    let ok = reply.status >= 200 && reply.status < 300
+    if task == .Send {
+        finish_passive_send(mut s, i, if ok { field(root, "id") } else { "" })
+        return true
+    }
+    if reply.status == 429 {
+        s.accounts.background.boxes[i].retry_at = now + std.num.clamp(reply.retry_after, 30, 86400) * 1000
+        return false
+    }
+    if task == .Header { let _ = s.accounts.background.boxes[i].headers.remove(0) ?? return false }
+    if !ok {
+        if reply.status == 404 && task == .History {
+            // A stale history cursor still has a useful current inbox.
+            s.accounts.background.boxes[i].history = ""
+            s.accounts.background.boxes[i].step = .Inbox
+            s.accounts.background.boxes[i].verified = false
+        } else if task == .Batch && s.accounts.background.boxes[i].inbox.bodies > 0 &&
+            (reply.status == -1 || reply.status == 413) {
+            // An oversized MIME response must not block header refresh.
+            s.accounts.background.boxes[i].inbox.bodies = 0
+            s.accounts.background.boxes[i].retry_at = now + 500
+        } else if (reply.status == 400 || reply.status == 401) && task == .Refresh {
+            s.accounts.background.boxes[i].reconnect = true
+            return true
+        } else if reply.status == 401 {
+            s.accounts.background.boxes[i].token = ""
+            s.accounts.background.boxes[i].verified = false
+            s.accounts.background.boxes[i].retry_at = now + 5000
+        } else if task != .Header || reply.status != 404 {
+            s.accounts.background.boxes[i].retry_at = now + 45000
+        }
+        return false
+    }
+    s.accounts.background.boxes[i].retry_at = 0
+    match task {
+        .Refresh => {
+            if !passive_refresh(mut s, i, root) { s.accounts.background.boxes[i].retry_at = now + 60000 }
+        },
+        .Verify => {
+            if !field(root, "emailAddress").eq_ignore_ascii_case(s.accounts.book.items[i].login.account) {
+                s.accounts.background.boxes[i].token = ""
+                s.accounts.background.boxes[i].reconnect = true
+                return true
+            }
+            if !restore_passive_cache(mut s, i) { return true }
+            let box = s.accounts.background.boxes[i]
+            let cursor = number_or_text(root, "historyId")
+            let missing = !valid_id(box.history)
+            let next = if missing { PassiveTask.Inbox } else if box.history != cursor { PassiveTask.History } else { PassiveTask.Count }
+            s.accounts.background.boxes[i].verified = true
+            if missing && valid_id(cursor) { s.accounts.background.boxes[i].history = move cursor }
+            if s.accounts.background.boxes[i].step == .Idle { s.accounts.background.boxes[i].step = next }
+            s.accounts.background.boxes[i].poll_at = now + passive_interval(s)
+        },
+        .Inbox => {
+            s.accounts.background.boxes[i].poll_at = now + passive_interval(s)
+            passive_page(mut s.accounts.background.boxes[i], root, s.accounts.book.items[i].cache_mail)
+        },
+        .Batch => { return passive_batch(mut s, i, reply.data) },
+        .History => {
+            s.accounts.background.boxes[i].poll_at = now + passive_interval(s)
+            s.accounts.background.boxes[i].step = .Idle
+            passive_changes(mut s.accounts.background.boxes[i], root, s.accounts.book.items[i])
+        },
+        .Count => {
+            s.accounts.background.boxes[i].step = .Idle
+            let unread = root.i64_or("messagesUnread", -1) ?? -1
+            if unread >= 0 && unread.to_u64() != s.accounts.book.items[i].unread {
+                s.accounts.book.items[i].unread = unread.to_u64()
+                return s.popup == .Account
+            }
+        },
+        .Header => { return passive_header(mut s, i, root) },
+        _ => {}
+    }
+    false
+}
+
+priv fn standby_step(mut s: App) -> bool needs { Platform, Network, Window } {
+    expire_indexes(mut s.accounts, s.seconds)
+    let changed = false
+    let task = s.accounts.background.active
+    if task != .Idle {
+        // A second switch can leave both a live outbox and a standby
+        // response for one owner. The write loop joins them atomically.
+        if (task is .Refresh | .Send) && other_account(s.accounts.book, s.accounts.background.owner) is .Some(i) {
+            if i < s.accounts.background.boxes.len() && s.accounts.background.boxes[i].writing { return false }
+        }
+        let reply = standby_reply() ?? return false
+        s.accounts.background.active = .Idle
+        let email = std.mem.replace(mut s.accounts.background.owner, "")
+        if task != .Discard && !s.sample && other_account(s.accounts.book, email) is .Some(i) {
+            changed = accept_passive(mut s, i, task, reply)
+        } else if !s.sample && !email.is_empty() && email == s.bound && s.accounts.book.current < s.accounts.book.items.len() &&
+            s.accounts.book.items[s.accounts.book.current].login.account == email {
+            changed = receive_selected(mut s, task, reply)
+        }
+        s.accounts.background.wake = 0
+    }
+    if s.sample || s.accounts.book.items.len() < 2 { return changed }
+    let now = account_time(s)
+    if s.accounts.background.wake > now { return changed }
+    if s.accounts.target.is_some() {
+        s.accounts.background.wake = now + 1000
+        return changed
+    }
+    if standby_due(mut s.accounts, now) is .Some(i) {
+        s.accounts.background.next = i + 1
+        if !start_passive(mut s, i) { s.accounts.background.wake = now + 250 }
+    }
+    changed
+}

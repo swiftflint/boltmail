@@ -1,0 +1,169 @@
+namespace boltmail
+
+priv struct Content {
+    draft: bool = false,
+    plain: str = "", rich: str = "", schema: Vec<str> = [],
+    paper: Vec<PaperNode> = [], spans: Vec<MailSpan> = [], pictures: Vec<MailPicture> = [],
+    links: Vec<str> = [], blocked: u64 = 0, invite: str = "",
+    attachments: Vec<Attachment> = [], misleading_link: bool = false
+}
+
+priv fn append_break(mut s: str) {
+    if !s.is_empty() && !s.ends_with("\n") { s.push("\n") }
+}
+
+// Work on tag-sized views. Large marketing emails often contain hundreds
+// of KiB of CSS and embedded images that never enter the text reader.
+priv fn attr(tag: str, key: str) -> str {
+    let i: u64 = 0
+    while i < tag.len() {
+        while i < tag.len() && tag.byte(i) <= 32 { i += 1 }
+        let name = i
+        while i < tag.len() && tag.byte(i) > 32 && tag.byte(i) != 61 { i += 1 }
+        let matched = tag[name..i].eq_ignore_ascii_case(key)
+        while i < tag.len() && tag.byte(i) <= 32 { i += 1 }
+        if i >= tag.len() || tag.byte(i) != 61 { continue }
+        i += 1
+        while i < tag.len() && tag.byte(i) <= 32 { i += 1 }
+        if i >= tag.len() { break }
+        let b = tag.byte(i)
+        let quoted = b == 34 || b == 39
+        if quoted { i += 1 }
+        let start = i
+        while i < tag.len() && (if quoted { tag.byte(i) != b } else { tag.byte(i) > 32 }) { i += 1 }
+        if matched && i - start <= 8192 { return html.decode_entities(tag[start..i].clone()) }
+        if matched && key == "src" && i - start <= 700000 && tag[start..i].starts_with("data:image/") {
+            return tag[start..i].clone()
+        }
+        if quoted && i < tag.len() { i += 1 }
+    }
+    ""
+}
+
+priv fn tag_end(source: str, start: u64) -> Option<u64> {
+    let delim: u8 = 0
+    for i in start..source.len() {
+        let c = source.byte(i)
+        if delim != 0 {
+            if c == delim { delim = 0 }
+        } else if c == 62 { return .Some(i) }
+        else if c == 34 || c == 39 { delim = c }
+    }
+    .None
+}
+
+priv fn closing_tag(source: str, name: str, from: u64) -> Option<u64> {
+    let i = from
+    while i < source.len() {
+        let at = source.find_from("</", i) ?? return .None
+        let end = at + 2 + name.len()
+        if end >= source.len() { break }
+        if (source.byte(end) == 62 || source.byte(end) <= 32) && source[at + 2..end].eq_ignore_ascii_case(name) {
+            return .Some(at)
+        }
+        i = at + 2
+    }
+    .None
+}
+
+priv fn unbase64(s: [u8]) -> Option<Vec<u8>> {
+    let kind: std.enc.Base64 = if !s.is_empty() && s[s.len() - 1] == 61 { .Url } else { .UrlNoPad }
+    let bytes = std.enc.base64_decode_vec(s, kind) ?? return .None
+    .Some(move bytes)
+}
+
+priv fn text_part(body: std.json.Cursor) -> Option<str> {
+    let data = sub(body, "data")
+    let raw = data.as_str_raw() ?? return .None
+    if raw.len() > 2097152 { return .None }
+    // Gmail's base64url alphabet is JSON-safe. Borrow the response for
+    // the common case and unescape only if a provider escaped a character.
+    let decoded = if unbase64(raw) is .Some(bytes) { move bytes }
+        else { unbase64(data.as_str() ?? return .None) ?? return .None }
+    .Some(std.Vec.into_str(move decoded) ?? return .None)
+}
+
+priv fn read_payload(c: std.json.Cursor, mut content: Content, depth: u64) {
+    if depth > 12 { return }
+    let mime_type = field(c, "mimeType").ascii_lower_str()
+    let name = field(c, "filename")
+    let body = sub(c, "body")
+    let size = body.u64_or("size", 0) ?? 0
+    let id = field(body, "attachmentId")
+    let calendar_part = mime_type == "text/calendar" || mime_type == "application/ics" ||
+        mime_type == "application/icalendar" || name.ascii_lower_str().ends_with(".ics")
+    if !content.draft && calendar_part && id.is_empty() && size <= 65536 && content.invite.is_empty() {
+        let calendar = text_part(body) ?? return
+        if calendar.len() <= 65536 { content.invite = move calendar }
+        return
+    }
+    if !name.is_empty() || !id.is_empty() || photo_mime(mime_type) || content.draft && calendar_part {
+        if content.attachments.len() < 32 {
+            let label = if name.is_empty() { if calendar_part { "invite.ics" } else { "Attachment" } } else { clean_line(name) }
+            let data = if id.is_empty() && size <= (if content.draft { MAIL_FILE_BYTES } else { 524288 }) { field(body, "data") } else { "" }
+            let cid = if photo_mime(mime_type) { content_id(c) } else { "" }
+            content.attachments.push(Attachment { id, name: label, mime: mime_type, size, data, cid })
+        }
+        return
+    }
+    if mime_type.starts_with("text/") && size <= 1572864 {
+        let source = text_part(body) ?? return
+        if mime_type == "text/plain" && content.plain.is_empty() {
+            content.plain = bounded(source, 262144).replace("\r\n", "\n").replace("\r", "\n").replace("\u{0}", "")
+        } else if mime_type == "text/html" && content.rich.is_empty() {
+            read_html(source, mut content)
+        }
+        return
+    }
+    let parts = sub(c, "parts")
+    let count: u64 = 0
+    while (parts.next_elem() ?? .None) is .Some(part) {
+        if count >= 64 { break }
+        read_payload(part, mut content, depth + 1)
+        count += 1
+    }
+}
+
+priv fn decoded_word(word: str) -> str {
+    if !word.starts_with("=?") || !word.ends_with("?=") || word.len() > 1024 { return word.clone() }
+    let p = word.split("?")
+    if p.len() != 5 { return word.clone() }
+    let kind = p[2].ascii_lower_str()
+    let decoded: Vec<u8> = if kind == "b" {
+        std.enc.base64_decode_vec(p[3], .Standard) ?? return word.clone()
+    } else if kind == "q" {
+        std.enc.percent_decode_bytes(p[3].replace("%", "%25").replace("_", " ").replace("=", "%")) ?? return word.clone()
+    } else { return word.clone() }
+    let charset = p[1].ascii_lower_str()
+    if charset is "iso-8859-1" | "latin1" | "windows-1252" | "cp1252" {
+        let out = std.bytes.Bytes.new()
+        let map = [8364u32,65533,8218,402,8222,8230,8224,8225,710,8240,352,8249,338,65533,381,65533,
+            65533,8216,8217,8220,8221,8226,8211,8212,732,8482,353,8250,339,65533,382,376]
+        for b in decoded { out.push_scalar(if b >= 128 && b < 160 { map[b.to_u64()-128] } else { b.to_u32() }) }
+        return std.bytes.Bytes.into_str_lossy(move out)
+    }
+    std.Vec.into_str(move decoded) ?? word.clone()
+}
+
+priv fn decoded_header(raw: str) -> str {
+    if !raw.contains("=?") { return clean_line(raw) }
+    let out = ""
+    let encoded = false
+    for word in raw.split_whitespace() {
+        let next = word.starts_with("=?") && word.ends_with("?=")
+        if !out.is_empty() && !(encoded && next) { out.push(" ") }
+        out.push(decoded_word(word))
+        encoded = next
+    }
+    clean_line(out)
+}
+
+priv fn parse_sender(header: str) -> (str, str) {
+    let from = decoded_header(header)
+    let p = from.rfind("<") ?? from.len()
+    let name = from[0..p].clone().trim().trim_matches("\"")
+    let address = if p < from.len() { from[p + 1..from.len()].clone().trim_matches(">").trim() } else { from.clone() }
+    let at = address.find("@") ?? address.len()
+    let label = if name.is_empty() || name == address { address[0..at].clone() } else { name.clone() }
+    (bounded(label, 120), bounded(address, 320))
+}

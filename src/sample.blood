@@ -1,0 +1,230 @@
+namespace boltmail
+
+// A completely offline account. No network request is permitted in sample
+// mode, including sends, unsubscribe requests and tracking lookups.
+priv fn sample_message(id: str, name: str, address: str, subject: str, snippet: str,
+    body: str, when: i64, unread: bool, pinned: bool) -> Mail {
+    Mail { id: id.clone(), thread: id.clone(), sender: name.clone(), address: address.clone(),
+        subject: subject.clone(), snippet: snippet.clone(), body: body.clone(), when,
+        loaded: true, verified: true, recipient: "alex@example.com", message_id: "<$id@example.com>",
+        flags: Flags { unread, starred: pinned, inbox: true, important: pinned } }
+}
+
+priv fn add_sample(mut mail: Vec<Mail>, name: str, address: str, subject: str, snippet: str,
+    body: str, when: i64, unread: bool, pinned: bool) {
+    let n = mail.len()
+    mail.push(sample_message("m$n", name, address, subject, snippet, body, when, unread, pinned))
+}
+
+priv fn sample_account(now: i64) -> Store {
+    let day = day_of(now)
+    let base = day * DAY
+    let mail: Vec<Mail> = []
+    add_sample(mut mail, "Amazon.nl", "shipment@amazon.nl", "Your package is out for delivery",
+        "is delivering your Sony WH-1000XM5 headphones today between 14:00 and 16:00",
+        "Hi Alex,\n\nYour package is out for delivery. We expect it to arrive today between 14:00 and 16:00.\n\nOrder #123-4567890-1234567\nSony WH-1000XM5 · Midnight Blue\n\nYou can check the delivery window from your calendar.",
+        now - 7, true, true)
+    add_sample(mut mail, "The Browser Company", "hello@arc.net", "An update on Arc for Mac",
+        "shared an update on pinned tabs and keyboard navigation in Arc for Mac",
+        "Hi Alex,\n\nWe made a few changes to make your day in Arc feel a little quieter. Pinned tabs open faster, and keyboard navigation now keeps your place as you switch spaces.\n\nThanks for all the thoughtful notes.\n\nThe Browser Company",
+        now - 56, false, true)
+    add_sample(mut mail, "Priya Bennett", "priya@example.com", "Re: Studio visit",
+        "asked if Thursday afternoon works for a design review at the library",
+        "Hey Alex,\n\nCan you make Thursday afternoon? I’ve reserved the library for our design review. The light is lovely after lunch, and the space is free until five.\n\nBring the print samples if you still have them. I’ll have the new proofs with me.\n\nSee you soon,\nPriya",
+        now - 132, true, true)
+    add_sample(mut mail, "OpenAI", "updates@openai.com", "Your monthly workspace report is ready",
+        "sent your workspace report for the month, including your most active projects",
+        "Your monthly report is ready.\n\nYou can review usage by project and see which teams have been most active this month. Workspace owners can download a copy from their account settings.\n\nOpenAI",
+        now - 16, false, false)
+    add_sample(mut mail, "Google Calendar", "calendar-notification@google.com", "Invitation: Design review",
+        "invited you to Design review with Priya Bennett at 2:30 PM",
+        "Priya Bennett has invited you to Design review.\n\nThe library · Studio 4\n\nBring the new print proofs and the prototype. We’ll review typography and spacing together.",
+        now - 31, true, false)
+    add_sample(mut mail, "Albert Heijn", "order@ah.nl", "Your groceries are packed",
+        "packed your groceries for delivery today between 18:00 and 20:00",
+        "Hi Alex,\n\nWe’ve packed your groceries. Your delivery window is 18:00–20:00 today.\n\nOrder #AH260019\nTotal €123.95\n\nSee you soon,\nAlbert Heijn",
+        now - 52, false, false)
+    add_sample(mut mail, "Linear", "notifications@linear.app", "New comments in Mobile redesign",
+        "shared Mira’s feedback on the new navigation in Mobile redesign",
+        "Mira commented on Mobile redesign.\n\n“I like the tighter spacing. Could we keep the current tab visible when the window is narrow?”\n\nAssigned to Alex Morgan · Design",
+        now - 78, true, false)
+    add_sample(mut mail, "1Password", "security@1password.com", "New sign-in on your account",
+        "detected a new sign-in on your account from Amsterdam, Netherlands",
+        "A new device signed in to your account.\n\nDevice   MacBook Pro\nLocation   Amsterdam, Netherlands\n\nIf this was you, you’re all set. Otherwise, check the devices listed in your account.",
+        now - 140, false, false)
+    add_sample(mut mail, "Figma", "notifications@figma.com", "You were mentioned in Brand explorations",
+        "sent a comment from Jon on the wordmark in Brand explorations",
+        "Jon mentioned you in Brand explorations.\n\n“The tighter version looks great at small sizes. Shall we review both options with the team tomorrow?”",
+        now - 191, false, false)
+    add_sample(mut mail, "Rubén Domínguez", "ruben@example.com", "The Amsterdam reading list",
+        "found the design book you discussed at lunch and offered to pick up a copy",
+        "Alex,\n\nI found the book we talked about at lunch. There are two copies at the small shop on the corner. Let me know if you want me to pick one up.\n\nRubén",
+        base - 113, false, false)
+    add_sample(mut mail, "GitHub", "notifications@github.com", "Release notes for desktop 2.4",
+        "announced version 2.4 with faster local search and new shortcuts for large projects",
+        "A new version is available.\n\nThis update includes local search, a refreshed file picker, and a handful of fixes for long-running projects.",
+        base - 211, true, false)
+    add_sample(mut mail, "Vercel", "notifications@vercel.com", "Deployment complete",
+        "finished deploying your preview of Studio. All checks passed",
+        "Preview deployment complete.\n\nProject   Studio\nBranch   typography\nStatus   Ready",
+        base - 285, false, false)
+    add_sample(mut mail, "Margaret Lin", "margaret@example.com", "Your place at Compile Amsterdam",
+        "confirmed your place at Compile Amsterdam. Doors open at 9:00",
+        "Thanks for registering, Alex.\n\nWe’ll be at the north entrance to meet everyone. Bring your confirmation email and a notebook.\n\nI’ll send the speaker list tomorrow.\n\nMargaret",
+        base - 380, false, false)
+    add_sample(mut mail, "Stripe", "receipts@stripe.com", "Receipt for Studio Pro",
+        "sent a receipt for your €24.00 monthly payment for Studio Pro",
+        "Payment received.\n\nStudio Pro · Monthly\nPaid by card ending 4242\nTotal €24.00\n\nThank you.",
+        base - 470, false, false)
+    add_sample(mut mail, "Notion", "team@notion.so", "A quieter way to plan the week",
+        "See what changed in calendar views and shared workspaces.",
+        "This month we’re looking at small ways to make planning easier.\n\nTry a weekly calendar view and a short list of priorities for each project.",
+        base - 850, false, false)
+    add_sample(mut mail, "Airbnb", "automated@airbnb.com", "Booking confirmed for Kyoto",
+        "Your host sent directions to the townhouse and a few favorite places nearby.",
+        "Your stay in Kyoto is confirmed.\n\nCheck-in is from 15:00. Your host will meet you at the courtyard gate and walk you to the townhouse.",
+        base - 1320, false, false)
+    add_sample(mut mail, "Slack", "updates@slack.com", "Your weekly team digest",
+        "Catch up on a few conversations you might have missed in the studio.",
+        "Here’s what happened in the studio this week.\n\nThe design team posted new proofs and the library project is ready for review.",
+        base - 1740, false, false)
+    add_sample(mut mail, "Sofia Martin", "sofia@example.com", "Friday dinner",
+        "Would you like to meet at the new place by the canal?",
+        "Hi Alex,\n\nWould you like to meet at the new place by the canal on Friday? I can get a table for seven.\n\nSofia",
+        base - 1880, true, false)
+    add_sample(mut mail, "Spotify", "hello@spotify.com", "Your release radar",
+        "New releases from artists in your library.", "A new week of releases is ready in your library.",
+        base - 2160, false, false)
+    add_sample(mut mail, "Dropbox", "no-reply@dropbox.com", "Your verification code is 580293",
+        "This code expires in ten minutes.", "Use 580293 to finish signing in. The code expires in ten minutes.",
+        now - 3, false, false)
+    add_sample(mut mail, "The Browser Company", "hello@arc.net", "Notes from the studio",
+        "A few of the details we’ve been working on lately.", "Thanks for reading our studio notes.",
+        base - 4500, false, false)
+    add_sample(mut mail, "Prize Desk", "offers@invalid.example", "Final warning, claim your prize",
+        "You have won. Verify your password to collect.", "This is a fictional example of a suspicious message.",
+        base - 5400, true, false)
+    mail[21].auth_failed = true
+    mail[21].verified = false
+    mail[4].invite = "BEGIN:VEVENT\r\nUID:review@example.com\r\nEND:VEVENT"
+    mail[13].attachments.push(Attachment { id: "", name: "Receipt.txt", size: 23, data: std.enc.base64_str("Studio Pro EUR 24 paid\n", .UrlNoPad) })
+    for i in [1u64, 3, 14, 16, 18, 20] {
+        mail[i].bulk = true
+        mail[i].one_click = true
+        mail[i].list_id = mail[i].sender.clone()
+        mail[i].unsubscribe = "https://example.com/leave/$i"
+    }
+    mail[2].labels.push("studio")
+    let notes = "Studio review\n\nBring the print samples and the new proofs.\n"
+    let stock = "Paper,Weight,Samples\nIvory,120,2\nNatural,160,2\n"
+    // The sample reader exercises the same inert link ranges as a live MIME message.
+    let sample = Content {}
+    read_html(r#"<p>Hi Alex,</p><p>Your package is <strong>out for delivery</strong>. We expect it to arrive today between 14:00 and 16:00.</p><p>Order #123-4567890-1234567<br>Sony WH-1000XM5 · Midnight Blue</p><p>You can <a href="https://www.amazon.nl/gp/your-account/order-history">check the delivery window</a> from your calendar.</p>"#, mut sample)
+    mail[0].body = move sample.rich
+    mail[0].links = move sample.links
+    mail[0].spans = move sample.spans
+    mail[2].attachments.push(Attachment { id: "", name: "Review notes.txt", size: notes.len(), data: std.enc.base64_str(notes, .UrlNoPad) })
+    mail[2].attachments.push(Attachment { id: "", name: "Paper samples.csv", size: stock.len(), data: std.enc.base64_str(stock, .UrlNoPad) })
+    mail[8].labels.push("travel")
+    for i in [4u64, 6, 7, 8, 10, 11] { mail[i].labels.push("CATEGORY_UPDATES") }
+    for i in 0..5 {
+        let m = sample_message("other$i", "Alex Morgan", "alex@example.com",
+            (["A few notes", "Autumn proofs", "Invoice reminder", "Lunch next week", "Photo selects"])[i],
+            "A note for the team", "Hi Priya,\n\nHere are the notes I mentioned yesterday.\n\nAlex",
+            now - (i.to_i64() + 1) * 190, false, false)
+        m.recipient = "priya@example.com"
+        m.flags = Flags { draft: i == 0 || i == 1, scheduled: i == 2, sent: i == 3 }
+        if i == 2 { m.when = now + DAY }
+        mail.push(move m)
+    }
+    let studio = sample_message("visit1", "Priya Bennett", "priya@example.com", "Studio visit",
+        "What day works for a visit to the studio?", "Hi Alex,\n\nWhat day works for a visit to the studio? I’d love to see how the proofs turned out.\n\nPriya",
+        now - 2 * DAY, false, false)
+    studio.thread = "m2"
+    studio.flags.inbox = false
+    mail.push(move studio)
+    let reply = sample_message("visit2", "Alex Morgan", "alex@example.com", "Re: Studio visit",
+        "I can bring the new samples on Thursday.", "Hi Priya,\n\nI can bring the new samples on Thursday. Would the library work for you? I’ll send the final proofs tomorrow.\n\nAlex",
+        now - DAY, false, false)
+    reply.thread = "m2"
+    reply.recipient = "priya@example.com"
+    reply.flags = Flags { sent: true }
+    mail.push(move reply)
+    let amazon = Order { key: "amazon:123", number: "123-4567890-1234567", domain: "amazon.nl",
+        vendor: "Amazon.nl", stage: SHIPPED, note: "Out for delivery", verified: true, source: "m0",
+        tracking: "TBA0000000000", carrier: "amazon", start: base + 840, end: base + 960,
+        items: [Item { name: "Sony WH-1000XM5 · Midnight Blue", price: "€279.00" }], total: "€279.00", updated: now - 7 }
+    let shopping = Order { key: "ah:260019", number: "AH260019", vendor: "Albert Heijn", domain: "ah.nl", verified: true,
+        source: "m5", stage: PACKED, start: base + 1080, end: base + 1200, total: "€123.95", updated: now - 52,
+        items: [Item { name: "AH Broccoli", price: "€2.69" },
+            Item { name: "AH Bruisend mineraalwater bloedsinaasappel", price: "€2.38", quantity: 2 },
+            Item { name: "AH Bruisend mineraalwater citroen", price: "€2.18", quantity: 2 },
+            Item { name: "AH Volkorenbrood", price: "€2.35" }, Item { name: "AH Havermout", price: "€1.55" },
+            Item { name: "AH Avocado", price: "€3.50", quantity: 2 }, Item { name: "Other groceries", price: "€109.30" }] }
+    mail[0].order = amazon.key.clone()
+    mail[5].order = shopping.key.clone()
+    let events: Vec<Event> = [
+        Event { id: "coffee", title: "Coffee with Jules", location: "Bocca Coffee", start: base + 570, end: base + 615, color: 3 },
+        Event { id: "sync", title: "Weekly sync", start: base + 645, end: base + 690, color: 0, repeat: "WEEKLY" },
+        Event { id: "review", uid: "review@example.com", title: "Design review", location: "The library · Studio 4",
+            organizer: "priya@example.com", response: "needsAction", start: base + 870, end: base + 930, color: 1 },
+        Event { id: "walk", title: "Canal walk", start: base - DAY + 975, end: base - DAY + 1020, color: 4 },
+        Event { id: "sprint", title: "Print proofs", start: base - DAY + 660, end: base - DAY + 750, color: 1 },
+        Event { id: "prep", title: "Studio planning", start: base + DAY + 630, end: base + DAY + 690, color: 4 },
+        Event { id: "visit", title: "Site visit", start: base + 2 * DAY + 780, end: base + 2 * DAY + 890, color: 0 },
+        Event { id: "office", title: "Studio closed", start: base + 2 * DAY, end: base + 3 * DAY, all_day: true, color: 3 },
+        Event { id: "photos", title: "Photo selects", start: base - 2 * DAY + 790, end: base - 2 * DAY + 870, color: 0 },
+        Event { id: "prints", title: "Proofs due", start: base - 3 * DAY, end: base - 2 * DAY, all_day: true, color: 1 }
+    ]
+    Store { account: "alex@example.com", mail, events, orders: [amazon, shopping],
+        calendars: [Calendar { id: "primary", name: "Personal", primary: true, writable: true }],
+        labels: [Label { id: "studio", name: "Studio", tone: 1 }, Label { id: "travel", name: "Travel", tone: 2 }] }
+}
+
+// The interactive demo exercises the same visibility and scroll controls
+// as real accounts, without injecting demo calendars into synced data.
+priv fn sample_calendars(mut s: App) {
+    s.store.calendars = [
+        Calendar { id: "work", name: "Work", writable: true, color: "#2977ff" },
+        Calendar { id: "primary", name: "Personal", primary: true, writable: true, color: "#db4587" },
+        Calendar { id: "health", name: "Health", writable: true, color: "#199659" },
+        Calendar { id: "family", name: "Family", writable: true, color: "#e07912" },
+        Calendar { id: "birthdays", name: "Birthdays", color: "#7d4feb" },
+        Calendar { id: "holidays", name: "Holidays", visible: false, color: "#4194f6" }
+    ]
+    s.prefs.hidden.push("holidays")
+    for e in mut s.store.events {
+        if e.id == "walk" { e.calendar = "health" }
+        else if e.id == "visit" { e.calendar = "family" }
+        else if e.id != "coffee" && e.id != "review" { e.calendar = "work" }
+    }
+}
+
+// People who have gone quiet, so the demo can show the waiting list.
+priv fn sample_silence(mut s: App) {
+    let notes: [(str, str, i64); 3] = [("margaret@example.com", "Quote for the gallery prints", 6), ("jules@example.com", "Dates for the October shoot", 9),
+        ("ruben@example.com", "Contract for the book cover", 16)]
+    for i in 0..3 {
+        let (to, subject, days) = notes[i]
+        let m = sample_message("quiet$i", "Alex Morgan", "alex@example.com", subject, "Could you let me know what you think?",
+            "Hi,\n\nCould you let me know what you think?\n\nAlex", s.now - days * DAY - 45, false, false)
+        m.recipient = to.clone()
+        m.flags = Flags { sent: true }
+        s.store.mail.push(move m)
+    }
+}
+
+// Fill the same bounded header window as a connected account. This is only
+// reached with both --demo and --full-inbox, for repeatable input replays.
+priv fn fill_sample(mut mail: Vec<Mail>, now: i64) {
+    for n in mail.len()..HEADER_LIMIT {
+        let age = n.to_i64() * 689
+        let unread = n % 5 == 0
+        let who = n % 18
+        mail.push(Mail { id: "extra$n", thread: "thread$n", message_id: "<batch$n@example.com>",
+            sender: "Studio ${who + 1}", address: "studio$who@example.org", recipient: "alex@example.com",
+            subject: "Production notes for edition $n", when: now - age, verified: true,
+            snippet: "shared the print schedule, vendor changes, open questions and updated page proofs for edition $n.",
+            flags: Flags { inbox: true, unread }, labels: ["INBOX", "CATEGORY_PERSONAL"] })
+    }
+}

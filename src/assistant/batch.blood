@@ -1,0 +1,166 @@
+namespace boltmail
+
+// Replies written ahead of time. They are text on this device only: this file
+// never saves a server draft, queues mail or sends. The only way out is the
+// normal composer, where the person presses Send.
+@derive(std.Json)
+priv struct ReadyReply { id: str, thread: str = "", sender: str = "", subject: str = "", text: str, when: i64 = 0 }
+
+priv const REPLY_COUNT: u64 = 10
+priv const REPLY_LOAD_SECONDS: i64 = 20
+
+priv struct ReplyBatch {
+    active: bool = false, scan: MailScan = MailScan {}, queue: Vec<str> = [],
+    current: str = "", loading: str = "", wait_until: i64 = 0, serial: u64 = 0, engine: Engine = .Rules,
+    total: u64 = 0, done: u64 = 0, failed: u64 = 0, issue: str = ""
+}
+
+priv fn start_replies(mut s: App) needs { Platform } {
+    if s.replies.active { return }
+    prune_replies(mut s)
+    let room = REPLY_COUNT - std.num.min(REPLY_COUNT, s.prefs.replies.len())
+    if room == 0 { notice(mut s, "Review or discard these replies first"); return }
+    if s.demo_only {
+        let q = begin_scan(s, .Important, 0, room)
+        scan_mail(s, mut q, 0)
+        if q.rows.is_empty() { notice(mut s, "No important emails need a reply right now.") }
+        for item in q.rows {
+            let m = item.mail
+            let words = m.sender.split_whitespace()
+            let name = if words.is_empty() { "there" } else { words[0].clone() }
+            s.prefs.replies.push(ready_reply(m, "Hi $name,\n\nThanks for your message about “${m.subject}”.\n\nThis is an example. With your account and a model connected, Boltmail writes this reply from the conversation."))
+        }
+        return
+    }
+    if !assistant_ready(s) { notice(mut s, "Choose a model in Settings → Intelligence to draft replies"); return }
+    s.replies = ReplyBatch { active: true, serial: s.replies.serial + 1, engine: active_engine(s.ai), scan: begin_scan(s, .Important, 0, room) }
+}
+
+priv fn ready_reply(m: Mail, text: str) -> ReadyReply {
+    ReadyReply { id: m.id.clone(), thread: m.thread.clone(), sender: bounded(sender_display(m), 120), subject: bounded(m.subject, 240), text: text.clone(), when: m.when }
+}
+
+priv fn batch_running(s: App) -> bool {
+    if s.ai.running is .Some(job) { return job.unattended }
+    false
+}
+
+priv fn stop_replies(mut s: App, reason: str) needs { Network } {
+    if !s.replies.active { return }
+    if batch_running(s) { halt_model(mut s.ai) }
+    s.replies = ReplyBatch { serial: s.replies.serial + 1, issue: reason.clone() }
+}
+
+priv fn finish_replies(mut s: App) {
+    let done = s.replies.done
+    let failed = s.replies.failed
+    let issue = if s.replies.total == 0 { "No important emails need a reply right now." }
+        else if failed > 0 { "$failed couldn’t be drafted. Your mail is unchanged." } else { "" }
+    s.replies = ReplyBatch { serial: s.replies.serial + 1, issue }
+    if done > 0 { notice(mut s, if done == 1 { "1 reply ready to review. Nothing was sent." } else { "$done replies ready to review. Nothing was sent." }) }
+}
+
+priv fn skip_reply(mut s: App, failed: bool) {
+    if !s.replies.queue.is_empty() { let _ = s.replies.queue.remove(0) ?? return }
+    s.replies.current = ""
+    s.replies.loading = ""
+    if failed { s.replies.failed += 1 }
+}
+
+// One request at a time, after anything the person asked for directly.
+priv fn batch_step(mut s: App) -> bool needs { Platform, Network } {
+    if !s.replies.active { return false }
+    if !assistant_ready(s) || s.replies.engine != active_engine(s.ai) {
+        stop_replies(mut s, "Stopped because the account or model changed.")
+        return true
+    }
+    if s.replies.scan.active {
+        let q = std.mem.replace(mut s.replies.scan, MailScan {})
+        if !q.indexed { q = begin_scan(s, .Important, 0, q.limit) }
+        scan_mail(s, mut q, Platform.millis() + 4)
+        if q.active { s.replies.scan = move q; return false }
+        for item in q.rows { s.replies.queue.push(item.mail.id.clone()) }
+        s.replies.total = s.replies.queue.len()
+        return true
+    }
+    if s.ai.running.is_some() || s.ai.cancelled || s.ai.testing || s.writer.pending || s.chat.lookup.is_some() { return false }
+    // A request that vanished was cancelled elsewhere. Don't repeat or bill it again.
+    if !s.replies.current.is_empty() { skip_reply(mut s, true); return true }
+    if s.replies.queue.is_empty() { finish_replies(mut s); return true }
+    let id = s.replies.queue[0].clone()
+    let i = bring_in(mut s, id) ?? { skip_reply(mut s, true); return true }
+    if !s.store.mail[i].loaded {
+        if s.replies.loading != id {
+            s.replies.loading = id
+            s.replies.wait_until = s.seconds + REPLY_LOAD_SECONDS
+            load_full(mut s, i, .None)
+            return false
+        }
+        if s.seconds < s.replies.wait_until { return false }
+        skip_reply(mut s, true)
+        return true
+    }
+    let m = s.store.mail[i]
+    // Check again with the full text: it may be private or already answered.
+    if !allowed_excerpt(s, m, mail_insight(s, m)) || !can_read_part(m) || !thread_row(s, i).latest { skip_reply(mut s, false); return true }
+    let job = reply_context(s, i, s.replies.engine, s.replies.serial) ?? { skip_reply(mut s, true); return true }
+    job.unattended = true
+    if !start_analysis(job, s.ai.settings) { stop_replies(mut s, "Couldn’t start the model. Check Intelligence settings."); return true }
+    s.replies.current = id
+    s.replies.loading = ""
+    s.ai.running = .Some(move job)
+    true
+}
+
+priv fn batch_result(mut s: App, job: AnalysisRequest, result: Reply) -> bool {
+    if !s.replies.active || job.serial != s.replies.serial || job.id != s.replies.current { return false }
+    if result.status != 200 {
+        // A bad key, limit or outage affects every remaining message too.
+        s.replies = ReplyBatch { serial: s.replies.serial + 1, issue: assistant_failure(job.engine, result.status) }
+        return true
+    }
+    let text = assistant_text(job, result.data)
+    let source = find_mail(s.store.mail, job.id)
+    if text.is_empty() || source.is_none() { skip_reply(mut s, true); return true }
+    s.prefs.replies.push(ready_reply(s.store.mail[source ?? 0], text))
+    s.replies.done += 1
+    skip_reply(mut s, false)
+    note_change(mut s)
+    true
+}
+
+// A reply is out of date once the conversation moves or an answer is queued.
+priv fn prune_replies(mut s: App) {
+    let keep: Vec<ReadyReply> = []
+    for item in s.prefs.replies {
+        let stale = false
+        for q in s.queue { if !item.thread.is_empty() && q.draft.thread == item.thread { stale = true } }
+        if find_mail(s.store.mail, item.id) is .Some(i) {
+            if !can_read_part(s.store.mail[i]) || !thread_row(s, i).latest { stale = true }
+        }
+        if !stale { keep.push(item.clone()) }
+    }
+    if keep.len() != s.prefs.replies.len() {
+        s.prefs.replies = move keep
+        note_change(mut s)
+    }
+}
+
+priv fn open_ready_reply(mut s: App, n: u64) needs { Platform } {
+    if n >= s.prefs.replies.len() { return }
+    let item = s.prefs.replies[n].clone()
+    for j in 0..s.tabs.len() { if s.tabs[j].reply_for == item.id { resume_compose(mut s, j); return } }
+    let i = bring_in(mut s, item.id) ?? return notice(mut s, "The original message is no longer on this device")
+    let m = s.store.mail[i]
+    let draft = reply_draft(m, false)
+    draft.text = if s.prefs.signature.is_empty() { item.text.clone() } else { "${item.text}\n\n${s.prefs.signature}" }
+    dismiss(mut s)
+    s.current = i
+    open_compose_sheet(mut s)
+    begin_compose(mut s, move draft, "", 4)
+    s.tabs[s.tab].context = item.id.clone()
+    s.tabs[s.tab].reply_for = item.id.clone()
+    s.tabs[s.tab].title = "Reply"
+    s.form.dirty = true
+    s.recovery_due = s.seconds + 2
+}

@@ -1,0 +1,132 @@
+namespace boltmail
+
+priv fn sales_mail(n: i64) -> Mail {
+    let m = example_mail()
+    m.id = "promo$n"
+    m.address = "offers@example.test"
+    m.sender = "Store"
+    m.subject = "Exclusive offer number $n"
+    m.snippet = "Get 30% off, shop now"
+    m.when = (90 + n) * DAY
+    move m
+}
+
+priv fn sales_account(discarded: i64) -> App needs { Platform } {
+    let s = spam_state(.OpenAI)
+    s.prefs.auto_spam = true
+    s.library.transient = true
+    let chunk = MailBlock {}
+    for i in 0..4 {
+        let m = sales_mail(i.to_i64())
+        if i.to_i64() < discarded { m.flags = changed(m.flags, .Trash) }
+        if !pack_mail(mut chunk, m, .Updates, "") { return App {} }
+    }
+    if !publish_block(mut s.library, move chunk) { return App {} }
+    s.store.mail[0] = sales_mail(5)
+    update_insight(mut s, 0)
+    move s
+}
+
+test "repetitive promotions need independent evidence and repeated unread discards before an automatic spam move" {
+    provide { Platform } {
+        for n in 0..4 {
+            let s = sales_account(n.to_i64())
+            let m = sales_mail(5)
+            let prior = campaign_history(s.library, m)
+            assert prior.similar == 4 && prior.discarded == n.to_i64() && !prior.engaged
+            assert sender_rank(s, m, true).score == (if n < 2 { 72 } else { 93 })
+            assert may_file_spam(s, m, true) == (n >= 2)
+            assert !may_file_spam(s, m, false)
+            assert (mail_insight(s, m).group == .Review) == (n >= 2)
+            assert !routed_to_review(s.prefs, mail_insight(s, m), m.id)
+        }
+    }
+}
+
+test "sender history excludes unrelated topics, future messages, different addresses, deleted and old offers" {
+    provide { Platform } {
+        let s = sales_account(4)
+        let m = sales_mail(2)
+        assert campaign_history(s.library, m).similar == 2
+        m.when += 62 * DAY
+        assert campaign_history(s.library, m).similar == 0
+        m = sales_mail(5)
+        m.address = "friend@example.test"
+        assert campaign_history(s.library, m).similar == 0
+        m = sales_mail(5)
+        m.subject = "Can we talk?"
+        m.snippet = "What time would be good?"
+        assert campaign_history(s.library, m).similar == 0
+        s.library.entries[0].removed = true
+        assert campaign_history(s.library, sales_mail(5)).similar == 3
+    }
+}
+
+test "personal engagement and membership prevent campaign escalation even if a model flags it" {
+    provide { Platform } {
+        for n in 0..7 {
+            let s = sales_account(3)
+            let m = sales_mail(5)
+            if n == 0 { s.library.entries[3].flags.starred = true }
+            if n == 1 { s.library.entries[3].opened = true }
+            if n == 2 { s.library.entries[3].flags.unread = false }
+            if n == 3 { m.list_id = "news.example.test" }
+            if n == 4 { m.one_click = true }
+            if n == 5 { teach(mut s.prefs.lessons, m, false) }
+            if n == 6 {
+                let sent = example_mail()
+                sent.flags = Flags { sent: true }
+                sent.recipient = "Store <offers@example.test>"
+                let block = MailBlock {}
+                assert pack_mail(mut block, sent, .Updates, "")
+                assert publish_block(mut s.library, move block)
+                assert wrote_to(s.library, m.address)
+            }
+            assert !may_file_spam(s, m, true)
+            assert mail_insight(s, m).group != .Review
+        }
+    }
+}
+
+test "likelihood is visible by default and review ranks by evidence before date" {
+    provide { Window } {
+        let s = spam_state(.Rules)
+        let m = example_mail()
+        m.id = "urgent"
+        m.when = 50
+        m.subject = "You have won! Pay a processing fee."
+        s.store.mail.push(move m)
+        rebuild_mail(mut s)
+        assert s.insights[0].confidence == 62 && s.insights[1].confidence == 98
+        assert s.rows.len() == 2 && !s.prefs.separate_spam
+        s.review_tab = .Junk
+        prepare_review(mut s)
+        assert s.review_rows.len() == 2 && s.review_rows[0].index == 1
+        review_action(mut s, .Trust(0))
+        assert s.insights[0].group != .Review && s.insights[1].group == .Review
+    }
+}
+
+test "a newest-first pre-upgrade mailbox revisits sales after older discards become available" {
+    provide { Platform } {
+        let s = indexed_fixture(0)
+        let block = MailBlock {}
+        for n in 0..5 {
+            let m = sales_mail(5 - n.to_i64())
+            if n > 1 { m.flags = changed(m.flags, .Trash) }
+            assert pack_mail(mut block, m, .Personal, "")
+            block.refs[n].campaign = ""
+        }
+        assert publish_block(mut s.library, move block)
+        s.library.book.classifier = 5
+        s.library.book.analyzed = 5
+        prepare_classifier(mut s)
+        for _ in 0..5 {
+            s.ai.next_scan = 0
+            let _ = repair_categories(mut s)
+        }
+        assert !repairing(s) && !s.library.book.ranking_signals && s.library.book.analyzed == 5
+        assert FOCUS[s.library.entries[0].group.to_u64()] == .Review
+        assert s.sync.pending.is_empty()
+    }
+}

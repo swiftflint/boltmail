@@ -1,0 +1,91 @@
+namespace boltmail
+
+// Retain the source colors in the message. These are paint-time decisions,
+// so changing appearance doesn't invalidate geometry or change copy ranges.
+priv fn neutral_paper(color: u32) -> bool {
+    if color > 0xffffff { return false }
+    let r = color >> 16
+    let g = (color >> 8) & 255
+    let b = color & 255
+    let high = std.num.max(r, std.num.max(g, b))
+    let low = std.num.min(r, std.num.min(g, b))
+    // Even a very light rose or green can carry meaning. Accept only a
+    // narrow spread plus the cool grays used for neutral card outlines.
+    high - low <= 5 || high - low <= 10 && b >= g && g >= r && g - r <= 5
+}
+
+priv fn paper_surface(source: u32, dark: bool) -> u32 {
+    if !neutral_paper(source) { return source }
+    let shade = paper_lightness(source)
+    if dark && shade >= 184 {
+        let gray = 26 + (255 - shade) * 4 / 5
+        return gray.to_u32() * 0x010101
+    }
+    if !dark && shade <= 72 {
+        let gray = 255 - shade * 3 / 5
+        return gray.to_u32() * 0x010101
+    }
+    source
+}
+
+// Linear sRGB in ten-thousandths, sampled every eight channel values.
+// Interpolation keeps the contrast check inexpensive on long newsletters.
+priv const INK_CURVE: [i64; 33] = [
+    0, 24, 52, 91, 144, 212, 296, 395, 513, 648, 802, 976,
+    1170, 1384, 1620, 1878, 2159, 2462, 2789, 3140, 3515, 3916, 4342, 4793,
+    5271, 5776, 6308, 6867, 7454, 8070, 8714, 9387, 10000
+]
+
+priv fn linear_ink(channel: u32) -> i64 {
+    let i = (channel / 8).to_u64()
+    let span = if i == 31 { 7i64 } else { 8i64 }
+    INK_CURVE[i] + (INK_CURVE[i + 1] - INK_CURVE[i]) * (channel % 8).to_i64() / span
+}
+
+priv fn paper_luma(color: u32) -> i64 {
+    (linear_ink((color >> 16) & 255) * 2126 + linear_ink((color >> 8) & 255) * 7152 +
+        linear_ink(color & 255) * 722) / 10000
+}
+
+priv fn readable_ink(ink: u32, surface: i64, ratio: i64) -> bool {
+    let light = paper_luma(ink)
+    (std.num.max(light, surface) + 500) * 10 >= (std.num.min(light, surface) + 500) * ratio
+}
+
+priv fn paper_ink(face: PaperFont) -> u32 {
+    let surface = paper_luma(face.surface)
+    let target = if surface < 1792 { 0xffffffu32 } else { 0x000000u32 }
+    let ratio = if face.size >= 24 || face.size >= 19 && face.weight >= 600 { 30i64 } else { 45i64 }
+    let color = face.ink
+    if color == CLEAR_INK { color = if target == 0 { 0x17181au32 } else { 0xf3f3f4u32 } }
+    if readable_ink(color, surface, ratio) { return color }
+    // Preserve the hue of a sender's link or brand text when lifting it
+    // off the new paper. Never apply this to an image or a background.
+    for step in 1..10 {
+        let shade = blend(color, target, step.to_u32() * 10)
+        if readable_ink(shade, surface, ratio) { return shade }
+    }
+    target
+}
+
+priv fn themed_paper(source: PaperNode, dark: bool) -> PaperNode {
+    let n = source
+    if n.font.fixed { return n }
+    let surface = paper_surface(n.font.surface, dark)
+    if n.paper != CLEAR_INK { n.paper = paper_surface(n.paper, dark) }
+    if n.font.surface != surface && neutral_paper(n.font.ink) {
+        let strength = paper_lightness(n.font.ink)
+        let gray = if dark { std.num.max(135, 246 - strength * 3 / 4) }
+            else { std.num.min(110, 23 + (255 - strength) * 3 / 4) }
+        n.font.ink = gray.to_u32() * 0x010101
+    }
+    if n.border > 0 {
+        let edge = if n.edge == CLEAR_INK { 0xdce0e5u32 } else { n.edge }
+        if neutral_paper(edge) && n.font.surface != surface {
+            let contrast = std.num.clamp(std.i64.abs(paper_lightness(edge) - paper_lightness(n.font.surface)), 27, 128)
+            n.edge = blend(surface, if dark { 0xffffff } else { 0 }, (contrast * 100 / 255).to_u32())
+        }
+    }
+    n.font.surface = surface
+    n
+}

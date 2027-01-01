@@ -1,0 +1,306 @@
+namespace boltmail
+
+// Local rules run on every header. Model traffic uses a separate worker.
+priv fn can_process(s: App) -> bool {
+    !s.sample && !s.demo_only && !s.bound.is_empty() && s.sync.verified && !s.sync.paused
+}
+
+priv fn active_engine(ai: Intelligence) -> Engine {
+    let source = engine_for(ai.settings.provider)
+    if source == .Automatic && ai.apple != .Ready &&
+       !(std.os.macos() && (ai.apple is .Unknown | .Checking)) { return .Rules }
+    source
+}
+
+priv fn queue_analysis(mut s: App, m: Mail, detail: bool) {
+    if !detail && (try s.library.lookup.get_str(m.id)) is .Ok(index) {
+        let saved = s.library.entries[index].model
+        if saved != 0 && saved != AWAITING_MODEL { return }
+    }
+    if !detail && std.os.macos() && s.ai.settings.provider == "automatic" { s.ai.arrivals = true }
+    let source = active_engine(s.ai)
+    if source == .Rules || !can_process(s) || !valid_id(m.id) { return }
+    if (try s.ai.lookup.get_str(m.id)) is .Ok(i) {
+        if !detail { return }
+        // Repair old mistranslations only when opened. An empty detail is a
+        // completed attempt, including a rejected answer. Never loop on it.
+        let cached = s.ai.notes.items[i]
+        if cached.detail && cached.author == annotation_author(source) &&
+            (cached.summary.is_empty() || summary_matches_mail(m, cached)) { return }
+    }
+    if s.ai.running is .Some(job) {
+        if job.purpose == .Classify && (job.id == m.id || job.batch.contains(m.id)) && (job.detail || !detail) { return }
+    }
+    if !detail {
+        // A replayed history change must not replace a waiting reader
+        // summary with a shorter notification preview.
+        for job in s.ai.queue { if job.id == m.id { return } }
+    }
+    let base = personal_insight(m, s.prefs)
+    if !can_enrich(m, s.prefs, base) || !detail && (base.fixed || m.flags.starred ||
+        !m.order.is_empty() || !m.invite.is_empty() || !choice_for(s.prefs.choices, m.id).is_empty()) { return }
+    let data = model_input(m, detail)
+    if data.is_empty() { return }
+    let id = m.id.clone()
+    if detail { s.ai.queue.retain { j => j.id != id } }
+    // Reader jobs are newest first. Arrivals follow in FIFO order. Give
+    // up the oldest preview first when a burst fills the queue.
+    if s.ai.queue.len() >= 256 {
+        let drop = 0u64
+        while drop < s.ai.queue.len() && s.ai.queue[drop].detail { drop += 1 }
+        if drop == s.ai.queue.len() {
+            if !detail { return }
+            drop -= 1
+        }
+        let _ = s.ai.queue.remove(drop) ?? return
+    }
+    let job = AnalysisRequest { id, engine: source, data, detail }
+    if detail { s.ai.queue.insert(0, move job) ?? return }
+    else { s.ai.queue.push(move job) }
+}
+
+// A queued message can change folders or leave the working set while the
+// model is busy. Recheck the latest flags and sender rules before disclosure.
+priv fn pending_analysis_allowed(s: App, id: str) -> bool needs { Platform } {
+    if find_mail(s.store.mail, id) is .Some(i) {
+        let m = s.store.mail[i]
+        return can_enrich(m, s.prefs, personal_insight(m, s.prefs))
+    }
+    let i = s.library.lookup.get_str(id) ?? return false
+    let row = s.library.entries[i]
+    if row.removed || row.file == 0 { return false }
+    let headers = library_read(s.library, MAIL_HEADERS + row.file.to_i32())
+    let m = cached_header(headers, expand_ref(s.library, i)) ?? return false
+    can_enrich(m, s.prefs, personal_insight(m, s.prefs))
+}
+
+priv fn inspect_reader(mut s: App) {
+    if s.page != .Reader || s.current >= s.store.mail.len() || !s.store.mail[s.current].loaded { return }
+    if s.ai.inspected == s.store.mail[s.current].id { return }
+    s.ai.inspected = s.store.mail[s.current].id.clone()
+    load_brief(mut s)
+    queue_analysis(mut s, s.store.mail[s.current], true)
+}
+
+priv fn halt_model(mut ai: Intelligence) needs { Network } {
+    if ai.running.is_some() {
+        if ai.apple == .Checking { ai.apple = .Unknown }
+        Network.model_cancel()
+        ai.cancelled = true
+        ai.running = .None
+    }
+    ai.dialogue = ModelDialogue {}
+    ai.testing = false
+}
+
+priv fn start_analysis(job: AnalysisRequest, settings: IntelligenceSettings) -> bool needs { Network } {
+    if job.engine == .Automatic {
+        return Network.submit(25, "APPLE", "", apple_payload(job), "", "") == 1
+    }
+    if agent_source(job.engine) { return agent_start(job, settings.tool) }
+    if job.engine == .OpenAI { return submit_api(job, settings.openai) }
+    if job.engine == .Gemini { return submit_api(job, settings.gemini) }
+    if job.engine == .Anthropic { return submit_api(job, settings.anthropic) }
+    false
+}
+
+priv fn model_failure(status: i32) -> str {
+    match status {
+        401 | 403 => "Check the API key and model access.",
+        429 => "The provider is busy or out of credit.",
+        400 | 404 => "Try a different model or API key.",
+        200 => "The model didn’t return a usable category.",
+        _ => "Couldn’t reach the model. Check your connection."
+    }
+}
+
+priv fn finish_analysis(mut s: App, job: AnalysisRequest, reply: Reply) -> bool needs { Platform, Network } {
+    if job.purpose == .Ask { return chat_result(mut s, job, reply) }
+    if job.purpose == .PlanWrite { return plan_result(mut s, job, reply) }
+    if job.unattended { return batch_result(mut s, job, reply) }
+    if job.purpose == .DraftReply { return reply_result(mut s, job, reply) }
+    if job.probe {
+        record_availability(mut s, apple_state(reply))
+        return s.page == .Settings || s.page == .Reader
+    }
+    let issue = if agent_source(job.engine) { agent_failure(job.engine, reply.status) } else { model_failure(reply.status) }
+    if !job.batch.is_empty() {
+        if job.engine != active_engine(s.ai) || !can_process(s) { return false }
+        if reply.status == 200 {
+            if batch_decisions(job, reply.data) is .Some(decisions) {
+                return commit_labels(mut s, job, decisions)
+            }
+        }
+        // Keep the cursor at the first unanswered item. A provider failure
+        // must never skip an archive or keep billing in a tight retry loop.
+        if job.history { s.library.book.history_paused = true; note_change(mut s) }
+        else { decline_batch(mut s, job) }
+        s.ai.status = issue
+        s.ai.retry = s.seconds + if reply.status == 401 || reply.status == 403 { 600i64 } else { 60i64 }
+        return s.page == .Settings
+    }
+    let result: Option<Annotation> = if reply.status == 200 { parse_annotation(job, reply.data) } else { .None }
+    if job.trial {
+        if s.popup != .Provider || !s.ai.testing { return false }
+        s.ai.testing = false
+        if result.is_none() { s.error = issue; return true }
+        confirm_provider(mut s)
+        return true
+    }
+    if job.engine != active_engine(s.ai) || !can_process(s) { return false }
+    let item = result ?? {
+        if job.history && !(job.engine == .Automatic && field(std.json.Cursor.new(reply.data), "status") == "declined") {
+            // A broken key, account limit or outage must not submit the
+            // rest of an archive. Resume explicitly from the same row.
+            s.library.book.history_paused = true
+            note_change(mut s)
+        } else { let _ = record_decision(mut s, job, MODEL_DECLINED) }
+        if job.engine == .Automatic {
+            // A refusal applies to this message only. If system availability
+            // changed, use local labels and re-probe on later activity.
+            if field(std.json.Cursor.new(reply.data), "status") != "declined" {
+                record_availability(mut s, apple_state(reply))
+            }
+            return s.page == .Settings
+        }
+        s.ai.status = issue
+        // Don't bill twice for a failed or unparsable result. Continue with
+        // later messages after a quiet period. Local rules remain active.
+        s.ai.retry = s.seconds + if reply.status == 401 || reply.status == 403 { 600i64 } else { 60i64 }
+        return s.page == .Settings
+    }
+    s.ai.status = ""
+    let decision = focus_code(inference_category(item.category) ?? return false).to_u8()
+    if !job.history {
+        s.ai.notes.account = s.bound.clone()
+        item.ready = approved_brief(s, item)
+        if item.ready && !cache_brief(s, item) { s.ai.status = "Couldn’t save this highlight for offline reading." }
+        record_annotation(mut s.ai, move item)
+    }
+    let changed = record_decision(mut s, job, decision)
+    note_change(mut s)
+    if find_mail(s.store.mail, job.id) is .Some(i) {
+        if i < s.insights.len() {
+            update_insight(mut s, i)
+            if decision == focus_code(.Review).to_u8() { spam_suggestion(mut s, job) }
+            count_and_filter(mut s)
+        }
+        if i == s.current && s.page == .Reader { load_brief(mut s) }
+        return true
+    }
+    changed || job.history && s.page == .Settings
+}
+
+priv fn brief_job(job: AnalysisRequest, id: str, source: Engine) -> bool {
+    job.purpose == .Classify && job.detail && !job.history && !job.probe && !job.trial &&
+        job.engine == source && job.id == id
+}
+
+// Only the selected message's body and detail request own this indicator.
+// Label batches, a provider test and other open messages can all run here too.
+priv fn waiting_for_brief(s: App) -> bool {
+    if s.page != .Reader || s.form.fields.is_empty() || s.current >= s.store.mail.len() ||
+        s.current >= s.insights.len() || has_highlights(s) || !can_process(s) || s.seconds < s.ai.retry { return false }
+    let source = active_engine(s.ai)
+    let m = s.store.mail[s.current]
+    let part = s.reader.reply
+    if source == .Rules || !eligible_for_model(m, s.insights[s.current]) ||
+        (folded_reply(part) && part.end - part.start < 240) { return false }
+    if !m.loaded {
+        return fetching(s.sync, .Message, m.id) && (s.reader.waiting_brief || can_enrich(m, s.prefs, s.insights[s.current]))
+    }
+    if s.ai.running is .Some(job) && brief_job(job, m.id, source) { return true }
+    for job in s.ai.queue {
+        if !job.detail { break }
+        if brief_job(job, m.id, source) { return true }
+    }
+    false
+}
+
+priv fn update_brief_wait(mut s: App) -> bool {
+    if s.page != .Reader { return false }
+    let waiting = waiting_for_brief(s)
+    if s.reader.waiting_brief == waiting { return false }
+    if s.scroll > 0 && s.reader.brief_anchor < 0 { s.reader.brief_anchor = brief_space(s) }
+    s.reader.waiting_brief = waiting
+    true
+}
+
+priv fn model_step(mut s: App) -> bool needs { Network, Platform } {
+    let redraw = advance_model(mut s)
+    // An empty or failed reply may leave without changing any mail metadata.
+    update_brief_wait(mut s) || redraw
+}
+
+priv fn advance_model(mut s: App) -> bool needs { Network, Platform } {
+    let redraw = repair_categories(mut s)
+    if restore_reader_brief(mut s) { redraw = true }
+    if s.writer.pending && !reply_current(s) { cancel_reply(mut s); redraw = true }
+    if s.ai.running.is_some() || s.ai.cancelled {
+        if s.ai.running is .Some(j) {
+            if (j.trial && (s.popup != .Provider || !s.ai.testing)) || !can_process(s) { halt_model(mut s.ai) }
+        }
+        if s.ai.running is .Some(live) && live.purpose == .Ask && read_chat_stream(mut s.chat, live) { redraw = true }
+        if model_reply() is .Some(reply) {
+            s.ai.cancelled = false
+            if std.mem.replace(mut s.ai.running, .None) is .Some(job) {
+                if advance_dialogue(mut s, job, move reply) is .Some(done) {
+                    redraw = finish_analysis(mut s, job, done) || redraw
+                } else {
+                    s.ai.running = .Some(move job)
+                    return redraw
+                }
+            }
+        }
+    }
+    if reply_step(mut s) { redraw = true }
+    if chat_step(mut s) { redraw = true }
+    if batch_step(mut s) { redraw = true }
+    if !can_process(s) {
+        if s.ai.testing {
+            s.ai.testing = false
+            s.error = "Reconnect Google before connecting a model."
+            redraw = true
+        }
+        if s.page == .Reader && s.reader.summary.is_empty() && !s.ai.notes.items.is_empty() { load_brief(mut s) }
+        return redraw
+    }
+    inspect_reader(mut s)
+    if s.ai.cancelled || s.ai.running.is_some() { return redraw }
+    let check_apple = probe_due(s)
+    s.ai.arrivals = false
+    if check_apple { probe_apple(mut s); return redraw || s.page == .Settings }
+    if s.ai.testing && s.popup == .Provider {
+        let job = AnalysisRequest { engine: s.ai.selected, id: "", trial: true, data: EXAMPLE_MAIL }
+        if !start_trial(s, job) {
+            s.ai.testing = false
+            s.error = "Couldn’t start a test. Check the settings."
+            return true
+        }
+        s.ai.running = .Some(move job)
+        return redraw
+    }
+    if s.seconds < s.ai.retry || s.chat.lookup.is_some() || s.writer.pending { return redraw }
+    if s.ai.queue.is_empty() {
+        let before = s.library.book.analyzed
+        if next_background_label(mut s) is .Some(job) { s.ai.queue.push(move job) }
+        if before != s.library.book.analyzed && s.page == .Settings { redraw = true }
+    }
+    while !s.ai.queue.is_empty() {
+        let job = s.ai.queue.remove(0) ?? break
+        if job.engine != active_engine(s.ai) { continue }
+        if !job.history && !pending_analysis_allowed(s, job.id) { let _ = record_decision(mut s, job, MODEL_DECLINED); continue }
+        combine_labels(mut s, mut job)
+        if start_analysis(job, s.ai.settings) { s.ai.running = .Some(move job) }
+        else {
+            if job.history { s.library.book.history_paused = true; note_change(mut s) }
+            else if !job.batch.is_empty() { decline_batch(mut s, job) }
+            else { let _ = record_decision(mut s, job, MODEL_DECLINED) }
+            s.ai.status = "Couldn’t start the model."
+            s.ai.retry = s.seconds + 60
+            redraw = s.page == .Settings
+        }
+        break
+    }
+    redraw
+}

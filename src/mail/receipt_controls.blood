@@ -1,0 +1,23 @@
+namespace boltmail
+
+priv fn receipt_action(mut s: App, action: Action) needs { Platform, Network } {
+    match action {
+        .ToggleTracking => {
+            if !s.saving && s.popup == .None && (s.page is .Compose | .Settings) { toggle_tracking(mut s) }
+        },
+        .OpenStatus(index) => {
+            if s.page != .Mail || index >= s.store.mail.len() || !s.store.mail[index].flags.sent { return }
+            read_message(mut s, index)
+            if thread_mode(s) { focus_part(mut s) }
+            s.reader.receipts = true
+            s.receipts.next = 0
+        },
+        .SentStatus => {
+            if s.page != .Reader || s.current >= s.store.mail.len() || !s.store.mail[s.current].flags.sent { return }
+            if thread_mode(s) && !selected_open(s.conversation) { focus_part(mut s) }
+            s.reader.receipts = !s.reader.receipts
+            if s.reader.receipts { s.receipts.next = 0 }
+        },
+        _ => {}
+    }
+}

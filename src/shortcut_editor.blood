@@ -1,0 +1,201 @@
+namespace boltmail
+
+priv const KEY_ROW: i64 = 41
+priv const KEY_GROUP: i64 = 37
+priv const KEY_BAR: i64 = 55
+
+priv fn shortcuts_open(s: App) -> bool { s.page == .Settings && s.settings_tab == .Shortcuts }
+
+priv fn open_shortcuts(mut s: App) {
+    s.keys = ShortcutEditor { menu_dirty: s.keys.menu_dirty, revision: s.keys.revision + 1 }
+    filter_shortcuts(mut s)
+}
+
+priv fn match_command(s: App, b: Shortcut, query: str, changed: bool) -> bool {
+    if !available_key(s, b) { return false }
+    if query.is_empty() && !changed { return true }
+    let c = key_for(s, b)
+    if changed && c == key_default(s, b) { return false }
+    if query.is_empty() || b.title.lower().contains(query) || b.group.lower().contains(query) { return true }
+    let name = chord_name(c).lower()
+    name.contains(query) || b.id.contains(query) ||
+        (std.os.macos() && name.replace("⌘", "cmd+").replace("⇧", "shift+").replace("⌥", "alt+").contains(query))
+}
+
+priv fn filter_shortcuts(mut s: App) {
+    let q = s.keys.search.fields[0].trim().lower()
+    s.keys.filtered = true
+    s.keys.results.clear()
+    for i in 0..SHORTCUTS.len() {
+        if match_command(s, SHORTCUTS[i], q, s.keys.changed) { s.keys.results.push(i) }
+    }
+}
+
+priv fn shortcut_count(k: ShortcutEditor) -> u64 { if k.filtered { k.results.len() } else { SHORTCUTS.len() } }
+
+priv fn shortcut_at(k: ShortcutEditor, n: u64) -> u64 { if k.filtered { k.results[n] } else { n } }
+
+priv fn starts_group(k: ShortcutEditor, n: u64) -> bool {
+    n == 0 || SHORTCUTS[shortcut_at(k, n - 1)].group != SHORTCUTS[shortcut_at(k, n)].group
+}
+
+priv fn key_top(s: App) -> i64 { (if s.w >= 850 { 127i64 } else { 145i64 }) + KEY_BAR }
+
+priv fn focus_command(mut s: App, index: i64) {
+    let n = shortcut_count(s.keys).to_i64()
+    if n == 0 || index < 0 { s.keys.focus = -1; return }
+    let row = std.num.min(index, n - 1).to_u64()
+    let height = s.h - key_top(s) - 24
+    let y = row.to_i64() * KEY_ROW
+    for j in 0..row + 1 { if starts_group(s.keys, j) { y += KEY_GROUP } }
+    s.keys.focus = shortcut_at(s.keys, row).to_i64()
+    if y < s.scroll + 3 { s.scroll = std.num.max(0, y - (if starts_group(s.keys, row) { KEY_GROUP } else { 3i64 })) }
+    if y + KEY_ROW > s.scroll + height { s.scroll = y + KEY_ROW - height }
+}
+
+priv fn selected_command(k: ShortcutEditor) -> i64 {
+    for n in 0..shortcut_count(k) { if shortcut_at(k, n).to_i64() == k.focus { return n.to_i64() } }
+    -1
+}
+
+priv fn begin_recording(mut s: App, i: u64) {
+    if i >= SHORTCUTS.len() { return }
+    s.keys.focus = i.to_i64()
+    s.keys.recording = i.to_i64()
+    s.keys.held = 0
+    s.keys.candidate = Chord {}
+    s.keys.reset = false
+    s.keys.conflict = ""
+    s.keys.error = ""
+    s.keys.revision += 1
+    s.popup = .Shortcut
+}
+
+priv fn finish_binding(mut s: App, i: u64, c: Chord) {
+    if i >= SHORTCUTS.len() { return }
+    let before = selected_command(s.keys)
+    replace_key(mut s, i, c)
+    if s.popup == .Shortcut { dismiss(mut s) }
+    s.keys.menu_dirty = true
+    s.keys.last = i.to_i64()
+    s.keys.revision += 1
+    if s.prefs.shortcuts.is_empty() { s.keys.changed = false }
+    filter_shortcuts(mut s)
+    if selected_command(s.keys) < 0 { focus_command(mut s, before) }
+    note_change(mut s)
+}
+
+priv fn shortcut_action(mut s: App, action: Action) {
+    if !shortcuts_open(s) { return }
+    match action {
+        .ShortcutSearch => { s.keys.focus = -1; focus_field(mut s.keys.search, 0, true) },
+        .ShortcutClear | .ShortcutFilter => {
+            if action == .ShortcutFilter { s.keys.changed = !s.keys.changed }
+            else { s.keys.search = Form { fields: [""] } }
+            s.keys.focus = -1
+            s.scroll = 0
+            filter_shortcuts(mut s)
+        },
+        .RecordKey(i) => begin_recording(mut s, i),
+        .ClearKey(i) => finish_binding(mut s, i, Chord {}),
+        .RestoreKey(i) => {
+            if i >= SHORTCUTS.len() { return }
+            let c = key_default(s, SHORTCUTS[i])
+            let conflict = key_conflict(s, i, c)
+            if conflict.is_empty() { finish_binding(mut s, i, c) }
+            else {
+                begin_recording(mut s, i)
+                s.keys.candidate = c
+                s.keys.conflict = move conflict
+            }
+        },
+        .ResetKeys => {
+            if s.prefs.shortcuts.is_empty() { return }
+            s.keys.reset = true
+            s.keys.recording = -1
+            s.popup = .Shortcut
+        },
+        .ConfirmKeys => {
+            if s.popup != .Shortcut || !s.keys.reset { return }
+            s.prefs.shortcuts.clear()
+            dismiss(mut s)
+            open_shortcuts(mut s)
+            s.keys.menu_dirty = true
+            s.scroll = 0
+            note_change(mut s)
+        },
+        .ReplaceKey => {
+            if s.popup != .Shortcut || s.keys.reset || s.keys.recording < 0 || !s.keys.error.is_empty() || s.keys.candidate.key == 0 { return }
+            let c = s.keys.candidate
+            let i = s.keys.recording.to_u64()
+            finish_binding(mut s, i, c)
+        },
+        _ => {}
+    }
+}
+
+priv fn recorder_input(mut s: App, input: Input) -> Action {
+    if input.kind != KEY || input.delta != 0 { return .None }
+    if input.key == 27 { return .Dismiss }
+    let accept = input.key == 13 && input.mods == 0
+    if s.keys.reset { return if accept { .ConfirmKeys } else { .None } }
+    if s.keys.recording < 0 || s.keys.recording.to_u64() >= SHORTCUTS.len() { return .Dismiss }
+    if accept && s.keys.candidate.key != 0 && s.keys.error.is_empty() { return .ReplaceKey }
+    let i = s.keys.recording.to_u64()
+    let c = Chord { key: input.key, mods: input.mods & (CTRL | SHIFT | ALT) }
+    s.keys.candidate = c
+    s.keys.error = key_problem(SHORTCUTS[i], c)
+    s.keys.conflict = if s.keys.error.is_empty() { key_conflict(s, i, c) } else { "" }
+    s.keys.revision += 1
+    .None
+}
+
+// Search, the filter, reset and the list form a single tab loop. Typing
+// starts a new search without firing the command under the pointer.
+priv fn shortcut_input(mut s: App, input: Input, insert: str) -> Option<Action> needs { Window } {
+    let key = input.key
+    let ctrl = input.mods & CTRL != 0
+    let shift = input.mods & SHIFT != 0
+    let focus = s.keys.focus
+    if ctrl && key == 102 { return .Some(.ShortcutSearch) }
+    if key == 27 {
+        if !s.keys.search.fields[0].is_empty() { return .Some(.ShortcutClear) }
+        if s.keys.changed { return .Some(.ShortcutFilter) }
+        return .Some(.Back)
+    }
+    if key == 9 && !ctrl {
+        let last = if s.prefs.shortcuts.is_empty() { -1i64 } else { -3i64 }
+        if !shift && focus == last || shift && focus == -1 { focus_command(mut s, 0) }
+        else if focus >= 0 { s.keys.focus = if shift { last } else { -1i64 } }
+        else { s.keys.focus = focus + (if shift { 1 } else { -1 }) }
+        return .Some(.None)
+    }
+    if key == DOWN || key == UP || key == PAGE_UP || key == PAGE_DOWN || (key == HOME || key == END) && focus >= 0 {
+        let h = std.num.max(1, (s.h - key_top(s) - 24) / KEY_ROW)
+        let at = selected_command(s.keys)
+        let n = shortcut_count(s.keys).to_i64()
+        let next = match key { 260 => 0i64, 261 => n - 1, 262 => at - h, 263 => at + h, 258 => at - 1, _ => at + 1 }
+        focus_command(mut s, next)
+        return .Some(.None)
+    }
+    if !ctrl && (key == 13 || key == 32 && focus < -1) {
+        if focus == -2 { return .Some(.ShortcutFilter) }
+        if focus == -3 { return .Some(.ResetKeys) }
+        if focus >= 0 { return .Some(.RecordKey(focus.to_u64())) }
+        if shortcut_count(s.keys) > 0 { return .Some(.RecordKey(shortcut_at(s.keys, 0))) }
+        return .Some(.None)
+    }
+    if focus >= 0 && (key == 127 || key == 8) {
+        return .Some(if shift { .RestoreKey(focus.to_u64()) } else { .ClearKey(focus.to_u64()) })
+    }
+    if !ctrl && !insert.is_empty() { s.keys.focus = -1 }
+    if s.keys.focus == -1 && (!ctrl || !editor_chord(Chord { key, mods: input.mods })) {
+        if !insert.is_empty() && s.keys.search.fields[0].len() + insert.len() > 160 { return .Some(.None) }
+        if edit_key(mut s.keys.search, input, insert, false) {
+            filter_shortcuts(mut s)
+            s.scroll = 0
+        }
+        return .Some(.None)
+    }
+    .None
+}

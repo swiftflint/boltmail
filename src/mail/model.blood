@@ -1,0 +1,246 @@
+namespace boltmail
+
+@derive(Copy, Eq)
+priv enum Folder { Inbox, Starred, Drafts, Scheduled, Important, Sent, Archive, Spam, Trash, Deliveries, Search, Labelled }
+
+priv const FOLDERS: [Folder; 10] = [
+    .Inbox, .Starred, .Drafts, .Scheduled, .Important, .Sent, .Archive, .Spam, .Trash, .Deliveries
+]
+
+priv fn folder_name(f: Folder) -> str {
+    match f {
+        .Inbox => "Inbox", .Starred => "Favorites", .Drafts => "Drafts",
+        .Scheduled => "Scheduled", .Important => "Important", .Sent => "Sent",
+        .Archive => "Archive", .Spam => "Spam", .Trash => "Trash",
+        .Deliveries => "Deliveries", .Search => "Search", .Labelled => "Labels"
+    }
+}
+
+priv fn gmail_query(f: Folder) -> str {
+    match f {
+        .Inbox => "in:inbox", .Starred => "is:starred", .Drafts => "in:drafts",
+        .Scheduled => "in:scheduled", .Important => "is:important", .Sent => "in:sent",
+        .Archive => "-in:inbox -in:drafts -in:sent -in:trash -in:spam -in:scheduled",
+        .Spam => "in:spam", .Trash => "in:trash",
+        .Deliveries => "newer_than:60d {subject:order subject:shipped subject:delivered subject:delivery subject:shipment subject:tracking subject:dispatched subject:parcel subject:undelivered subject:arriving \"tracking number\" \"AWB No\" \"order ID\" \"estimated delivery\" \"delivery by\" \"delivery rescheduled\" \"delivery cancelled\" \"delivery canceled\" \"your delivery has been\" \"returned to sender\"} -in:trash -in:spam -in:sent -in:drafts",
+        .Search | .Labelled => ""
+    }
+}
+
+@derive(Copy, Eq, std.Json)
+priv struct Flags {
+    inbox: bool = false, unread: bool = false, starred: bool = false,
+    draft: bool = false, scheduled: bool = false, important: bool = false,
+    sent: bool = false, spam: bool = false, trash: bool = false
+}
+
+@derive(std.Json)
+priv struct Attachment {
+    id: str, name: str, size: u64 = 0, mime: str = "", data: str = "", staged: str = "", cid: str = ""
+}
+
+// Offsets refer to the displayed UTF-8 body. A zero link or part means none.
+@derive(Copy, std.Json)
+priv struct MailSpan {
+    start: u64, end: u64, style: u64 = 0, link: u64 = 0
+}
+
+@derive(std.Json)
+priv struct MailPicture {
+    at: u64, source: str = "", alt: str = "", link: u64 = 0, part: u64 = 0,
+    width: u64 = 0, height: u64 = 0,
+    icon: str = "", portrait: str = "", round: bool = false, echo: bool = false
+}
+
+@derive(std.Json)
+priv struct Mail {
+    id: str, thread: str = "", draft_id: str = "", message_id: str = "", references: str = "", in_reply_to: str = "",
+    sender: str, address: str, recipient: str = "", reply_to: str = "",
+    subject: str, snippet: str = "", body: str = "", loaded: bool = false, opened: bool = false,
+    when: i64, millis: u16 = 0, flags: Flags = Flags {}, labels: Vec<str> = [],
+    attachments: Vec<Attachment> = [], invite: str = "", calendar_hint: bool = false,
+    suggested: i64 = 0, suggested_end: i64 = 0,
+    order: str = "", unsubscribe: str = "", one_click: bool = false,
+    list_id: str = "", bulk: bool = false, auth_failed: bool = false,
+    paper: Vec<PaperNode> = [], spans: Vec<MailSpan> = [], pictures: Vec<MailPicture> = [],
+    verified: bool = false, links: Vec<str> = [], blocked: u64 = 0,
+    cc: str = "", bcc: str = "", report: bool = false, automated: bool = false, misleading_link: bool = false, needs_model: bool = false
+}
+
+priv fn in_folder(m: Mail, folder: Folder) -> bool {
+    in_section(m.flags, !m.order.is_empty(), folder)
+}
+
+priv fn in_section(f: Flags, delivery: bool, folder: Folder) -> bool {
+    if f.trash { return folder == .Trash }
+    if f.spam { return folder == .Spam }
+    if folder == .Labelled { return true }
+    if f.scheduled { return folder == .Scheduled }
+    if f.draft { return folder == .Drafts }
+    match folder {
+        .Inbox => f.inbox, .Starred => f.starred, .Important => f.important,
+        .Sent => f.sent, .Archive => !f.inbox && !f.sent,
+        .Deliveries => delivery, .Search => true,
+        _ => false
+    }
+}
+
+@derive(Copy, Eq)
+priv enum Change { Read, Unread, Star, Unstar, Flag, Unflag, Inbox, Archive, Spam, Trash, Restore }
+
+priv fn changed(initial: Flags, op: Change) -> Flags {
+    let f = initial
+    match op {
+        .Read => f.unread = false,
+        .Unread => f.unread = true,
+        .Star => f.starred = true,
+        .Unstar => f.starred = false,
+        .Flag => f.important = true,
+        .Unflag => f.important = false,
+        .Inbox | .Restore => {
+            f.inbox = true
+            f.spam = false
+            f.trash = false
+        },
+        .Archive => {
+            f.inbox = false
+            f.spam = false
+        },
+        .Spam => { f.spam = true; f.inbox = false },
+        .Trash => f.trash = true
+    }
+    f
+}
+
+priv fn star_op(m: Mail) -> Change { if m.flags.starred { .Unstar } else { .Star } }
+priv fn unread_op(m: Mail) -> Change { if m.flags.unread { .Read } else { .Unread } }
+
+// The parser folds each search term once. Use Blood's allocation-free ASCII
+// matcher on the hot path and retain Unicode case matching for other terms.
+priv fn text_match(value: str, folded: str) -> bool {
+    if folded.is_empty() { return true }
+    if !std.text.is_ascii(folded) { return value.lower().contains(folded) }
+    let _ = std.text.find_fold_from(value, folded, 0) ?? return false
+    true
+}
+
+priv fn contains_term(m: Mail, term: str) -> bool {
+    if term == "is:unread" { return m.flags.unread }
+    if term == "is:read" { return !m.flags.unread }
+    if term == "is:starred" { return m.flags.starred }
+    if term == "is:important" { return m.flags.important }
+    if term == "has:attachment" { return !m.attachments.is_empty() }
+    if term.starts_with("from:") {
+        return text_match(m.address, term[5..term.len()]) || text_match(m.sender, term[5..term.len()])
+    }
+    if term.starts_with("to:") { return text_match(m.recipient, term[3..term.len()]) }
+    if term.starts_with("cc:") { return text_match(m.cc, term[3..term.len()]) }
+    if term.starts_with("bcc:") { return text_match(m.bcc, term[4..term.len()]) }
+    if term.starts_with("subject:") { return text_match(m.subject, term[8..term.len()]) }
+    if term.starts_with("filename:") {
+        for file in m.attachments { if text_match(file.name, term[9..term.len()]) { return true } }
+        return false
+    }
+    if term.starts_with("category:") {
+        let name = term[9..term.len()]
+        for id in m.labels {
+            if id.starts_with("CATEGORY_") && id[9..id.len()].eq_ignore_ascii_case(name) { return true }
+        }
+        return false
+    }
+    if term == "in:anywhere" { return true }
+    if term == "in:starred" { return m.flags.starred }
+    if term == "in:draft" { return m.flags.draft }
+    if term.starts_with("after:") || term.starts_with("before:") {
+        let after = term.starts_with("after:")
+        let day = date_key(term[(if after { 6u64 } else { 7u64 })..term.len()].clone().replace("/", "-")) ?? return false
+        return if after { day_of(m.when) >= day } else { day_of(m.when) < day }
+    }
+    if term.starts_with("in:") {
+        for folder in FOLDERS {
+            if folder_name(folder).lower() == term[3..term.len()] { return in_folder(m, folder) }
+        }
+        return false
+    }
+    text_match(m.sender, term) || text_match(m.address, term) ||
+        text_match(m.subject, term) || text_match(m.snippet, term) ||
+        text_match(m.body, term)
+}
+
+priv fn matches_query(m: Mail, terms: Vec<str>) -> bool {
+    for term in terms {
+        if term.starts_with("-") && term.len() > 1 {
+            if contains_term(m, term[1..term.len()]) { return false }
+        } else if !contains_term(m, term) { return false }
+    }
+    true
+}
+
+priv fn find_mail(mail: Vec<Mail>, id: str) -> Option<u64> {
+    for i in 0..mail.len() { if mail[i].id == id { return .Some(i) } }
+    .None
+}
+
+// Cache the order of the rows. Scrolling and hovering never walk message bodies.
+priv fn rows_for(mail: Vec<Mail>, folder: Folder, search: str, only_unread: bool) -> Vec<u64> {
+    page_rows(mail, folder, search, only_unread, MailPager {})
+}
+
+priv fn page_rows(mail: Vec<Mail>, folder: Folder, search: str, only_unread: bool, pager: MailPager) -> Vec<u64> {
+    let remote = !pager.tokens.is_empty()
+    let terms = if remote { [] } else { search_terms(search) }
+    let hidden = folder == .Search && !terms.contains("in:anywhere") && !terms.contains("in:spam") && !terms.contains("in:trash")
+    let rows: Vec<u64> = []
+    for i in 0..mail.len() {
+        if only_unread && !mail[i].flags.unread { continue }
+        if remote && !pager.current.ids.contains(mail[i].id) {
+            // Boltmail's delayed sends are local until Gmail accepts them.
+            if folder != .Scheduled || pager.current.index != 0 || !mail[i].id.starts_with("local-") { continue }
+        }
+        if folder == .Search {
+            if remote { rows.push(i); continue }
+            if hidden && (mail[i].flags.spam || mail[i].flags.trash) { continue }
+            if !matches_query(mail[i], terms) { continue }
+        } else if !in_folder(mail[i], folder) { continue }
+        rows.push(i)
+    }
+    rows.sort_by { a, b =>
+        if folder == .Inbox && mail[a].flags.starred != mail[b].flags.starred {
+            if mail[a].flags.starred { .Less } else { .Greater }
+        } else if folder == .Scheduled {
+            mail[a].when.cmp(mail[b].when)
+        } else if mail[b].when != mail[a].when { mail[b].when.cmp(mail[a].when) }
+        else if mail[b].millis != mail[a].millis { mail[b].millis.cmp(mail[a].millis) }
+        else { mail[b].id.cmp(mail[a].id) }
+    }
+    move rows
+}
+
+priv fn bounded(text: str, limit: u64) -> str {
+    if text.len() <= limit { return text.clone() }
+    text[0..text.floor_char_boundary(limit)].clone()
+}
+
+priv fn clean_line(text: str) -> str {
+    let out = ""
+    let space = false
+    for cp in text.chars() {
+        if cp <= 32 || cp == 160 || cp == 127 { space = !out.is_empty(); continue }
+        if (cp >= 8234 && cp <= 8238) || (cp >= 8294 && cp <= 8297) { continue }
+        if space { out.push(" "); space = false }
+        out.push_scalar(cp)
+    }
+    move out
+}
+
+priv fn initials(name: str) -> str {
+    let result = ""
+    let n: u64 = 0
+    for word in name.split_whitespace() {
+        if n == 2 { break }
+        for cp in word.chars() { result.push_scalar(cp); break }
+        n += 1
+    }
+    if n == 0 { return "?" }
+    result.upper()
+}

@@ -1,0 +1,102 @@
+namespace boltmail
+
+// Couriers can assign a different dispatch reference to each attempt.
+// Match the complete series before the one-to-one merchant handoff. A
+// missing waybill in the middle must never bridge two distinct parcels.
+priv fn parcel_item(o: Order) -> str {
+    if o.items.len() != 1 { return "" }
+    let key = product_key(o.items[0].name)
+    if distinctive_product(key) { key } else { "" }
+}
+
+priv fn scan_family(domain: str) -> str {
+    if domain == "shiprocket.com" { "shiprocket.in" } else { domain.clone() }
+}
+
+priv fn compatible_scans(orders: Vec<Order>, group: Vec<u64>) -> bool {
+    let waybill = ""
+    let carrier = ""
+    let merchant = ""
+    let reference = ""
+    let different_ids = false
+    let placed = 0i64
+    let route = false
+    let packed = false
+    let dispatched = false
+    let ended = false
+    for i in group {
+        let o = orders[i]
+        if ended { return false }
+        if !o.tracking.is_empty() {
+            if !waybill.is_empty() && !waybill.eq_ignore_ascii_case(o.tracking) { return false }
+            waybill = o.tracking.clone()
+        }
+        if !o.carrier.is_empty() {
+            if !carrier.is_empty() && carrier != o.carrier { return false }
+            carrier = o.carrier.clone()
+        }
+        if !o.merchant.is_empty() {
+            if !merchant.is_empty() && o.merchant != merchant { return false }
+            merchant = o.merchant.clone()
+        }
+        if o.placed != 0 {
+            if placed != 0 && o.placed != placed { return false }
+            placed = o.placed
+        }
+        if !o.number.is_empty() {
+            if !reference.is_empty() && !reference.eq_ignore_ascii_case(o.number) { different_ids = true }
+            reference = o.number.clone()
+        }
+        if o.stage == PACKED {
+            if packed || dispatched || route { return false }
+            packed = true
+        } else if o.stage == SHIPPED && o.note.is_empty() && !active_reschedule(o) {
+            if dispatched || route { return false }
+            dispatched = true
+        } else if o.note == "Out for delivery" || o.note == "Delivery attempted" || active_reschedule(o) {
+            route = true
+        }
+        ended = closed_shipment(o) || o.stage == DELIVERED
+    }
+    // Multiple named references alone could be repeat purchases. Only
+    // use them when a courier also identifies the merchant or purchase.
+    route && (!different_ids || !merchant.is_empty() || placed != 0)
+}
+
+priv fn combine_scans(mut orders: Vec<Order>) {
+    let keys: Vec<str> = []
+    let indices: Vec<u64> = []
+    for i in 0..orders.len() {
+        let o = orders[i]
+        if !o.verified || !courier_domain(o.domain) || truncated_product(o) ||
+            o.stage == ORDERED && !active_reschedule(o) && !closed_shipment(o) { keys.push(""); continue }
+        let name = parcel_item(o)
+        if name.is_empty() { keys.push(""); continue }
+        keys.push("${scan_family(o.domain)}:${o.items[0].quantity}:$name")
+        indices.push(i)
+    }
+    if indices.len() < 2 { return }
+    // Stable ordering when Gmail supplies the same minute for two updates.
+    indices.sort_by { a, b =>
+        if orders[a].updated == orders[b].updated {
+            matching_step(orders[a]).cmp(matching_step(orders[b]))
+        } else { orders[a].updated.cmp(orders[b].updated) }
+    }
+    for i in indices {
+        if keys[i].is_empty() { continue }
+        let group: Vec<u64> = [i]
+        for j in indices {
+            if j == i || keys[j] != keys[i] || orders[j].updated > orders[i].updated + 7 * DAY { continue }
+            group.push(j)
+            keys[j] = ""
+        }
+        keys[i] = ""
+        if group.len() < 2 || !compatible_scans(orders, group) { continue }
+        for j in group {
+            if i == j { continue }
+            let update = std.mem.replace(mut orders[j], Order {})
+            merge_notice(mut orders[i], move update)
+        }
+    }
+    orders.retain { o => !o.key.is_empty() }
+}

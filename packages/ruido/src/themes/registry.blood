@@ -1,0 +1,44 @@
+namespace ruido
+
+pub fn cues() -> Vec<str> {
+    ["tap", "type", "select", "toggle", "open", "close", "success", "warning", "error", "notify", "loading"]
+}
+
+pub struct Registry {
+    priv themes: Vec<Theme>
+    priv current: u64 = 0
+}
+
+pub fn Registry.new() -> Registry {
+    Registry { themes: [glass(), wood(), synth()] }
+}
+
+pub fn Registry.register(mut registry: Registry, move theme: Theme) {
+    for old in mut registry.themes {
+        if old.name == theme.name {
+            old = move theme
+            return
+        }
+    }
+    registry.themes.push(move theme)
+}
+
+pub fn Registry.set_theme(mut registry: Registry, name: str) {
+    for i in 0..registry.themes.len() {
+        if registry.themes[i].name == name { registry.current = i }
+    }
+}
+
+pub fn Registry.list_themes(registry: Registry) -> Vec<str> {
+    let names: Vec<str> = []
+    for theme in registry.themes { names.push(theme.name.clone()) }
+    move names
+}
+
+/// Unknown names leave the active theme in effect.
+pub fn Registry.get_theme(registry: Registry, name: str) -> view Theme from { registry } {
+    for i in 0..registry.themes.len() {
+        if registry.themes[i].name == name { return registry.themes[i] }
+    }
+    registry.themes[registry.current]
+}

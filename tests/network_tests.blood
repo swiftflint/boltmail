@@ -1,0 +1,11 @@
+namespace boltmail
+
+test "native transport rejects credentials crossing an API origin" {
+    provide { Network } {
+        assert Network.submit(0, "GET", "https://example.com/", "", "pretend", "") == 0
+        assert Network.submit(3, "GET", GMAIL, "", "pretend", "") == 0
+        assert Network.submit(4, "POST", "https://example.com/", "List-Unsubscribe=One-Click", "pretend", "") == 0
+        assert Network.submit(0, "GET", "$GMAIL/profile", "", "a\r\nb", "") == 0
+        assert collect_reply().is_none()
+    }
+}

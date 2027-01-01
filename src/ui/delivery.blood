@@ -1,0 +1,296 @@
+namespace boltmail
+
+priv fn delivery_summary(o: Order) -> str {
+    if o.marked_at != 0 { return "· Delivered" }
+    if o.note == "Cancelled" { return "· Order cancelled" }
+    if o.note == "Returned" { return "· Returned to sender" }
+    if active_reschedule(o) { return "· Rescheduled" }
+    if o.note == "Delayed" { return "· Delivery delayed" }
+    if delivery_exception(o) { return "· ${o.note}" }
+    match o.stage {
+        0 => "confirmed your order", 1 => "packed your order",
+        2 => if o.note == "Out for delivery" { "is delivering your order" } else { "shipped your order" },
+        3 => "delivered your order", _ => "updated your order"
+    }
+}
+
+priv fn delivery_slot(o: Order, today: i64) -> str {
+    if !pending_delivery(o) {
+        if o.updated == 0 { return "" }
+        return day_title(day_of(o.updated), today)
+    }
+    if o.digital { return "Digital order" }
+    if o.start == 0 {
+        if active_reschedule(o) || delivery_exception(o) { return "Awaiting a new date" }
+        return "Delivery date pending"
+    }
+    let day = day_of(o.start)
+    if o.all_day {
+        if day < today { return "Expected ${date_short(day)}" }
+        if day == today { return "Today, ${date_short(day)}" }
+        if day == today + 1 { return "Tomorrow, ${date_short(day)}" }
+        return "By ${day_title(day, today)}"
+    }
+    let span = time_range(delivery_event(o))
+    if day == today { "Today · $span" } else { "${date_short(day)} · $span" }
+}
+
+priv fn delivery_line(o: Order, today: i64) -> str {
+    let status = delivery_badge(o)
+    let date = delivery_slot(o, today)
+    if date.is_empty() { status } else { "$status  ·  $date" }
+}
+
+priv fn parcel_reference(o: Order) -> str {
+    if o.digital { return voucher_description(o) }
+    if !o.number.is_empty() && o.number != o.tracking { return "Order #${o.number}" }
+    if !o.tracking.is_empty() { return "Tracking  ·  ${o.tracking}" }
+    if !o.items.is_empty() { return o.items[0].name.clone() }
+    o.vendor.clone()
+}
+
+priv fn date_shortcut(s: App, mut f: Frame, o: Order, x: i64, y: i64, w: i64) needs { Window } {
+    let jump = pending_delivery(o) && o.start != 0 && !s.prefs.hidden.contains("local_deliveries")
+    label(delivery_slot(o, day_of(s.now)), x, y, if jump { w - 35 } else { w }, 13, 460, f.p.secondary)
+    if jump { tool(mut f, x + w - 11, y, "calendar", "Show in Calendar", .DeliveryDay, f.p.icon) }
+}
+
+priv fn anchor_rect(s: App, w: i64, h: i64) -> Rect {
+    let x = if s.menu_x + w + 35 < s.w { s.menu_x + 23 } else { s.menu_x - w - 20 }
+    rect(std.num.clamp(x, 14, s.w - w - 14), std.num.clamp(s.menu_y - 10, 52, s.h - h - 14), w, h)
+}
+
+priv fn delivery_ink(o: Order, p: Palette) -> u32 {
+    if closed_shipment(o) { return p.red }
+    if !pending_delivery(o) { return p.green }
+    if active_reschedule(o) || delivery_exception(o) { return p.yellow }
+    p.action_ink
+}
+
+priv struct ProgressStrip {
+    path: DeliveryTimeline, widths: Vec<i64>, measured: i64 = 0, width: i64 = 336
+}
+
+// Measure the native font once per label. Both views use the same width
+// so opening the tracking details keeps the popover on the same side.
+priv fn progress_strip(o: Order) -> ProgressStrip needs { Window } {
+    let strip = ProgressStrip { path: delivery_timeline(o), widths: Vec.with_capacity(6) }
+    for i in 0..strip.path.labels.len() {
+        let weight = if i == strip.path.current { 570i64 } else { 440i64 }
+        let w = Window.measure(strip.path.labels[i], 12, weight) + 2
+        strip.widths.push(w)
+        strip.measured += w
+    }
+    strip.width = std.num.max(336, strip.measured + strip.widths.len().to_i64() * 14 + 30)
+    strip
+}
+
+priv fn progress(strip: ProgressStrip, p: Palette, active: u32, x: i64, y: i64, w: i64) needs { Window } {
+    let count = strip.widths.len().to_i64()
+    let extra = w - strip.measured - (count - 1) * 4
+    let at = x
+    for i in 0..strip.widths.len() {
+        let n = i.to_i64()
+        let width = strip.widths[i] + (n + 1) * extra / count - n * extra / count
+        let now = i == strip.path.current
+        let past = i < strip.path.current
+        let color = if now { active } else if past { p.secondary } else { p.muted }
+        let track = if now { active } else { blend(p.raised, p.ink, if past { 39 } else { 10 }) }
+        box(at, y, width, 5, 3, track)
+        center(strip.path.labels[i], at, y + 22, width, 12, if now { 570 } else { 440 }, color)
+        at += width + 4
+    }
+}
+
+priv fn draw_deliveries(s: App, mut f: Frame) needs { Window } {
+    let p = f.p
+    let x = f.side + 28
+    let end = f.w - 36
+    let top: i64 = 107
+    label("Deliveries", x, 79, 220, 20, 600, p.ink)
+    right("From your mail", end - 190, 79, 190, 12, 420, p.muted)
+    if s.store.orders.is_empty() { empty_state(f, "package", "No deliveries", "Orders with tracking details will appear here.") }
+    let awaiting = delivery_count(s.store.orders, .Awaiting, s.now)
+    let upcoming = delivery_count(s.store.orders, .Upcoming, s.now)
+    let past = s.store.orders.len() - upcoming - awaiting
+    let folded = !s.awaiting_open && awaiting < s.store.orders.len()
+    let content = top + (upcoming + past).to_i64() * 82
+    if upcoming > 0 { content += 51 }
+    if past > 0 { content += 51 }
+    if awaiting > 0 { content += if folded { 44 } else { 51 + awaiting.to_i64() * 82 } }
+    f.extent = std.num.max(0, content + 15 - f.h)
+    let y = top - std.num.min(s.scroll, f.extent)
+    let view = rect(f.side + 2, top, f.w - f.side - 12, f.h - top - 12)
+    clip(view)
+    for section in [DeliverySection.Upcoming, .Awaiting, .Past] {
+        let count = match section { .Upcoming => upcoming, .Awaiting => awaiting, .Past => past }
+        if count == 0 { continue }
+        let title = delivery_heading(section)
+        if section == .Awaiting && awaiting < s.store.orders.len() {
+            let r = rect(x - 9, y - 2, end - x + 18, 33)
+            let heat = warmth(f, .AwaitingOrders)
+            let ink = hover_color(p.secondary, p.ink, heat)
+            if f.hover == .AwaitingOrders { fill(r, 8, p.hover) }
+            let caption = "$title   $count"
+            label(caption, x, y + 14, end - x - 24, 12, 500, ink)
+            glyph(if folded { "chevron-right" } else { "chevron-down" },
+                x + Window.measure(caption, 12, 500) + 13, y + 14, 11, ink)
+            hit(mut f, intersect(r, view), .AwaitingOrders)
+            if folded { y += 44; continue }
+        } else { label(title, x, y + 14, 240, 12, 500, p.muted) }
+        y += 33
+        for i in 0..s.store.orders.len() {
+            let o = s.store.orders[i]
+            if delivery_section(o, s.now) != section { continue }
+            if y + 82 < top || y >= f.h { y += 82; continue }
+            let r = rect(x - 12, y, end - x + 24, 80)
+            if f.hover == .Order(i) { fill(r, 10, p.hover) }
+            avatar(f, o.vendor, if o.verified { o.domain.clone() } else { "" }, x + 17, y + 37, 32)
+            let tx = x + 49
+            let amount = if !o.face_value.is_empty() { o.face_value } else { o.total }
+            let info = if o.digital { voucher_description(o) } else if o.items.is_empty() { delivery_summary(o) } else { o.items[0].name.clone() }
+            label(o.vendor, tx, y + 19, end - tx - 135, 14, 570, p.ink)
+            right(amount, end - 120, y + 19, 118, 14, 500, p.ink)
+            label(info, tx, y + 40, end - tx - 10, 13, 420, p.secondary)
+            let badge_label = delivery_badge(o)
+            let ink = if section == .Awaiting && !delivery_exception(o) { p.secondary } else { delivery_ink(o, p) }
+            let badge_w = Window.measure(badge_label, 12, 540) + 2
+            label(badge_label, tx, y + 61, std.num.min(end - tx, badge_w), 12, 540, ink)
+            if end - tx - badge_w >= 48 {
+                circle(tx + badge_w + 8, y + 61, 3, p.muted)
+                label(delivery_slot(o, day_of(s.now)), tx + badge_w + 18, y + 61, end - tx - badge_w - 18, 12, 430, p.secondary)
+            }
+            line(tx, y + 81, end - tx, p.line)
+            hit(mut f, intersect(r, view), .Order(i))
+            y += 82
+        }
+        y += 18
+    }
+    unclip()
+}
+
+priv fn max_items(s: App) -> u64 {
+    std.num.max(1, (s.h - 318) / 45).to_u64()
+}
+
+priv fn draw_order(s: App, mut f: Frame) needs { Window } {
+    if s.order >= s.store.orders.len() { return }
+    let o = s.store.orders[s.order]
+    if o.digital { draw_voucher(s, mut f, o); return }
+    if s.track_detail { draw_tracking(s, mut f, o); return }
+    let p = f.p
+    let count = o.items.len()
+    let extra = count > 3
+    let maximum = max_items(s)
+    let displayed = std.num.min(count, if s.expanded { maximum } else { std.num.min(3, maximum) })
+    let start = if s.expanded { std.num.min(s.item_scroll.to_u64(), count - displayed) } else { 0u64 }
+    let items_height: i64 = 0
+    for i in start..start + displayed {
+        items_height += if o.items[i].quantity > 1 { 45 } else { 31 }
+    }
+    let show_toggle = extra || count > maximum
+    let h = 169 + items_height + (if show_toggle { 33 } else { 0 }) + (if !o.total.is_empty() { 39 } else { 0 })
+    let strip = progress_strip(o)
+    let r = anchor_rect(s, strip.width, std.num.min(h, s.h - 72))
+    r.y += f.motion.rise
+    overlay(mut f, r)
+    let native = floating(mut f, r, 14, true)
+    let x = r.x + 15
+    let w = r.w - 30
+    let end = x + w
+    let y = r.y
+    avatar(f, o.vendor, if o.verified { o.domain.clone() } else { "" }, x + 16, y + 31, 30)
+    let len = std.num.min(132, Window.measure(o.vendor, 14, 580))
+    label(o.vendor, x + 42, y + 21, len + 1, 14, 580, p.ink)
+    label(delivery_summary(o), x + 47 + len, y + 21, w - len - 47, 14, 420, p.secondary)
+    date_shortcut(s, mut f, o, x + 42, y + 42, w - 42)
+    progress(strip, p, delivery_ink(o, p), x, y + 62, w)
+    line(x - 3, y + 105, w + 6, p.line)
+    y += 112
+    for i in start..start + displayed {
+        let item = o.items[i]
+        let qty = item.quantity > 1
+        label(item.name, x, y + 13, if item.price.is_empty() { w } else { w - 78 }, 14, 470, p.ink)
+        right(item.price, end - 75, y + 13, 75, 14, 460, p.ink)
+        if qty { label("Qty: ${item.quantity}", x, y + 31, w, 12, 400, p.muted) }
+        y += if qty { 45 } else { 31 }
+    }
+    if show_toggle {
+        let text = if s.expanded {
+            if count > displayed { "${start + 1}–${start + displayed} of $count · Scroll for more" } else { "Show fewer items" }
+        } else { "Show ${count - displayed} more items" }
+        label(text, x, y + 15, w, 12, 500, hover_color(p.secondary, p.ink, warmth(f, .ShowItems)))
+        hit(mut f, rect(x, y, w, 31), .ShowItems)
+        y += 33
+    }
+    if !o.total.is_empty() {
+        line(x - 3, y, w + 6, p.line)
+        label("Total", x, y + 20, 100, 14, 540, p.ink)
+        right(o.total, end - 170, y + 20, 170, 14, 630, p.ink)
+        y += 39
+    }
+    let btn = rect(x - 4, r.y + r.h - 42, w + 8, 30)
+    button_face(mut f, btn, .Track)
+    let has_link = !s.sample && !tracking_url(o).is_empty()
+    let keys = shortcut_hint(s, "track")
+    let kw = if keys.is_empty() { 0i64 } else { std.num.max(21, Window.measure(keys, 12, 510) + 12) }
+    label(if has_link || s.sample { "Track" } else { "Tracking details" },
+        x + 5, btn.y + 15, w - kw - 15, 13, 520, p.on_button)
+    if kw > 0 {
+        box(end - kw - 1, btn.y + 4, kw, 22, 6, blend(p.button, p.on_button, 12))
+        center(keys, end - kw - 1, btn.y + 15, kw, 12, 510, p.on_button)
+    }
+    finish_glass(native)
+}
+
+priv fn draw_tracking(s: App, mut f: Frame, o: Order) needs { Window } {
+    let p = f.p
+    let opt_in = !s.sample && !s.sync.shippo.is_empty() && carrier_request(o).is_some() && pending_delivery(o)
+    let has_link = !s.sample && !tracking_url(o).is_empty()
+    let both = !o.tracking.is_empty() && !o.number.is_empty() && o.tracking != o.number
+    let shift = if both { 22i64 } else { 0i64 }
+    let h = (if opt_in { 313i64 } else { 276i64 }) + shift
+    let strip = progress_strip(o)
+    let r = anchor_rect(s, strip.width, h)
+    r.y += f.motion.rise
+    let w = r.w - 34
+    let x = r.x + 17
+    let y = r.y
+    overlay(mut f, r)
+    let native = floating(mut f, r, 14, true)
+    tool(mut f, x + 5, y + 25, "chevron-left", "Order summary", .Track, p.secondary)
+    label(o.vendor, x + 26, y + 25, w - 61, 15, 590, p.ink)
+    tool(mut f, x + w - 8, y + 25, "x", "Close", .Dismiss, p.icon)
+    if both { label("Order #${o.number}", x, y + 51, w, 12, MONO, p.secondary) }
+    y += shift
+    if !o.tracking.is_empty() || !o.number.is_empty() {
+        let code = if o.tracking.is_empty() { o.number.clone() } else { o.tracking.clone() }
+        let name = if o.tracking.is_empty() { "Order" } else if o.carrier.is_empty() { "Tracking" } else { o.carrier.replace("_", " ").ascii_upper_str() }
+        label("$name  ·  $code", x, y + 55, w - 28, 12, MONO, p.secondary)
+        tool(mut f, x + w - 8, y + 55, "copy", "Copy reference", .CopyTracking, p.icon)
+    } else { label(parcel_reference(o), x, y + 55, w, 13, 450, p.secondary) }
+    progress(strip, p, delivery_ink(o, p), x, y + 77, w)
+    line(x, y + 119, w, p.line)
+    let detail = if !pending_delivery(o) || active_reschedule(o) || o.note.is_empty() { delivery_badge(o) } else { o.note.clone() }
+    let editable = !s.sample && !o.source.is_empty() && (pending_delivery(o) || o.marked_at != 0)
+    label(detail, x, y + 139, if editable { w - 112 } else { w }, 14, 540, p.ink)
+    if editable { sheet_link(mut f, x + w, y + 139, if o.marked_at == 0 { "Mark delivered" } else { "Undo" }, .MarkDelivered) }
+    date_shortcut(s, mut f, o, x, y + 163, w)
+    let info = if s.sample { "Sample order · Offline" } else if o.marked_at != 0 { "Marked by you" }
+        else if o.live { "Email + Shippo" } else { "Email updates" }
+    label("$info  ·  ${timestamp_text(o.updated, s.now)}", x, y + 185, w, 12, 440, p.muted)
+    if opt_in {
+        let cy = y + 217
+        small_toggle(mut f, x + w - SWITCH_WIDTH, cy, o.live, .Live)
+        label("Check with Shippo", x, cy, 190, 13, 500, p.ink)
+        if o.live { tool(mut f, x + w - 64, cy, "refresh", "Refresh tracking", .CheckCarrier, p.icon) }
+    }
+    let by = r.y + r.h - 51
+    line(x, by - 11, w, p.line)
+    button(mut f, rect(x, by, if has_link { 117 } else { w }, 34), "View email", .Original)
+    if has_link {
+        let title = if amazon_market(o.domain) && (o.carrier.is_empty() || o.carrier == "amazon") { "Open Amazon" } else { "Open tracking" }
+        button(mut f, rect(x + 127, by, w - 127, 34), title, .OrderLink)
+    }
+    finish_glass(native)
+}

@@ -1,0 +1,16 @@
+namespace boltmail
+
+priv fn code_chip(s: App, mut f: Frame, i: u64, x: i64, cy: i64) needs { Window } {
+    let code = s.insights[i].code
+    let copied = s.copied_id == s.store.mail[i].id && s.copied_until > s.seconds
+    let p = f.p
+    let button = rect(x, cy - 13, 104, 26)
+    let hover = f.hover == .CopyOtp(i)
+    let ink = if copied { p.green } else { p.ink }
+    fill(button, 7, if copied { blend(p.paper, p.green, 13) } else if hover { p.shade } else { p.hover })
+    let label = if copied { "Copied" } else if code.len() == 6 { "${code[0..3]} ${code[3..6]}" } else { code.clone() }
+    center(label, x + 3, cy, 73, 12, if copied { 520i64 } else { MONO }, ink)
+    glyph(if copied { "check-circle" } else { "copy" }, x + 86, cy, 14, if copied { ink } else { p.secondary })
+    hit(mut f, button, .CopyOtp(i))
+    if hover { hint(mut f, "Copy verification code", x + 52, cy) }
+}

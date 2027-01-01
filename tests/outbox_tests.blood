@@ -1,0 +1,84 @@
+namespace boltmail
+
+test "read, archive and undo preserve independent flags and sample actions never enqueue jobs" {
+    let s = App { store: sample_account(29001080), now: 29001080, seconds: 1740064800 }
+    rebuild_mail(mut s)
+    assert s.store.mail[0].flags.unread
+    read_message(mut s, 0)
+    assert !s.store.mail[0].flags.unread && s.page == .Reader
+    apply_change(mut s, 0, .Archive, true)
+    assert !s.rows.contains(0) && s.page == .Mail
+    undo_change(mut s)
+    assert s.rows[0] == 0 && !s.store.mail[0].flags.unread
+    apply_change(mut s, 0, .Trash, true)
+    undo_change(mut s)
+    assert !s.store.mail[0].flags.trash && s.store.mail[0].flags.inbox
+    assert s.sync.pending.is_empty() && s.sync.background.is_empty()
+}
+
+test "sample outbox delays a send, supports undo and consumes it exactly once" {
+    provide { Platform } {
+        let s = App { store: sample_account(29001080), now: 29001080, seconds: 1740064800 }
+        begin_compose(mut s, Draft { to: "team@example.com", text: "Hello" }, "", 4)
+        queue_message(mut s, false)
+        assert s.queue.len() == 1
+        let sent = s.store.mail.len() - 1
+        assert s.store.mail[sent].flags.scheduled
+        s.seconds += 7
+        release_outbox(mut s)
+        assert s.queue.len() == 1
+        cancel_queued(mut s, 0)
+        assert s.page == .Compose && s.form.fields[4] == "Hello" && s.queue.is_empty()
+        queue_message(mut s, false)
+        s.seconds += 8
+        release_outbox(mut s)
+        assert s.queue.is_empty() && s.store.mail[sent].flags.sent
+        release_outbox(mut s)
+        assert s.store.mail.len() == sent + 1
+        assert s.sync.pending.is_empty()
+    }
+}
+
+test "sample saves and edits one draft in place and invalid sends stay in the editor" {
+    provide { Platform } {
+        let s = App { store: sample_account(29001080), now: 29001080, seconds: 1740064800 }
+        write_message(mut s, .New)
+        queue_message(mut s, false)
+        assert !s.error.is_empty() && s.page == .Compose
+        s.form.fields[3] = "A thought"
+        save_draft(mut s)
+        set_folder(mut s, .Drafts)
+        assert s.rows.len() == 3 && s.store.mail[s.rows[0]].subject == "A thought"
+        s.current = s.rows[0]
+        write_message(mut s, .EditDraft)
+        s.form.fields[4] = "Edited text"
+        save_draft(mut s)
+        assert s.rows.len() == 3 && s.store.mail[s.rows[0]].body == "Edited text"
+    }
+}
+
+test "recipient parsing excludes self, duplicates and the original addressee" {
+    assert recipient_addresses("Alex <alex@example.com>, hello@example.com, person@example.com, person@example.com",
+        "Alex@example.com", "hello@example.com") == "person@example.com"
+    assert safe_filename("../../.profile") == "Attachment"
+    assert safe_filename("C:\\Downloads\\test.txt") == "test.txt"
+}
+
+test "An independent send never consumes a composer or another agent's open request" {
+    provide { Platform } {
+        let s = App { store: sample_account(29001080), now: 29001080, seconds: 1740064800 }
+        begin_compose(mut s, Draft { to: "other@example.test", bcc: "private@example.test", text: "Still editing" }, "saved", 4)
+        s.tabs[s.tab].request = 42
+        s.form.fields[4] = "Unsaved edits"
+        let bad = queue_outgoing(mut s, Draft { text: "Keep it" }, 1740064808, false)
+        assert !bad.error.is_empty() && bad.draft.text == "Keep it" && s.queue.is_empty()
+        let sent = queue_outgoing(mut s, Draft { to: "team@example.test", text: "Approved text" }, 1740064808, false)
+        assert sent.error.is_empty() && !sent.id.is_empty()
+        announce_queue(mut s, move sent.id, false, 1740064808)
+        assert s.queue.len() == 1 && s.queue[0].draft.to == "team@example.test"
+        assert s.queue[0].draft.bcc.is_empty() && s.queue[0].draft.text == "Approved text"
+        assert s.form.fields[4] == "Unsaved edits" && s.page == .Compose && s.edit_source == "saved"
+        assert s.tabs[s.tab].request == 42 && s.draft.bcc == "private@example.test"
+        assert s.undo_send == s.queue[0].id && s.toast_end == 1740064808
+    }
+}

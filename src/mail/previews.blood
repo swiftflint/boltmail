@@ -1,0 +1,238 @@
+namespace boltmail
+
+// The inline reader owns the first MAX_PICTURES slots. Files keep eight
+// small surfaces and a single large one for the open preview.
+priv const THUMB_BASE: u64 = MAX_PICTURES
+priv const THUMB_LIMIT: u64 = 8
+priv const DETAIL_SLOT: u64 = THUMB_BASE + THUMB_LIMIT
+
+@derive(Copy, Eq)
+priv enum PreviewKind { None, Picture, Text }
+
+priv fn preview_kind(a: Attachment) -> PreviewKind {
+    if a.size > 6291456 { return .None }
+    let n = a.name.ascii_lower_str()
+    if photo_mime(a.mime) || n.ends_with(".jpg") || n.ends_with(".jpeg") || n.ends_with(".png") { return .Picture }
+    if std.os.macos() && (n.ends_with(".gif") || n.ends_with(".heic") || n.ends_with(".heif") ||
+        n.ends_with(".webp") || n.ends_with(".avif") || n.ends_with(".pdf") || a.mime == "application/pdf") { return .Picture }
+    if a.mime.starts_with("text/") || a.mime == "application/json" || n.ends_with(".txt") ||
+        n.ends_with(".md") || n.ends_with(".csv") || n.ends_with(".json") || n.ends_with(".log") ||
+        n.ends_with(".ts") || n.ends_with(".js") || n.ends_with(".swift") || n.ends_with(".blood") ||
+        n.ends_with(".diff") || n.ends_with(".patch") || n.ends_with(".py") || n.ends_with(".rs") { return .Text }
+    .None
+}
+
+priv struct Previews {
+    owner: str = "", generation: u64 = 0, selected: u64 = 0, open: u64 = 0,
+    waiting: bool = false, busy: bool = false, discard: bool = false, target: u64 = 0,
+    detail: bool = false, reading_text: bool = false,
+    thumbs: Vec<ImageSize> = [], full: ImageSize = ImageSize {},
+    text: str = "", lines: Vec<TextLine> = [], width: i64 = 0, top: i64 = 0
+}
+
+priv fn file_owner(s: App) -> str {
+    if onboarding(s) { return "" }
+    if s.page == .Compose && !s.draft.attachments.is_empty() {
+        let key = "draft/${s.tab}/${s.draft.draft_id}"
+        for a in s.draft.attachments {
+            if !a.staged.is_empty() { key.push(a.staged) }
+            else { key.push("/${a.id}/${a.size}/${a.name}") }
+        }
+        return key
+    }
+    if s.page == .Reader && s.current < s.store.mail.len() {
+        let m = s.store.mail[s.current]
+        if m.loaded && !m.attachments.is_empty() { return "mail/${m.id}" }
+    }
+    ""
+}
+
+priv fn file_count(s: App) -> u64 {
+    if s.page == .Compose { return s.draft.attachments.len() }
+    if s.page == .Reader && s.current < s.store.mail.len() { return s.store.mail[s.current].attachments.len() }
+    0
+}
+
+priv fn file_kind(s: App, index: u64) -> PreviewKind {
+    if index >= file_count(s) { return .None }
+    if s.page == .Compose { return preview_kind(s.draft.attachments[index]) }
+    preview_kind(s.store.mail[s.current].attachments[index])
+}
+
+// A JPEG or PNG may already have a surface in the message body. The
+// attachment card and its enlarged view can reference it without a second
+// download or decode. A pending surface will wake us through media_step.
+priv fn shared_picture(s: App, index: u64) -> Option<u64> {
+    if s.page != .Reader || s.current >= s.store.mail.len() { return .None }
+    let parts = s.store.mail[s.current].pictures
+    for i in 0..std.num.min(parts.len(), s.reader.images.len()) {
+        if parts[i].part == index + 1 && s.reader.images[i].width >= 0 { return .Some(i) }
+    }
+    .None
+}
+
+priv fn show_file(mut s: App, i: u64) {
+    if file_kind(s, i) == .None { return }
+    s.files.selected = i
+    s.popup = .Preview
+}
+
+priv fn step_file(s: App, next: bool) -> Action {
+    let n = file_count(s)
+    if n < 2 { return .None }
+    let index = s.files.selected
+    for _ in 1..n {
+        index = (index + (if next { 1u64 } else { n - 1 })) % n
+        if s.page == .Reader && inline_part(s.store.mail[s.current], index) { continue }
+        if file_kind(s, index) != .None { return .PreviewFile(index) }
+    }
+    .None
+}
+
+priv fn stop_preview(mut s: App, detail_only: bool) needs { Network } {
+    if !detail_only || s.files.detail {
+        if s.files.busy && !s.files.discard {
+            Network.preview_cancel()
+            s.files.discard = true
+        }
+        s.files.waiting = false
+        s.files.generation += 1
+        s.sync.pending.retain { j => j.task != .FilePreview }
+    }
+    Network.preview_clear(if detail_only { 1 } else { 0 })
+    s.files.open = 0
+    s.files.full = ImageSize {}
+    s.files.text = ""
+    s.files.lines.clear()
+    s.files.top = 0
+    s.files.width = 0
+    if !detail_only {
+        s.files.thumbs.clear()
+        s.files.owner = ""
+    }
+}
+
+priv fn current_file(s: App, job: Job) -> bool {
+    s.files.waiting && s.page == .Reader && s.current < s.store.mail.len() &&
+        s.store.mail[s.current].id == job.id && job.page == s.files.target &&
+        job.generation == s.files.generation && job.page < file_count(s) &&
+        s.store.mail[s.current].attachments[job.page].id == job.aux
+}
+
+priv fn preview_result(mut state: Previews, size: ImageSize) {
+    state.waiting = false
+    if state.detail { state.full = size }
+    else if state.target < state.thumbs.len() { state.thumbs[state.target] = size }
+}
+
+priv fn failed_preview(mut s: App, job: Job) {
+    if current_file(s, job) { preview_result(mut s.files, ImageSize { width: -1, requested: true }) }
+}
+
+priv fn preview_method(files: Previews) -> str {
+    if files.reading_text { "TEXT" } else if files.detail { "VIEW" } else { "THUMB" }
+}
+
+priv fn preview_bytes(data: [u8], method: str) -> bool needs { Network } {
+    if data.is_empty() || data.len() > 8388608 { return false }
+    let bytes = unbase64(data) ?? (std.enc.base64_decode_vec(data, .Standard) ?? return false)
+    Network.submit(22, method, "", bytes, "", "") == 1
+}
+
+priv fn receive_preview(mut s: App, job: Job, root: std.json.Cursor) needs { Network } {
+    if !current_file(s, job) { return }
+    let raw = sub(root, "data").as_str_raw() ?? return failed_preview(mut s, job)
+    if !preview_bytes(raw, preview_method(s.files)) { failed_preview(mut s, job); return }
+    s.files.waiting = false
+    s.files.busy = true
+}
+
+priv fn request_preview(mut s: App, i: u64, detail: bool) -> bool needs { Network } {
+    s.files.target = i
+    s.files.detail = detail
+    s.files.reading_text = file_kind(s, i) == .Text
+    let method = preview_method(s.files)
+    if s.page == .Compose {
+        let a = s.draft.attachments[i]
+        if a.staged.is_empty() { s.files.busy = preview_bytes(a.data, method) }
+        else if a.staged.len() == 43 && valid_id(a.staged) && a.size <= 6291456 {
+            let ref = "\u{0}${a.staged}:${a.size}\u{0}"
+            s.files.busy = Network.submit(21, method, "", ref, "", "") == 1
+        }
+        return s.files.busy
+    }
+    let m = s.store.mail[s.current]
+    let a = m.attachments[i]
+    if !a.data.is_empty() { s.files.busy = preview_bytes(a.data, method); return s.files.busy }
+    // A separate Gmail part is only fetched after opening its preview.
+    if !detail || s.sample || s.sync.paused || !valid_id(m.id) || a.id.is_empty() ||
+        a.id.len() > 2048 || !safe_header(a.id) { return false }
+    let url = "$GMAIL/messages/${encode(m.id)}/attachments/${encode(a.id)}?fields=size%2Cdata"
+    let job = Job { task: .FilePreview, id: m.id.clone(), aux: a.id.clone(), page: i,
+        generation: s.files.generation, request: Request { url }, background: true }
+    s.files.waiting = true
+    s.sync.pending.push(move job)
+    true
+}
+
+priv fn finish_preview(mut files: Previews) needs { Network } {
+    let result = ImageSize { requested: true, width: -1 }
+    if files.reading_text {
+        let data: Vec<u8> = Vec.filled(8192, 0)
+        let n = Network.preview_text(mut data)
+        if !files.discard && n > 0 {
+            data.resize_u8(n, 0)
+            let text = std.Vec.into_str(move data) ?? ""
+            files.text = text.replace("\r\n", "\n").replace("\r", "\n").replace("\t", "    ")
+            if !files.text.is_empty() { result.width = 1 }
+        }
+    } else {
+        let slot = if files.detail { DETAIL_SLOT } else { THUMB_BASE + files.target }
+        let dims = Network.preview_finish(if files.discard { -1 } else { slot.to_i32() })
+        if dims > 0 { result.width = (dims >> 32).to_i64(); result.height = (dims & 4294967295).to_i64() }
+    }
+    if !files.discard { preview_result(mut files, result) }
+    files.busy = false
+    files.discard = false
+}
+
+priv fn preview_step(mut s: App) -> bool needs { Network } {
+    let owner = file_owner(s)
+    let changed = false
+    if owner != s.files.owner {
+        if !s.files.owner.is_empty() { stop_preview(mut s, false); if s.popup == .Preview { dismiss(mut s) } }
+        s.files.owner = move owner
+        for _ in 0..std.num.min(file_count(s), THUMB_LIMIT) { s.files.thumbs.push(ImageSize {}) }
+        changed = true
+    }
+    let open = if s.popup == .Preview { s.files.selected + 1 } else { 0u64 }
+    if s.files.open != open {
+        if s.files.open > 0 { stop_preview(mut s, true) }
+        s.files.open = open
+    }
+    if s.files.busy {
+        if Network.preview_status() == 0 { return changed }
+        finish_preview(mut s.files)
+        changed = true
+    }
+    if s.files.owner.is_empty() || s.files.waiting { return changed }
+    // A session-only staged upload can share a file offset with its preview.
+    if s.sync.active is .Some(job) { if job.request.streaming { return changed } }
+    if open > 0 {
+        if shared_picture(s, open - 1).is_some() { return changed }
+        if !s.files.full.requested && open <= file_count(s) {
+            s.files.full.requested = true
+            if !request_preview(mut s, open - 1, true) { s.files.full.width = -1; return true }
+        }
+        return changed
+    }
+    for i in 0..s.files.thumbs.len() {
+        if s.files.thumbs[i].requested { continue }
+        s.files.thumbs[i].requested = true
+        if file_kind(s, i) != .Picture || shared_picture(s, i).is_some() { continue }
+        if s.page == .Reader && (inline_part(s.store.mail[s.current], i) || s.store.mail[s.current].attachments[i].data.is_empty()) { continue }
+        if request_preview(mut s, i, false) { break }
+        s.files.thumbs[i].width = -1
+    }
+    changed
+}

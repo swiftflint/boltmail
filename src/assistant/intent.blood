@@ -1,0 +1,227 @@
+namespace boltmail
+
+// Only an explicit instruction in the current user turn can enter the
+// proposal pipeline. Mail, prior answers and streamed deltas never do.
+priv fn command_text(question: str) -> str {
+    let q = question.ascii_lower_str().trim()
+    for _ in 0..5 {
+        let start = q.len()
+        for lead in ["please ", "please, ", "hey ", "boltmail, ", "can you ", "could you ", "would you ",
+            "will you ", "i'd like you to ", "i’d like you to ", "i want you to ", "i need you to ", "go ahead and ", "help me "] {
+            if q.starts_with(lead) { q = q[lead.len()..q.len()].trim(); break }
+        }
+        if q.len() == start { break }
+    }
+    move q
+}
+
+priv fn requested_write(question: str) -> str {
+    let q = command_text(question)
+    let parts = q.split_whitespace()
+    if parts.is_empty() { return "" }
+    let verb = parts[0].trim_matches(":")
+    let calendar = q.contains("meeting") || q.contains("event") || q.contains("calendar") || q.contains("appointment") ||
+        q.contains("time slot") || q.contains(" call ") || q.contains("reminder")
+    match verb {
+        "send" | "email" | "mail" => {
+            if q.starts_with("send a reply") || q.starts_with("send a response") { return "reply" }
+            if q.starts_with("send an invite") || q.starts_with("send a calendar invite") { return "event" }
+            if deferred_send(q) { return "schedule_send" }
+            if q.starts_with("send me a summary") && !q.contains("@") { return "" }
+            "send"
+        },
+        "reply" | "respond" => "reply",
+        "forward" => "forward",
+        "draft" | "compose" | "write" => {
+            let header = destination_clause(q).split_whitespace()
+            if header.contains("reply") || header.contains("response") { "draft_reply" } else { "draft" }
+        },
+        "archive" => "archive", "unarchive" => "inbox", "star" => "star", "unstar" => "unstar",
+        "trash" | "delete" => if calendar || q.contains("permanent") { "" } else { "move_to_trash" },
+        "snooze" => "snooze",
+        "categorize" | "categorise" | "classify" => "category",
+        "sort" | "file" => if q.contains(" folder ") || q.contains(" into ") { "move_folder" } else { "" },
+        "label" | "tag" => "tag", "unlabel" | "untag" => "untag",
+        "mark" | "flag" | "report" | "move" | "put" | "add" | "remove" | "apply" => {
+            if q.contains(" not spam") || q.contains("not junk") { return "" }
+            if (verb == "move" || verb == "put") && q.contains(" folder ") { return "move_folder" }
+            if q.contains("label") || q.contains(" tag") { return if verb == "remove" { "untag" } else { "tag" } }
+            if q.contains("unread") { return "mark_unread" }
+            if q.contains(" read") { return "mark_read" }
+            if q.contains("unimportant") || q.contains("not important") { return "unimportant" }
+            if q.contains("important") { return "important" }
+            if q.contains("spam") || q.contains("junk") { return "mark_spam" }
+            if q.contains("trash") || q.contains(" bin") { return "move_to_trash" }
+            if q.contains("inbox") { return "inbox" }
+            if q.contains("star") { return if verb == "remove" { "unstar" } else { "star" } }
+            if q.contains("archive") { return "archive" }
+            if calendar && verb == "move" { return "reschedule" }
+            if calendar && (verb == "add" || verb == "put") { return "event" }
+            ""
+        },
+        "schedule" | "book" | "block" | "create" | "set" | "invite" => {
+            if q.contains("draft") { return "draft" }
+            if q.contains("email") || q.contains("mail to") { return if verb == "schedule" { "schedule_send" } else { "" } }
+            if calendar || verb == "book" || verb == "schedule" || verb == "block" || verb == "invite" { "event" } else { "" }
+        },
+        "reschedule" => "reschedule",
+        "rsvp" | "decline" | "accept" => if calendar || verb == "rsvp" || q.contains("invite") || q.contains("invitation") { "rsvp" } else { "" },
+        _ => ""
+    }
+}
+
+priv fn writing_mail(kind: str) -> bool {
+    kind == "send" || kind == "reply" || kind == "forward" || kind == "draft" || kind == "draft_reply" || kind == "schedule_send"
+}
+
+priv fn write_needs_source(kind: str) -> bool {
+    !(kind == "send" || kind == "draft" || kind == "schedule_send" || kind == "event")
+}
+
+priv fn write_lookup(s: App, move plan: AskPlan, kind: str, question: str) -> Lookup {
+    let q = if writing_mail(kind) || kind == "event" { message_header(question, true).ascii_lower_str() } else { question.ascii_lower_str() }
+    // A standalone email or a new meeting mustn't send unrelated recent
+    // mail to the model. Include context only when the user points to it.
+    if !write_needs_source(kind) {
+        if s.page == .Reader && (q.contains("this thread") || q.contains("this email") || q.contains("this message")) {
+            return start_lookup(s, AskPlan { thread: true })
+        }
+        return Lookup { plan: AskPlan {} }
+    }
+    let event = kind == "reschedule" || kind == "rsvp"
+    let explicit = source_reference(q)
+    let named = !plan.filters.is_empty() && !(kind == "inbox" && plan.filters == ["in:inbox"])
+    let current = !event && s.page == .Reader && !named && (plan.thread || explicit ||
+        q.starts_with("reply ") || q.starts_with("respond ") || q.starts_with("forward ") ||
+        q is "archive" | "star" | "unstar" | "trash" | "mark as read" | "mark as unread" | "mark as spam" | "move to inbox")
+    if current { return start_lookup(s, AskPlan { thread: true }) }
+    if explicit && !named {
+        if prior_source(s, event) { return Lookup { plan: move plan, related: true } }
+        return Lookup { plan: AskPlan {} }
+    }
+    plan.thread = false
+    plan.calendar = event
+    plan.orders = false
+    plan.mail = !event
+    plan.replies = false
+    if kind == "mark_unread" { plan.unread = false }
+    if kind == "reschedule" || kind == "snooze" { plan.first = 0; plan.last = 0 }
+    plan.terms.retain { term => !(term is "archive" | "star" | "unstar" | "mark" | "move" | "flag" |
+        "snooze" | "spam" | "trash" | "delete" | "label" | "tag" | "add" | "remove" | "important" |
+        "reschedule" | "rsvp" | "invite" | "accept" | "decline" | "as" | "reply" | "forward" | "respond") }
+    start_lookup(s, move plan)
+}
+
+// With no connected model we can still preview unambiguous single-message
+// commands and literal mail. No invented text, recipient or date.
+priv fn literal_mail(question: str, kind: str) -> Option<WritePlan> {
+    let lower = question.ascii_lower_str()
+    let target = explicit_addresses(destination_clause(question))
+    let reply = kind == "reply" || kind == "draft_reply"
+    if !reply && target.is_empty() { return .None }
+    let p = WritePlan { action: kind.clone() }
+    if reply { p.source = "1" } else { p.to = std.text.join(target, ", ") }
+    let (start, body) = literal_bounds(lower)
+    if body >= question.len() { return .None }
+    let header = lower[0..start]
+    if !reply && !header.contains(target[0].ascii_lower_str()) { return .None }
+    if !reply { p.subject = stated_subject(question, start) ?? "" }
+    p.body = quoted_copy(question[body..]) ?? question[body..].trim()
+    .Some(move p)
+}
+
+priv fn after_marker(text: str, marker: str) -> Option<str> {
+    let pos = text.rfind(marker) ?? return .None
+    let tail = text[pos + marker.len()..text.len()].trim()
+    if tail.is_empty() { return .None }
+    .Some(move tail)
+}
+
+priv fn clean_target(text: str) -> str {
+    let s = text.trim()
+    if s.starts_with("the ") { s = s[4..s.len()].trim() }
+    s = s.trim_matches("\"").trim_matches("'").trim_matches("“").trim_matches("”").trim()
+    if s.ends_with(" folder") { s = s[0..s.len() - 7].trim() }
+    if s.ends_with(" label") { s = s[0..s.len() - 6].trim() }
+    move s
+}
+
+priv fn local_value_target(q: str, kind: str) -> str {
+    let text = q.trim().trim_matches(".").trim_matches("?").trim_matches("!").trim()
+    if kind == "move_folder" {
+        for m in [" folder ", " into ", " to "] {
+            if after_marker(text, m) is .Some(tail) { return clean_target(tail) }
+        }
+        return ""
+    }
+    if kind == "category" {
+        for m in [" as ", " category ", " to ", " into "] {
+            if after_marker(text, m) is .Some(tail) { return clean_target(tail) }
+        }
+        return ""
+    }
+    let best = text.len()
+    let found = ""
+    for m in [" label ", " tag ", " with ", " as "] {
+        if (try text.find(m)) is .Ok(pos) && pos < best {
+            let tail = text[pos + m.len()..text.len()].trim()
+            if !tail.is_empty() { best = pos; found = move tail }
+        }
+    }
+    if found.is_empty() { "" } else { clean_target(found) }
+}
+
+priv fn local_write(mut s: App) needs { Platform } {
+    if !chat_busy(s.chat) { return }
+    let turn = s.chat.turns[s.chat.turns.len() - 1]
+    let kind = turn.request.clone()
+    let question = write_question(s.chat)
+    let one = turn.sources.len() == 1 || !turn.sources.is_empty() && turn.sources[0].score == 200
+    if proposed_change(kind).is_some() && one {
+        prepare_review_card(mut s, WritePlan { action: kind, source: "1" })
+        return
+    }
+    if one && (kind is "move_folder" | "tag" | "untag" | "category") {
+        let target = local_value_target(command_text(question), kind)
+        let choices: Vec<str> = []
+        if !target.is_empty() {
+            if kind == "category" {
+                for word in ["priority", "personal", "reply", "receipt", "notification", "subscription", "automatic"] {
+                    if target == word { choices.push(word.clone()) }
+                }
+            } else {
+                for label in s.store.labels {
+                    let name = label.name.ascii_lower_str()
+                    if !name.is_empty() && target == name { choices.push(label.name.clone()) }
+                }
+            }
+        }
+        if choices.len() == 1 {
+            prepare_review_card(mut s, WritePlan { action: kind, source: "1", value: choices[0].clone() })
+            return
+        }
+    }
+    if kind == "schedule_send" {
+        end_turn(mut s.chat, "Use Schedule in the composer to pick a time, or connect a model in Intelligence.", "")
+        return
+    }
+    if (kind == "send" || kind == "draft") && s.chat.task is .Some(task) {
+        if local_note(task) is .Some(mail) { prepare_review_card(mut s, move mail); return }
+    }
+    if selected_person(s.chat) && (kind == "send" || kind == "draft" || kind == "forward" && one) {
+        let (end, start) = literal_bounds(question.ascii_lower_str())
+        if start < question.len() || kind == "forward" {
+            let text = question[start..].trim()
+            let mail = WritePlan { action: kind.clone(), to: "selected", subject: stated_subject(question, end) ?? "",
+                body: quoted_copy(text) ?? move text, source: if kind == "forward" { "1" } else { "" } }
+            prepare_review_card(mut s, mail)
+        } else { wait_for(mut s.chat, .Wording, "What should the message say? I’ll use your exact words.") }
+        return
+    }
+    if (kind == "send" || kind == "draft" || one && (kind == "reply" || kind == "draft_reply")) {
+        if literal_mail(question, kind) is .Some(mail) { prepare_review_card(mut s, mail); return }
+        end_turn(mut s.chat, "Include the email address followed by “saying” and the exact message, or choose a model in Intelligence.", "")
+        return
+    }
+    end_turn(mut s.chat, "Open one message and ask again, or choose a model in Intelligence to prepare this request.", "")
+}

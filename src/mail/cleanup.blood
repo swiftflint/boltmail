@@ -1,0 +1,289 @@
+namespace boltmail
+
+// Enumerate the provider folder, including pages not indexed yet. After
+// confirmation, check membership again before issuing the first write.
+@derive(Copy, Eq)
+priv enum CleanupStep { Idle, Listing, Ready, Checking, Deleting }
+
+priv struct CleanupTarget { id: str, draft: str }
+priv struct Cleanup {
+    step: CleanupStep = .Idle, serial: u64 = 0, chat_turn: u64 = 0, owner: str = "", bucket: str = "",
+    direct: bool = false, origin: str = "", folder: Folder = .Drafts, only: str = "", targets: Vec<CleanupTarget> = [],
+    expected: Set<str> = [], seen: Set<str> = [], pages: Set<str> = [], done: u64 = 0,
+    cursor: u64 = 0, skipped: u64 = 0
+}
+
+priv fn clear_cleanup(mut s: App) {
+    cleanup_receipt(mut s, .Rejected, "Cancelled. Nothing was deleted.")
+    s.cleanup = Cleanup { serial: s.cleanup.serial + 1 }
+    s.sync.pending.retain { j => j.task != .CleanupList }
+}
+
+priv fn stop_cleanup(mut s: App, message: str) {
+    let complete = s.cleanup.step == .Deleting && s.cleanup.done == s.cleanup.targets.len() && s.cleanup.skipped == 0
+    cleanup_receipt(mut s, if complete { .Done } else { .Failed }, message)
+    if s.popup == .Cleanup { dismiss(mut s) } else { clear_cleanup(mut s) }
+    notice(mut s, message)
+}
+
+priv fn cleanup_aborted(mut s: App, job: Job) {
+    if s.cleanup.serial != job.generation || s.cleanup.step != .Deleting { return }
+    let count = s.cleanup.done
+    stop_cleanup(mut s, "Deletion stopped. $count confirmed. A message changed or moved out of ${folder_name(s.cleanup.folder)}.")
+}
+
+priv fn cleanup_failed(mut s: App, job: Job, status: i32) {
+    if s.cleanup.serial != job.generation { return }
+    if job.task == .CleanupList && job.id == "verify" {
+        if status == 404 && s.cleanup.step == .Deleting && s.cleanup.cursor == job.page {
+            s.cleanup.skipped += 1
+            s.cleanup.cursor += 1
+            queue_deletion(mut s)
+            return
+        }
+        let count = s.cleanup.done
+        stop_cleanup(mut s, "Deletion stopped. $count confirmed. Refresh the folder before retrying.")
+        return
+    }
+    if job.task == .CleanupList {
+        stop_cleanup(mut s, "Couldn’t check the folder. No messages were deleted.")
+    } else if status == 501 && imap_client(s.sync.client) {
+        stop_cleanup(mut s, "This server can’t safely delete individual messages. Check the folder in webmail.")
+    } else {
+        let count = s.cleanup.done
+        stop_cleanup(mut s, "Deletion stopped. $count confirmed. Refresh the folder before retrying.")
+    }
+}
+
+priv fn cleanup_owner(s: App) -> bool {
+    s.cleanup.owner == s.bound && s.cleanup.bucket == s.sync.bucket &&
+        (s.sample || !s.bound.is_empty() && s.sync.verified && !s.sync.paused)
+}
+
+priv fn draft_in_use(s: App, id: str, key: str) -> bool {
+    if id == s.sync.draft_intent || id == s.edit_source || !key.is_empty() && key == s.draft.draft_id { return true }
+    for t in s.tabs { if id == t.source || !key.is_empty() && t.draft.draft_id == key { return true } }
+    for q in s.queue { if id == q.id || !key.is_empty() && q.draft.draft_id == key { return true } }
+    if find_mail(s.store.mail, id) is .Some(i) { return s.store.mail[i].flags.scheduled }
+    false
+}
+
+// Policy: targets present in the local store must still belong to the
+// reviewed folder; unindexed targets verified during Checking stay eligible.
+priv fn target_in_reviewed_folder(s: App, id: str, folder: Folder) -> bool {
+    if find_mail(s.store.mail, id) is .Some(i) {
+        let m = s.store.mail[i]
+        return !m.flags.scheduled && in_section(m.flags, false, folder)
+    }
+    true
+}
+
+priv fn cleanup_listing(s: App, job: Job) -> bool {
+    if job.generation != s.cleanup.serial || job.folder != s.cleanup.folder || !cleanup_owner(s) { return false }
+    if job.id == "verify" { return s.cleanup.step == .Deleting && job.page == s.cleanup.cursor }
+    (s.cleanup.direct || s.popup == .Cleanup) && (s.cleanup.step is .Listing | .Checking)
+}
+
+priv fn list_cleanup(mut s: App, page: str) {
+    let folder = s.cleanup.folder
+    let url = if folder == .Drafts { draft_ids_url(page) } else {
+        let q = encode(gmail_query(folder))
+        let path = "$GMAIL/messages?maxResults=500&includeSpamTrash=true&q=$q&fields=nextPageToken,messages(id),resultSizeEstimate"
+        if !page.is_empty() { path.push("&pageToken=${encode(page)}") }
+        move path
+    }
+    enqueue(mut s, Job { task: .CleanupList, request: Request { url }, folder, generation: s.cleanup.serial, agent_write: s.cleanup.direct })
+}
+
+priv fn include_cleanup(mut s: App, id: str, key: str) {
+    if !s.cleanup.only.is_empty() && id != s.cleanup.only || s.cleanup.seen.contains(id) { return }
+    if draft_in_use(s, id, key) { return }
+    let pair = "$id:$key"
+    if s.cleanup.step == .Checking {
+        if !s.cleanup.expected.contains(pair) { return }
+    } else {
+        s.cleanup.targets.push(CleanupTarget { id: id.clone(), draft: key.clone() })
+        s.cleanup.expected.insert(move pair)
+    }
+    let _ = s.cleanup.seen.insert(id.clone())
+}
+
+priv fn start_cleanup(mut s: App, folder: Folder, only: str) {
+    let issue = begin_cleanup(mut s, folder, only, false)
+    if !issue.is_empty() { notice(mut s, issue) }
+}
+
+priv fn begin_cleanup(mut s: App, folder: Folder, only: str, direct: bool) -> str {
+    if !(folder is .Drafts | .Spam | .Trash) || !only.is_empty() && folder != .Drafts { return "Invalid folder." }
+    if s.cleanup.step != .Idle || !direct && (s.popup != .None || s.saving) { return "Finish the current action first." }
+    if !s.sample && (s.sync.paused || !s.sync.verified || s.bound.is_empty()) {
+        return "Reconnect this account before deleting messages."
+    }
+    if direct && !only.is_empty() {
+        let i = find_mail(s.store.mail, only) ?? return "Draft unavailable."
+        if draft_in_use(s, only, s.store.mail[i].draft_id) { return "Open and queued drafts are protected." }
+    }
+    s.cleanup = Cleanup { step: .Listing, owner: s.bound.clone(), bucket: s.sync.bucket.clone(), direct,
+        origin: if direct { s.agents.origin.clone() } else { "" }, folder, only: only.clone(), serial: s.cleanup.serial + 1 }
+    if !direct { s.popup = .Cleanup }
+    if !s.sample { list_cleanup(mut s, ""); return "" }
+    for i in 0..s.store.mail.len() {
+        let m = s.store.mail[i]
+        if !m.flags.scheduled && in_section(m.flags, false, folder) {
+            let id = m.id.clone()
+            let key = m.draft_id.clone()
+            include_cleanup(mut s, id, key)
+        }
+    }
+    ready_cleanup(mut s)
+    ""
+}
+
+priv fn ready_cleanup(mut s: App) {
+    if s.cleanup.targets.is_empty() {
+        stop_cleanup(mut s, if s.cleanup.folder == .Drafts { "No saved drafts available. Open and queued drafts are protected." }
+            else { "This folder is empty." })
+    } else {
+        s.cleanup.step = .Ready
+        if s.cleanup.direct { run_cleanup(mut s) }
+    }
+}
+
+priv fn verify_draft_cleanup(mut s: App, job: Job, data: str) {
+    if !cleanup_listing(s, job) || s.cleanup.cursor >= s.cleanup.targets.len() { return }
+    let t = s.cleanup.targets[s.cleanup.cursor]
+    let root = std.json.Cursor.new(data)
+    let key = field(root, "id")
+    let msg_id = field(sub(root, "message"), "id")
+    if !valid_document(data) || (root.kind() ?? .Null) != .Object || key != t.draft || msg_id != t.id {
+        s.cleanup.skipped += 1
+        s.cleanup.cursor += 1
+        queue_deletion(mut s)
+        return
+    }
+    if draft_in_use(s, t.id, t.draft) || !target_in_reviewed_folder(s, t.id, .Drafts) {
+        cleanup_aborted(mut s, job)
+        return
+    }
+    let request = Request { method: "DELETE", url: "$GMAIL/drafts/${encode(t.draft)}" }
+    let del = Job { task: .CleanupDelete, request, folder: .Drafts, ids: [t.id.clone()], page: s.cleanup.cursor, day: s.seconds, generation: s.cleanup.serial }
+    if s.sync.pending.is_empty() { enqueue(mut s, move del) } else { s.sync.pending.insert(0, move del) ?? return }
+}
+
+priv fn cleanup_page(mut s: App, job: Job, data: str) {
+    if !cleanup_listing(s, job) { return }
+    if job.id == "verify" { verify_draft_cleanup(mut s, job, data); return }
+    let drafts = job.folder == .Drafts
+    let root = std.json.Cursor.new(data)
+    let rows = sub(root, if drafts { "drafts" } else { "messages" })
+    let next = field(root, "nextPageToken")
+    if !valid_document(data) || (root.kind() ?? .Null) != .Object || next.len() > 4096 ||
+        s.cleanup.pages.contains(next) || !((rows.kind() ?? .Null) is .Array | .Null) {
+        cleanup_failed(mut s, job, -1)
+        return
+    }
+    while (rows.next_elem() ?? .None) is .Some(row) {
+        let id = if drafts { field(sub(row, "message"), "id") } else { field(row, "id") }
+        let key = if drafts { field(row, "id") } else { "" }
+        if !valid_id(id) || drafts && !valid_id(key) { cleanup_failed(mut s, job, -1); return }
+        include_cleanup(mut s, id, key)
+    }
+    if !next.is_empty() && (s.cleanup.only.is_empty() || s.cleanup.seen.is_empty()) {
+        s.cleanup.pages.insert(next.clone())
+        list_cleanup(mut s, next)
+    } else if s.cleanup.step == .Listing { ready_cleanup(mut s) }
+    else if s.cleanup.seen.len() != s.cleanup.targets.len() {
+        stop_cleanup(mut s, "The folder changed. Review it again. Nothing was deleted.")
+    } else {
+        s.cleanup.step = .Deleting
+        if !s.cleanup.direct { dismiss(mut s) }
+        queue_deletion(mut s)
+    }
+}
+
+priv fn confirm_cleanup(mut s: App) {
+    if s.popup != .Cleanup || s.cleanup.step != .Ready || s.cleanup.targets.is_empty() { return }
+    run_cleanup(mut s)
+}
+
+priv fn run_cleanup(mut s: App) {
+    if !cleanup_owner(s) || s.accounts.target.is_some() {
+        if s.cleanup.direct { clear_cleanup(mut s) } else { dismiss(mut s) }
+        return
+    }
+    if s.sample {
+        let ids: Vec<str> = []
+        for t in s.cleanup.targets { ids.push(t.id.clone()) }
+        cleanup_receipt(mut s, .Done, "Deleted ${ids.len()} in the sample account.")
+        if s.cleanup.direct { clear_cleanup(mut s) } else { dismiss(mut s) }
+        remove_synced_mail(mut s, ids)
+        return
+    }
+    s.cleanup.step = .Checking
+    s.cleanup.pages = []
+    s.cleanup.seen = []
+    list_cleanup(mut s, "")
+}
+
+priv fn queue_deletion(mut s: App) {
+    let plan = s.cleanup
+    let folder = plan.folder
+    let i = plan.cursor
+    if i >= plan.targets.len() {
+        let done = plan.done
+        let msg = if plan.skipped == 0 { "Deleted $done from ${folder_name(folder)}" }
+            else { "Deleted $done from ${folder_name(folder)}. Skipped ${plan.skipped} revised or unavailable." }
+        stop_cleanup(mut s, msg)
+        return
+    }
+    let t = plan.targets[i]
+    if draft_in_use(s, t.id, t.draft) || !target_in_reviewed_folder(s, t.id, folder) {
+        stop_cleanup(mut s, "Deletion stopped. ${plan.done} confirmed. A message changed or moved out of ${folder_name(folder)}.")
+        return
+    }
+    if folder == .Drafts && !external_client(s.sync.client) {
+        let url = "$GMAIL/drafts/${encode(t.draft)}?fields=id,message(id)"
+        enqueue(mut s, Job { task: .CleanupList, id: "verify", query: t.draft.clone(), ids: [t.id.clone()],
+            request: Request { url }, folder, page: i, generation: plan.serial })
+        return
+    }
+    let ids: Vec<str> = [t.id.clone()]
+    let request = if folder == .Drafts {
+        Request { method: "DELETE", url: "$GMAIL/drafts/${encode(t.draft)}" }
+    } else if external_client(s.sync.client) {
+        let role = if folder == .Trash { "TRASH" } else { "SPAM" }
+        Request { method: "DELETE", url: "$GMAIL/messages/${encode(t.id)}?folder=$role" }
+    } else {
+        for j in i + 1..std.num.min(i + 500, plan.targets.len()) {
+            let next = plan.targets[j]
+            if draft_in_use(s, next.id, next.draft) || !target_in_reviewed_folder(s, next.id, folder) {
+                stop_cleanup(mut s, "Deletion stopped. ${plan.done} confirmed. A message changed or moved out of ${folder_name(folder)}.")
+                return
+            }
+            ids.push(next.id.clone())
+        }
+        Request { method: "POST", url: "$GMAIL/messages/batchDelete", body: "{\"ids\":${std.json.encode(ids)}}" }
+    }
+    let job = Job { task: .CleanupDelete, request, folder, ids, page: i, generation: plan.serial }
+    enqueue(mut s, move job)
+}
+
+priv fn cleanup_write_matches(s: App, job: Job) -> bool {
+    let p = s.cleanup
+    if !cleanup_owner(s) || p.step != .Deleting || job.generation != p.serial || p.cursor != job.page ||
+        job.folder != p.folder || job.ids.is_empty() || p.cursor + job.ids.len() > p.targets.len() { return false }
+    for i in 0..job.ids.len() {
+        let t = p.targets[p.cursor + i]
+        if job.ids[i] != t.id || draft_in_use(s, t.id, t.draft) || !target_in_reviewed_folder(s, t.id, p.folder) { return false }
+    }
+    true
+}
+
+priv fn deleted_chunk(mut s: App, job: Job) {
+    if s.cleanup.serial != job.generation || s.cleanup.step != .Deleting || s.cleanup.cursor != job.page { return }
+    remove_synced_mail(mut s, job.ids)
+    note_change(mut s)
+    s.cleanup.done += job.ids.len()
+    s.cleanup.cursor += job.ids.len()
+    queue_deletion(mut s)
+}

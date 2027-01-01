@@ -1,0 +1,352 @@
+namespace boltmail
+
+priv fn setting_text(f: Frame, x: i64, y: i64, end: i64, mark: str, title: str, note: str, space: i64) needs { Window } {
+    let p = f.p
+    if !mark.is_empty() { glyph(mark, x + 12, y + 32, 17, p.icon) }
+    let w = end - x - 44 - space
+    label(title, x + 36, y + 22, w, 14, 540, p.ink)
+    label(note, x + 36, y + 43, w, 12, 420, p.secondary)
+    line(x + 36, y + 64, end - x - 36, p.line)
+}
+
+priv fn toggle_setting(mut f: Frame, x: i64, y: i64, end: i64, mark: str, title: str, note: str, on: bool, action: Action) needs { Window } {
+    setting_text(f, x, y, end, mark, title, note, 50)
+    hit(mut f, rect(x, y, end - x, 64), action)
+    small_toggle(mut f, end - SWITCH_WIDTH, y + 32, on, action)
+}
+
+priv fn setting_button(mut f: Frame, x: i64, y: i64, end: i64, mark: str, title: str, note: str, name: str, action: Action) needs { Window } {
+    let w = Window.measure(name, 13, 520) + 32
+    setting_text(f, x, y, end, mark, title, note, w + 10)
+    let r = rect(end - w, y + 16, w, 32)
+    if action == .Logout || action == .CleanText { destructive_action(mut f, r, name, action) }
+    else { button(mut f, r, name, action) }
+}
+
+priv fn general_settings(s: App, mut f: Frame, x: i64, view: Rect, end: i64) -> i64 needs { Window } {
+    let p = f.p
+    let y = view.y - s.scroll
+    let account = if s.sample { "Sample account" } else if s.photos.book.name.is_empty() { s.store.account.clone() }
+        else { s.photos.book.name.clone() }
+    let note = if s.demo_only { "Demo changes last until you quit." }
+        else if s.sample { "Sign in to sync Gmail and Google Calendar." }
+        else if s.sync.session_only { "Session only · Unlock your keyring to save." }
+        else if s.sync.paused { "Sync paused" } else if imap_client(s.sync.client) { s.sync.client.incoming.clone() }
+        else if s.sync.client.provider == "microsoft" { "Outlook and Microsoft Calendar" } else { "Gmail and Google Calendar" }
+    let command = if s.demo_only { "About demo" } else if s.sample { "Connect" } else if s.sync.paused { "Reconnect" } else { "Sign out" }
+    setting_button(mut f, x, y, end, if s.sample { "brand-google" } else { "" }, account, note, command,
+        if s.sample || s.sync.paused { .Connect } else { .Logout })
+    if !s.sample { person_avatar(s, mut f, account_name(s), s.store.account, false, x + 12, y + 32, 27) }
+    y += 65
+    setting_text(f, x, y, end, "sun", "Appearance", "Choose a color scheme.", 222)
+    let names = ["System", "Light", "Dark"]
+    box(end - 210, y + 16, 210, 32, 9, p.shade)
+    for i in 0..3 {
+        if s.prefs.appearance == APPEARANCES[i] {
+            segment_selection(mut f, rect(end - 207 + i.to_i64() * 69, y + 19, 66, 26))
+            break
+        }
+    }
+    for i in 0..3 {
+        let r = rect(end - 207 + i.to_i64() * 69, y + 19, 66, 26)
+        let active = s.prefs.appearance == APPEARANCES[i]
+        let heat = warmth(f, .Appearance(i))
+        if !active && heat > 0 { tint(r, 7, p.ink, tween(0, 13, heat)) }
+        segment_caption(f, r, names[i], 12, 500, p.secondary, .Some(view))
+        hit(mut f, r, .Appearance(i))
+    }
+    y += 65
+    design_setting(mut f, x, y, end, s.prefs.accent, s.prefs.design)
+    y += DESIGN_SPACE
+    accent_setting(mut f, x, y, end, s.prefs.accent, s.prefs.design)
+    y += 65
+    font_setting(s, mut f, x, y, end, .Interface)
+    y += 65
+    font_setting(s, mut f, x, y, end, .Mail)
+    y += 65
+    toggle_setting(mut f, x, y, end, "monitor", "Window transparency", "Use native glass or blur when available.", !s.prefs.opaque, .Transparency)
+    y += 65
+    toggle_setting(mut f, x, y, end, "rows-3", "Detailed rows", "Show two lines and a category for each message.", s.prefs.detailed, .Density)
+    y += 65
+    toggle_setting(mut f, x, y, end, "panel-left", "Inbox tabs", "Split the inbox into replies, priority, notifications, receipts and lists.", s.prefs.split_inbox, .SplitInbox)
+    y += 65
+    setting_button(mut f, x, y, end, "pen-square", "Signature",
+        if s.prefs.signature.is_empty() { "Add a sign-off to new mail and replies." } else { clean_line(s.prefs.signature) }, "Edit", .EditSignature)
+    y += 65
+    if !s.sample {
+        let checking = fetching(s.sync, .Profile, "rebuild")
+        setting_button(mut f, x, y, end, "refresh", "Mail index",
+            "Rebuild the local copy of this account’s mail.", if checking { "Checking…" } else { "Re-index…" }, .Reindex)
+        y += 65
+    }
+    toggle_setting(mut f, x, y, end, "package", "Detect deliveries", "Find orders in mail and show delivery times on your calendar.", s.prefs.auto_orders, .AutoOrders)
+    y += 65
+    toggle_setting(mut f, x, y, end, "calendar", "Events from mail", "Show verified invitations and confirmed bookings in Calendar.", s.prefs.auto_events, .AutoEvents)
+    y += 65
+    if s.prefs.auto_events {
+        toggle_setting(mut f, x, y, end, "calendar-blank", "Save missing invitations to Google", "Keep private copies in sync without replying to the organizer.", s.prefs.copy_events, .CopyEvents)
+        y += 65
+    }
+    setting_button(mut f, x, y, end, "bell", "Notifications",
+        "Choose where new mail appears and manage reminders.", "Edit", .Preference(.Notifications))
+    y += 65
+    if f.motion.reduced {
+        setting_text(f, x, y, end, "monitor", "Reduce motion", "Enabled by your system.", 50)
+        right("On", end - 45, y + 32, 45, 13, 520, p.secondary)
+    } else {
+        toggle_setting(mut f, x, y, end, "monitor", "Reduce motion", "Show interface changes immediately.", s.prefs.reduce_motion, .ReduceMotion)
+    }
+    y += 65
+    if std.os.macos() {
+        toggle_setting(mut f, x, y, end, "sliders-horizontal", "Haptic feedback",
+            "Feel actions and window resizing on supported trackpads.", Window.haptic(HAPTIC_STATE) == 1, .Haptics)
+        y += 65
+    }
+    toggle_setting(mut f, x, y, end, "waveform", "Interaction sounds",
+        "Play sounds for actions, new mail and reminders.", s.interaction_sounds, .InteractionSounds)
+    y += 65
+    setting_button(mut f, x, y, end, "keyboard", "Keyboard shortcuts", "Record or change shortcuts for Boltmail.", "Customize", .Preference(.Shortcuts))
+    y += 65
+    update_setting(s, mut f, x, y, end)
+    y + 65
+}
+
+priv fn privacy_settings(s: App, mut f: Frame, x: i64, top: i64, end: i64) -> i64 needs { Window } {
+    let p = f.p
+    let y = top
+    toggle_setting(mut f, x, y, end, "shield-alert", "Load remote images",
+        "Image hosts can see your IP and when you open mail. Suspicious mail stays blocked.",
+        s.prefs.remote_images, .RemoteImages)
+    y += 65
+    if !s.sample && !s.demo_only && tracking_available() {
+        toggle_setting(mut f, x, y, end, "eye", "Open tracking", tracking_detail(s), tracking_selected(s.receipts), .ToggleTracking)
+        y += 65
+    }
+    if !s.sync.session_only {
+        toggle_setting(mut f, x, y, end, "lock", "Encrypted offline cache",
+            "Keep mail, photos, events and orders on this device.", s.prefs.keep_cache, .Cache)
+        y += 65
+    } else {
+        setting_text(f, x, y, end, "lock", "Session only", "Your system keyring is unavailable. Changes stay in memory.", 0)
+        y += 65
+    }
+    if !s.sample {
+        setting_button(mut f, x, y, end, "envelope-open", "Opened messages", "Remove downloaded bodies and attachments from memory.", "Clear", .CleanText)
+        y += 65
+    }
+    if !s.sample && !external_client(s.sync.client) && !s.sync.imap && s.sync.verified && !s.sync.paused {
+        setting_button(mut f, x, y, end, "lock", "Google access",
+            "Reconnect to update this account’s Gmail permissions.", "Reconnect", .Connect)
+        y += 65
+    }
+    if !s.sample {
+        if imap_client(s.sync.client) && s.sync.client.carddav.is_empty() {
+            setting_button(mut f, x, y, end, "user", "Contacts", "Add a CardDAV address book in Advanced settings.", "Manage", .ClientSetup)
+        } else if s.photos.scopes & (FACE_CONTACTS | FACE_OTHERS) == 0 {
+            setting_button(mut f, x, y, end, "user", "Google Contacts",
+                "Reconnect to allow read-only access to contacts.", "Connect", .ContactPhotos)
+        } else {
+            let info = if contact_access_denied(s) { "Check contact access with your provider." }
+                else if failed_contacts(s) { "Contact sync paused. Open sync details to retry." }
+                else if indexing_contacts(s) { "Indexing contacts · ${contact_count_label(s)}" }
+                else if s.prefs.contact_photos && !s.photos.directory.people.is_empty() {
+                    "${sync_number(s.photos.directory.people.len())} addresses available in Compose and Ask AI."
+                } else { "Match sender photos and find recipients in Compose and Ask AI." }
+            toggle_setting(mut f, x, y, end, "user", if external_client(s.sync.client) { "Contacts" } else { "Google Contacts" }, info, s.prefs.contact_photos, .ContactPhotos)
+        }
+        y += 65
+        let public_note = if s.photos.logo_key.is_empty() { "Share hashed addresses with Gravatar for verified senders." }
+            else { "Gravatar photos and company logos from Logo.dev." }
+        toggle_setting(mut f, x, y, end, "user", "Public sender photos", public_note, s.prefs.public_photos, .PublicPhotos)
+        y += 65
+        if s.photos.logo_key.is_empty() {
+            toggle_setting(mut f, x, y, end, "globe", "Company logos",
+                "Look up missing logos by company domain on Favicon.im.", s.prefs.company_icons, .CompanyIcons)
+            y += 65
+        }
+    }
+    if !s.sample && external_client(s.sync.client) {
+        setting_button(mut f, x, y, end, mail_brand(s.sync.client), provider_name(s.sync.client),
+            "Manage the connection for this account.", "Manage", .ClientSetup)
+        y += 65
+    } else if !s.sample {
+        let detail = if s.sync.client.personal { "Your OAuth client · ${short_login(s.sync.client.id, 38)}" }
+            else { "Connect with your own Google Cloud project." }
+        setting_button(mut f, x, y, end, "brand-google", "Google sign-in", detail, "Manage", .ClientSetup)
+        y += 65
+    }
+    toggle_setting(mut f, x, y, end, "tray", "Separate likely spam",
+        "Hide flagged messages from Inbox and keep them in Review.", s.prefs.separate_spam, .JunkFilter)
+    y += 65
+    let n: u64 = 0
+    for o in s.store.orders { if o.live { n += 1 } }
+    if n > 0 {
+        setting_button(mut f, x, y, end, "truck", "Carrier checks", "Sharing tracking numbers for $n orders with Shippo.", "Stop all", .StopTracking)
+    } else {
+        setting_text(f, x, y, end, "truck", "Carrier checks", "No tracking number is shared until you enable checks for that order.", 73)
+        right("Off", end - 65, y + 32, 65, 13, 500, p.muted)
+    }
+    y += 65
+    setting_button(mut f, x, y, end, "user", "Local agents", if s.prefs.mcp { "Enabled for paired clients and clients with your key." } else { "Access is disabled." },
+        "Manage", .Preference(.Agents))
+    y += 65
+    label("Your settings, scheduled mail and recovery drafts are stored separately from the cache.", x + 36, y + 29, end - x - 36, 12, 420, p.muted)
+    y + 56
+}
+
+priv fn sender_settings(s: App, mut f: Frame, x: i64, top: i64, end: i64) -> i64 needs { Window } {
+    let p = f.p
+    let y = top
+    let n = s.prefs.lessons.len()
+    let phrase = if n == 1 { "1 example saved locally." } else { "$n examples saved locally." }
+    setting_button(mut f, x, y, end, "shield-alert", "Junk feedback", phrase, "Reset", .ResetLearning)
+    y += 65
+    setting_button(mut f, x, y, end, "list", "Mailing lists", "Mute newsletters or unsubscribe from verified lists.", "Manage", .Lists)
+    y += 65
+    label("Sender preferences", x, y + 31, end - x, 13, 550, p.muted)
+    y += 53
+    if s.prefs.rules.is_empty() {
+        label("Right-click a message to mute or prioritize the sender.", x, y + 14, end - x, 13, 430, p.secondary)
+        return y + 43
+    }
+    for i in 0..s.prefs.rules.len() {
+        let rule = s.prefs.rules[i]
+        let mute = rule.mode == "quiet"
+        if y + 53 >= 135 && y < s.h {
+            glyph(if mute { "bell" } else { "star" }, x + 12, y + 26, 16, p.icon)
+            label(rule.sender, x + 36, y + 26, end - x - 233, 14, 470, p.ink)
+            right(if mute { "Muted" } else { "Priority" }, end - 204, y + 26, 94, 13, 470, p.secondary)
+            destructive_action(mut f, rect(end - 82, y + 10, 87, 32), "Remove", .ResetRule(i))
+            line(x + 36, y + 52, end - x - 36, p.line)
+        }
+        y += 53
+    }
+    y
+}
+
+priv fn agent_settings(s: App, mut f: Frame, x: i64, top: i64, end: i64) -> i64 needs { Window } {
+    let p = f.p
+    let y = top
+    if s.sample && !s.demo_only {
+        setting_button(mut f, x, y, end, "lock", "Local agents", "Connect an account to enable access.", "Connect", .Connect)
+        return y + 65
+    }
+    let subtitle = if s.prefs.mcp { "Turning this off revokes all access and pending requests." }
+        else if s.demo_only { "Experiment with a temporary key and the sample mailbox." }
+        else { "Enable mailbox tools for trusted local clients." }
+    toggle_setting(mut f, x, y, end, "lock", "Local MCP access", subtitle, s.prefs.mcp, .ToggleMcp)
+    y += 65
+    let actions = if s.prefs.agent_auto_approve { "Agents can send mail, delete it permanently and edit events." }
+        else { "Approve changes in Review → Agents before they run." }
+    toggle_setting(mut f, x, y, end, "check-circle", "Run without review", actions, s.prefs.agent_auto_approve, .ToggleAgentActions)
+    y += 65
+    y = draw_clients(s, mut f, x, y, end)
+    if s.prefs.mcp {
+        toggle_setting(mut f, x, y, end, "envelope-open", "Share message text", "Share cached text only for mail you opened in Boltmail.", s.prefs.share_text, .ShareText)
+        y += 65
+        let n = s.agents.pending.len()
+        let msg = if n == 1 { "1 proposal is waiting." } else if n > 1 { "$n proposals are waiting." } else { "No proposals waiting for review." }
+        setting_button(mut f, x, y, end, "check-circle", "Proposals", msg, "Review", .ReviewTab(.Agents))
+        y += 65
+        toggle_setting(mut f, x, y, end, "inbox", "Include Sent and Drafts", "Allow agents to search these folders and see recipients.", s.prefs.share_folders, .ShareFolders)
+        y += 65
+        setting_button(mut f, x, y, end, "copy", "Other MCP clients", "Manual setup only. Desktop agents above don’t need a key.", "Copy key", .CopyAgentKey)
+        y += 65
+    }
+    if !s.agents.history.is_empty() {
+        line(x, y, end - x, p.line)
+        label("This session", x, y + 30, end - x - 100, 13, 530, p.muted)
+        destructive_action(mut f, rect(end - 65, y + 14, 65, 32), "Clear", .ClearHistory)
+        y += 52
+        for i in 0..s.agents.history.len() {
+            let item = s.agents.history[s.agents.history.len() - 1 - i]
+            label(item.name, x, y + 15, end - x - 120, 13, 440, p.ink)
+            right(timestamp_text(item.when, s.now), end - 110, y + 15, 110, 12, 440, p.muted)
+            y += 31
+        }
+    }
+    y
+}
+
+priv fn settings_margin(width: i64) -> i64 { std.num.max(34, (width - 900) / 2) }
+
+priv fn settings_top(width: i64) -> i64 { if width >= 850 { 127 } else { 145 } }
+
+priv fn draw_settings(s: App, mut f: Frame) needs { Window } {
+    let p = f.p
+    let wide = f.w >= 850
+    let margin = settings_margin(f.w)
+    let x = if wide { margin + 210 } else { margin }
+    let end = f.w - margin
+    let top = settings_top(f.w)
+    let left = margin
+    tool(mut f, left + 4, 87, "arrow-left", "Back", .Back, p.secondary)
+    label("Settings", left + 29, 86, 145, 19, 600, p.ink)
+    if wide { label(section_title(s.settings_tab), x, 86, 240, 20, 600, p.ink) }
+    if !s.sample {
+        let space = end - x - (if wide { 244 } else { 288 })
+        let address_width = std.num.min(space, Window.measure(s.store.account, 12, 430) + 32)
+        let r = rect(end - address_width, 71, address_width, 30)
+        let heat = if s.popup == .Account { 1000i64 } else { warmth(f, .Account) }
+        if heat > 0 { tint(r, 8, p.ink, tween(0, 13, heat)) }
+        let address = login_caption(mut f, s.store.account, r.w - 28, 430)
+        right(address, r.x + 7, 86, r.w - 28, 12, 430, hover_color(p.secondary, p.ink, heat))
+        glyph("chevron-down", end - 10, 86, 10, p.icon)
+        hit(mut f, r, .Account)
+    } else if wide { right("Sample account", x + 250, 86, end - x - 250, 12, 430, p.muted) }
+    if wide { line(x, 118, end - x, p.line) }
+    let icons = ["gear", "lock", "user", "quote", "check-circle", "sparkles", "bell", "keyboard"]
+    let tabw = (end - left) / SETTINGS_TABS.len().to_i64()
+    let pitch = std.num.clamp((f.h - 201) / SETTINGS_TABS.len().to_i64(), 31, 40)
+    for i in 0..SETTINGS_TABS.len() {
+        let item = SETTINGS_TABS[i]
+        let active = s.settings_tab == item
+        let r = if wide { rect(left - 9, 130 + i.to_i64() * pitch, 182, pitch - 4) }
+            else { rect(left + tabw * i.to_i64(), 104, tabw - 2, 31) }
+        let action = Action.Preference(item)
+        if active || f.hover == action { fill(r, 8, if active { p.current } else { p.hover }) }
+        let ink = if active { p.action_ink } else { p.secondary }
+        if wide {
+            glyph(icons[i], r.x + 21, r.y + r.h / 2, 15, if active { p.action_ink } else { p.icon })
+            label(section_title(item), r.x + 40, r.y + r.h / 2, 136, 14, if active { 560 } else { 470 }, ink)
+        } else {
+            let title = if item == .Notifications && tabw < 95 { "Alerts" } else if item == .Intelligence && tabw < 92 { "AI" } else if item == .Shortcuts && tabw < 75 { "Keys" } else { section_title(item) }
+            center(title, r.x, r.y + 15, r.w, if tabw < 74 { 12 } else { 13 }, if active { 560 } else { 450 }, ink)
+        }
+        hit(mut f, r, action)
+    }
+    let view = rect(x - 9, top, end - x + 20, f.h - top - 19)
+    let first = f.hits.len()
+    clip(view)
+    let y = top - s.scroll
+    let bottom = match s.settings_tab {
+        .General => general_settings(s, mut f, x, view, end),
+        .Privacy => privacy_settings(s, mut f, x, y, end),
+        .Senders => sender_settings(s, mut f, x, y, end),
+        .Snippets => snippet_settings(s, mut f, x, y, end),
+        .Agents => agent_settings(s, mut f, x, y, end),
+        .Intelligence => intelligence_settings(s, mut f, x, y, end),
+        .Notifications => notification_settings(s, mut f, x, y, end),
+        .Shortcuts => shortcuts(s, mut f, x, view, end)
+    }
+    unclip()
+    for i in first..f.hits.len() { f.hits[i].area = intersect(f.hits[i].area, view) }
+    f.extent = std.num.max(0, bottom + s.scroll + 38 - s.h)
+}
+
+priv fn draw_signature(s: App, mut f: Frame) needs { Window } {
+    let p = f.p
+    let r = rect((s.w - 456) / 2, (s.h - 278) / 2, 456, 278)
+    let x = r.x + 23
+    let end = r.x + r.w - 23
+    overlay(mut f, r)
+    tint(rect(0, 0, f.w, f.h), 14, 0x000000, if f.dark { 88 } else { 42 })
+    let native = floating(mut f, r, 16, true)
+    label("Signature", x, r.y + 32, 180, 17, 590, p.ink)
+    box(x, r.y + 58, 410, 132, 9, p.shade)
+    paragraph(mut f, s.form, rect(x + 12, r.y + 68, 386, 112), s.form.top, "Write your signature…", true, false)
+    if !s.error.is_empty() { label(s.error, x, r.y + 207, 380, 12, 430, p.red) }
+    cancel_button(mut f, rect(end - 202, r.y + 222, 90, 34), .Dismiss)
+    button(mut f, rect(end - 103, r.y + 222, 103, 34), "Save", .SaveSignature)
+    finish_glass(native)
+}

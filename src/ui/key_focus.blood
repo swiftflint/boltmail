@@ -1,0 +1,177 @@
+namespace boltmail
+
+// Traverse the same clipped controls as the pointer. The content comes first,
+// then the sidebar and toolbar. An open sheet owns its entire focus loop.
+priv fn control_visible(f: Frame, item: Hit) -> bool {
+    let a = item.action
+    if a is .None | .Background | .EventHint(_) | .Drag | .Minimize | .Zoom | .Close | .NewSlot(_) |
+        .ChatText(_) | .ChatResize | .EditText(_, _) | .Field(_) | .ResizeEvent(_, _) { return false }
+    let r = item.area
+    if r.w < 3 || r.h < 6 { return false }
+    let x = r.x + r.w / 2
+    let y = r.y + r.h / 2
+    x >= 0 && x < std.num.max(f.w, f.host_w) && y >= 0 && y < f.h && target(f, x, y) == a
+}
+
+priv fn control_target(f: Frame, a: Action) -> Option<Rect> {
+    if a == .None { return .None }
+    for i in f.modal_start..f.hits.len() {
+        let item = f.hits[i]
+        if item.action == a && control_visible(f, item) { return .Some(item.area) }
+    }
+    .None
+}
+
+priv fn cycle_controls(mut f: Frame, reverse: bool) {
+    let choices: Vec<Action> = []
+    let index_added = false
+    let at = -1i64
+    let first = std.num.min(f.hits.len(), std.num.max(f.modal_start, f.content_start))
+    // Several words of a wrapped link or two Reply buttons are one action.
+    for pass in 0..2 {
+        let start = if pass == 0 { first } else { f.modal_start }
+        let end = if pass == 0 { f.hits.len() } else { first }
+        for i in start..end {
+            let item = f.hits[i]
+            if !control_visible(f, item) || choices.contains(item.action) { continue }
+            // The thread strip is a single Tab stop. Arrows skim its pages.
+            if item.action is .IndexPage(_) { continue }
+            if item.action is .PeekPart(_) {
+                if index_added { continue }
+                index_added = true
+                if f.control is .PeekPart(_) { at = choices.len().to_i64() }
+            }
+            if item.action == f.control { at = choices.len().to_i64() }
+            choices.push(item.action)
+        }
+    }
+    if choices.is_empty() { f.control = .None; return }
+    let n = choices.len().to_i64()
+    let next = if reverse { if at <= 0 { n - 1 } else { at - 1 } } else { (at + 1) % n }
+    f.control = choices[next.to_u64()]
+    f.control_at = f.motion.clock.now
+}
+
+// Return in the prompt only asks a question. Give review its own short
+// loop, starting at Reject, and re-check the clipped targets on every key.
+priv fn review_navigation(mut c: Chat, mut f: Frame, input: Input, tab: bool) -> bool {
+    if !c.open || !c.focus || pending_review(c).is_none() && session_wait(c).is_none() || input.kind != KEY ||
+        !c.entry.fields.is_empty() && !c.entry.fields[0].is_empty() { return false }
+    if !tab {
+        if input.mods & (CTRL | SHIFT | ALT) != 0 { return false }
+        let step = std.num.max(56, f.chat_input.y - 145)
+        let y = match input.key {
+            HOME => 0, END => f.chat_extent, PAGE_UP => c.scroll - step,
+            PAGE_DOWN => c.scroll + step, UP => c.scroll - 38, DOWN => c.scroll + 38,
+            _ => return false
+        }
+        f.control = .None
+        c.scroll = std.num.clamp(y, 0, f.chat_extent)
+        c.follow = c.scroll == f.chat_extent
+        return true
+    }
+    let reject = Action.ChatReject(c.serial)
+    let approve = Action.ChatApprove(c.serial)
+    let edit = Action.ChatEdit(c.serial)
+    let reverse = input.mods & SHIFT != 0
+    let controls: Vec<Action> = []
+    if c.task is .Some(task) {
+        for i in 0..task.options.len() {
+            let choose = Action.ChatPerson(c.serial, i)
+            if control_target(f, choose).is_some() { controls.push(choose) }
+        }
+        let retry = Action.ChatRetry(c.serial)
+        if task.step == .Retry && control_target(f, retry).is_some() { controls.push(retry) }
+        let cancel = Action.ChatCancel(c.serial)
+        if control_target(f, cancel).is_some() { controls.push(cancel) }
+    }
+    for a in [reject, approve, edit] {
+        if control_target(f, a).is_some() { controls.push(a) }
+    }
+    let next = if reverse { -1i64 } else { 1i64 }
+    let index = 0i64
+    for i in 0..controls.len() {
+        if controls[i] == f.control { index = i.to_i64() + next; break }
+    }
+    f.control = if index < 0 || index >= controls.len().to_i64() { .None } else { controls[index.to_u64()] }
+    f.control_at = f.motion.clock.now
+    true
+}
+
+priv fn control_input(mut s: App, mut f: Frame, mut input: Input, insert: str) -> Action needs { Window, Platform } {
+    let mods = input.mods & (CTRL | SHIFT | ALT)
+    let tab = input.kind == KEY && input.key == 9 && (mods == 0 || mods == SHIFT)
+    if tab && s.popup == .GoogleClient && provider_page(s.oauth.page) {
+        provider_tab(mut s, mut f, mods == SHIFT)
+        return .None
+    }
+    if tab && s.popup == .GoogleClient && s.oauth.page == .Credentials {
+        client_tab(mut s, mut f, mods == SHIFT)
+        return .None
+    }
+    if tab && is_menu(s.popup) { return menu_keys(mut s, if mods == SHIFT { UP } else { DOWN }) }
+    let allowed = !onboarding(s) || (s.popup is .SignOut | .RemoveLocal | .GoogleClient)
+    let active = allowed && !is_menu(s.popup) && s.popup != .Shortcut && s.popup != .Picker && s.popup != .Fonts &&
+        !(s.popup == .Provider && s.ai.choosing) && (s.popup == .None || f.modal_start > 0)
+    if active && s.popup == .None && review_navigation(mut s.chat, mut f, input, tab) { return .None }
+    if active && tab {
+        let fields = s.popup is .Provider | .MeetLink | .Pages | .Schedule | .Find | .Signature | .SnippetEditor | .LabelEditor
+        if f.control != .None || !fields && (s.popup != .None || (!shortcuts_open(s) && key_scope(s) & BROWSING != 0)) {
+            cycle_controls(mut f, mods == SHIFT)
+            return .None
+        }
+    }
+    let focused = f.control
+    f.control = .None
+    if active && focused != .None && input.kind == KEY && mods == 0 {
+        if focused is .PeekPart(i) && thread_mode(s) && s.popup == .None &&
+            (input.key == LEFT || input.key == RIGHT || input.key == HOME || input.key == END) {
+            f.control = index_key(mut s.conversation, i, input.key)
+            return .None
+        }
+        if s.popup == .Appointment && s.appointment.answering && (input.key == UP || input.key == DOWN) {
+            if focused is .Rsvp(i) { s.appointment.reply = i.to_i64() }
+        }
+        if input.key == 27 {
+            if s.popup == .Appointment { return if s.appointment.answering { .EventReplies } else { .Dismiss } }
+            if focused is .ChatPerson(n, _) | .ChatCancel(n) | .ChatRetry(n) { return .ChatCancel(n) }
+            if focused is .ChatReject(n) | .ChatApprove(n) | .ChatEdit(n) { return .ChatReject(n) }
+            return .None
+        }
+        if input.key == 13 || input.key == 32 {
+            // Validate again after background sync, input or a disappearing
+            // notification. Never send Return through to a newly exposed row.
+            if input.delta != 0 { return .None }
+            let r = control_target(f, focused) ?? return .None
+            input.x = r.x + r.w / 2
+            input.y = r.y + r.h / 2
+            input.kind = CLICK
+            if focused is .Quote(i) { jump_to_quote(mut s, i, f.reader_y, f.extent); return .None }
+            return focused
+        }
+    }
+    let action = typing(mut s, input, insert)
+    if action == .FocusControls {
+        if active && focused == .None { cycle_controls(mut f, false) }
+        return .None
+    }
+    action
+}
+
+// Keep the accent outline outside the text. A short fade shares the existing
+// motion clock, and a resting ring schedules no extra frames.
+priv fn draw_control_focus(mut f: Frame) needs { Window } {
+    let r = control_target(f, f.control) ?? return
+    let t = motion_progress(mut f.motion.clock, f.control_at, 105)
+    let ink = if f.p.accent == palette(f.dark).accent { f.p.blue } else { f.p.accent }
+    let ring = rect(r.x - 3, r.y - 3, r.w + 6, r.h + 6)
+    Window.focus_layer(r.x + r.w / 2, r.y + r.h / 2)
+    tint(r, 4, ink, tween(12, 24, t))
+    for edge in [rect(ring.x, ring.y, ring.w, 2), rect(ring.x, ring.y + ring.h - 2, ring.w, 2),
+        rect(ring.x, ring.y + 2, 2, ring.h - 4), rect(ring.x + ring.w - 2, ring.y + 2, 2, ring.h - 4)] {
+        clip(edge)
+        tint(ring, 5, ink, tween(150, 238, t))
+    }
+    unclip()
+    Window.seal()
+}

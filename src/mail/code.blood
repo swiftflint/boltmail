@@ -1,0 +1,181 @@
+namespace boltmail
+
+// Only these display hints survive HTML and Markdown parsing. Never render
+// sender-controlled classes, styles, or language names in the reader chrome.
+priv const BLOCK_TEXT: u64 = 32
+priv const SUMMARY_TEXT: u64 = 64
+priv const LIST_MARK: u64 = 128
+priv const LANGUAGE: u64 = 256
+priv const DIFF_TEXT: u64 = 256
+
+priv fn code_language(value: str) -> u64 {
+    match value {
+        "diff" | "patch" | "udiff" => DIFF_TEXT,
+        "ts" | "typescript" | "tsx" => 2 * LANGUAGE,
+        "js" | "javascript" | "jsx" => 3 * LANGUAGE,
+        "py" | "python" => 4 * LANGUAGE,
+        "rust" | "rs" => 5 * LANGUAGE,
+        "json" | "jsonc" => 6 * LANGUAGE,
+        "go" | "golang" => 7 * LANGUAGE,
+        "blood" => 8 * LANGUAGE,
+        "sh" | "shell" | "bash" | "zsh" | "console" => 9 * LANGUAGE,
+        "sql" => 10 * LANGUAGE,
+        "swift" => 11 * LANGUAGE,
+        "html" | "xml" => 12 * LANGUAGE,
+        "css" => 13 * LANGUAGE,
+        "c" | "cpp" | "c++" => 14 * LANGUAGE,
+        "yaml" | "yml" => 15 * LANGUAGE,
+        "text" | "plaintext" | "txt" => 16 * LANGUAGE,
+        _ => 0
+    }
+}
+
+priv fn language_name(style: u64) -> str {
+    match style / LANGUAGE {
+        1 => "Diff", 2 => "TypeScript", 3 => "JavaScript", 4 => "Python", 5 => "Rust",
+        6 => "JSON", 7 => "Go", 8 => "Blood", 9 => "Shell", 10 => "SQL", 11 => "Swift",
+        12 => "Markup", 13 => "CSS", 14 => "C / C++", 15 => "YAML", 16 => "Text",
+        _ => "Code"
+    }
+}
+
+priv fn tag_language(tag: str) -> u64 {
+    if tag.len() > 4096 { return 0 }
+    for word in attr(tag, "class").ascii_lower_str().split_whitespace() {
+        for prefix in ["highlight-source-", "language-", "lang-"] {
+            if word.starts_with(prefix) { return code_language(word[prefix.len()..word.len()]) }
+        }
+        if word == "diff" { return DIFF_TEXT }
+    }
+    code_language(attr(tag, "lang").ascii_lower_str())
+}
+
+// Keep preformatted whitespace, including tabs for Copy. Strip directional
+// overrides and control characters that could disguise the copied source.
+priv fn code_text(piece: str) -> str {
+    let value = ""
+    let cr = false
+    for cp in piece.chars() {
+        if cp == 10 && cr { cr = false; continue }
+        cr = cp == 13
+        if cr { value.push("\n"); continue }
+        if cp < 32 && cp != 10 && cp != 9 || cp == 127 || (cp >= 8234 && cp <= 8238) || (cp >= 8294 && cp <= 8297) { continue }
+        if cp == 160 { value.push(" ") } else { value.push_scalar(cp) }
+    }
+    move value
+}
+
+priv struct Fence { start: u64, content: u64, end: u64, next: u64, style: u64 }
+
+priv fn fences(text: str) -> Vec<Fence> {
+    let result: Vec<Fence> = []
+    if !text.contains("```") && !text.contains("~~~") { return result }
+    let at: u64 = 0
+    let delimiter = ""
+    let open = Fence { start: 0, content: 0, end: 0, next: 0, style: 0 }
+    while at < text.len() && result.len() < 128 {
+        let start = at
+        let end = text.find_from("\n", at) ?? text.len()
+        at = std.num.min(end + 1, text.len())
+        let front = start
+        while front < end && front - start < 3 && text.byte(front) == 32 { front += 1 }
+        if end - front < 3 || text.byte(front) != 96 && text.byte(front) != 126 { continue }
+        let run = front + 1
+        while run < end && text.byte(run) == text.byte(front) { run += 1 }
+        if run - front < 3 { continue }
+        if delimiter.is_empty() {
+            if run - front > 32 || end - run > 120 { continue }
+            let hint = text[run..end].clone().trim().ascii_lower_str()
+            if hint.contains("`") { continue }
+            delimiter = text[front..run].clone()
+            open.start = start
+            open.content = at
+            open.style = BLOCK_TEXT | CODE_TEXT | code_language(hint)
+        } else if text[front..run].starts_with(delimiter) && text[run..end].clone().trim().is_empty() {
+            open.end = start
+            open.next = at
+            if open.end > open.content { result.push(open.clone()) }
+            delimiter = ""
+        }
+    }
+    move result
+}
+
+// Parse only balanced fences. Leave drafts alone so editing retains the delimiters.
+// URLs in sample code stay literal, ordinary links on either side stay live.
+priv fn plain_markup(mut body: str, mut links: Vec<str>, mut spans: Vec<MailSpan>) {
+    let blocks = fences(body)
+    if blocks.is_empty() { plain_links(body, mut links, mut spans); return }
+    let out = ""
+    let at: u64 = 0
+    for block in blocks {
+        if block.start == at && at > 0 { out.push("\n") }
+        let prose = out.len()
+        out.push(body[at..block.start])
+        link_range(out, prose, mut links, mut spans)
+        let start = out.len()
+        out.push(code_text(body[block.content..block.end]))
+        record_span(mut spans, start, out.len(), block.style, 0)
+        at = block.next
+    }
+    let prose = out.len()
+    out.push(body[at..body.len()])
+    link_range(out, prose, mut links, mut spans)
+    body = move out
+}
+
+@derive(Copy)
+priv struct CodeBlock {
+    range: TextLine, style: u64, first: u64 = 0, end: u64 = 0, lines: u64 = 0,
+    diff: bool = false, fold: bool = false, compact: bool = false
+}
+
+priv fn block_at(m: Mail, index: u64) -> Option<CodeBlock> {
+    if index >= m.spans.len() { return .None }
+    let item = m.spans[index]
+    if item.style & CODE_TEXT == 0 || item.start >= item.end || item.end > m.body.len() { return .None }
+    let start = item.start
+    let end = item.end
+    let style = item.style
+    if item.style & BLOCK_TEXT == 0 {
+        // Some review services put an entire prompt in a single <code>.
+        // Short identifiers in the middle of prose stay inline.
+        if end - start < 112 || start > 0 && m.body.byte(start - 1) != 10 ||
+            end < m.body.len() && m.body.byte(end) != 10 { return .None }
+        style = style | BLOCK_TEXT
+    } else {
+        for i in index + 1..m.spans.len() {
+            let span = m.spans[i]
+            if span.start != end || span.end > m.body.len() || span.style & BLOCK_TEXT == 0 { break }
+            end = span.end
+            if style < LANGUAGE && span.style >= LANGUAGE { style = span.style }
+        }
+    }
+    let body = m.body[start..end]
+    let lines = if body.ends_with("\n") { 0u64 } else { 1u64 }
+    for i in 0..body.len() { if body.byte(i) == 10 { lines += 1 } }
+    let diff = style / LANGUAGE == 1 || body.starts_with("diff --git ") || body.starts_with("@@ ") ||
+        (body.starts_with("-") || body.contains("\n-")) && body.contains("\n+")
+    if diff { style = BLOCK_TEXT | CODE_TEXT | DIFF_TEXT }
+    else if style < LANGUAGE && lines == 1 && end - start > 140 { style = style | (16 * LANGUAGE) }
+    .Some(CodeBlock { range: TextLine { start, end }, style, lines, diff })
+}
+
+priv fn code_action(mut s: App, index: u64, copy: bool) needs { Window } {
+    if s.page != .Reader || s.current >= s.store.mail.len() || s.popup != .None || s.form.fields.is_empty() || index >= s.reader.layout.blocks.len() { return }
+    let range = s.reader.layout.blocks[index].range
+    if range.end > s.form.fields[0].len() { return }
+    if copy {
+        Window.copy(s.form.fields[0][range.start..range.end])
+        s.copied_id = "block:${s.store.mail[s.current].id}:${range.start}"
+        s.copied_until = s.seconds + 2
+    } else {
+        if s.reader.layout.expanded.contains(range.start) {
+            s.reader.layout.expanded.retain { v => v != range.start }
+            let block = s.reader.layout.blocks[index]
+            let height = s.reader.layout.rows[block.end - 1].y - s.reader.layout.rows[block.first].y
+            s.scroll = std.num.max(0, s.scroll - std.num.max(0, height - 220))
+        } else { s.reader.layout.expanded.push(range.start) }
+        s.reader.layout.width = 0
+    }
+}

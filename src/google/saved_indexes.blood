@@ -1,0 +1,142 @@
+namespace boltmail
+
+// The signed-out catalog has its own keyring item. It can unlock the
+// numbered mail files only after Google verifies the returning account.
+// It contains no login token, OAuth client, API key or agent registration.
+@derive(std.Json)
+priv struct SavedIndex { subject: str, account: str, storage: str, bucket: str }
+
+@derive(std.Json)
+priv struct IndexCatalog { items: Vec<SavedIndex> = [] }
+
+priv fn has_saved_indexes() -> bool needs { Platform } {
+    let empty: Vec<u8> = []
+    Platform.read(INDEXES, mut empty) > 0
+}
+
+priv fn google_subject(root: std.json.Cursor) -> str {
+    let id = field(root, "sub")
+    if id.is_empty() || id.len() > 255 || !safe_header(id) ||
+        !(root.bool_or("email_verified", false) ?? false) { return "" }
+    move id
+}
+
+// The vault is only consulted on sign-out, manual removal and interactive
+// sign-in. A routine relaunch reads the ordinary account credential once.
+priv fn open_catalog(create: bool) -> Option<IndexCatalog> needs { Platform } {
+    if !has_saved_indexes() {
+        if !create { return .None }
+        let key = random_key()?
+        let empty: Vec<u8> = []
+        if Platform.vault(4, key, mut empty) != 1 || !open_storage(key) { return .None }
+        return .Some(IndexCatalog {})
+    }
+    if !open_storage(read_vault(3)) { return .None }
+    let list = std.json.decode<IndexCatalog>(read_slot(INDEXES)) ?? return .None
+    .Some(move list)
+}
+
+priv fn commit_catalog(list: IndexCatalog) -> bool needs { Platform } {
+    if !list.items.is_empty() { return save_slot(INDEXES, std.json.encode(list)) }
+    if !save_slot(INDEXES, "") { return false }
+    let empty: Vec<u8> = []
+    Platform.vault(5, "", mut empty) == 1
+}
+
+priv fn can_keep_index(s: App) -> bool {
+    !s.sample && !s.demo_only && s.prefs.keep_cache && !s.sync.session_only &&
+        !s.sync.storage.is_empty() && !s.sync.subject.is_empty() && !s.library.transient &&
+        s.library.book.account == s.bound && !s.library.entries.is_empty()
+}
+
+priv fn save_for_sign_in(mut s: App) -> bool needs { Platform } {
+    if !can_keep_index(s) { return false }
+    // Preserve the last committed range if the connection ends mid-fetch.
+    if !s.library.broken {
+        if local_mail(s) { sync_working_set(mut s) }
+        s.library.book.history = s.store.history.clone()
+        s.library.book.subject = s.sync.subject.clone()
+        if !flush_headers(mut s) || !commit_library(mut s.library) { return false }
+    }
+    let ok = false
+    if open_catalog(true) is .Some(list) {
+        list.items.retain { v => v.bucket != s.sync.bucket }
+        list.items.push(SavedIndex { subject: s.sync.subject.clone(), account: s.bound.clone(),
+            storage: s.sync.storage.clone(), bucket: s.sync.bucket.clone() })
+        ok = commit_catalog(list)
+    }
+    open_storage(s.sync.storage) && ok
+}
+
+// This request goes directly to Google's userinfo endpoint using the
+// just-exchanged token. A reused Workspace address is not proof of identity.
+priv fn verify_returning_account(mut s: App, root: std.json.Cursor) needs { Network } {
+    let email = field(root, "email")
+    let subject = google_subject(root)
+    if !s.sample || !s.sync.validating || !email_address(email) || subject.is_empty() {
+        end_login(mut s, "Couldn’t verify your Google account. Try again.")
+        return
+    }
+    s.sync.subject = move subject
+    s.sync.email = move email
+    let profile = Job { task: .Profile, request: Request { url: "$GMAIL/profile" }, id: "connect" }
+    s.sync.pending.insert(0, move profile) ?? return
+}
+
+priv fn select_index(mut s: App, email: str) -> bool needs { Platform } {
+    if !s.saved_indexes { return Platform.mailbox("") == 1 }
+    if s.sync.subject.is_empty() || !s.sync.email.eq_ignore_ascii_case(email) { return false }
+    let list = open_catalog(false) ?? return false
+    let _ = Platform.unlock("")
+    for entry in list.items {
+        if entry.subject != s.sync.subject || !entry.account.eq_ignore_ascii_case(email) { continue }
+        if Platform.mailbox(entry.bucket) != 1 || !open_storage(entry.storage) { return false }
+        s.sync.storage = entry.storage.clone()
+        s.sync.bucket = entry.bucket.clone()
+        return true
+    }
+    // A different user gets an independent, random location. An existing
+    // installation can keep its original root without moving thousands of files.
+    let nonce = random_key() ?? return false
+    s.sync.bucket = nonce[0..22].clone()
+    Platform.mailbox(s.sync.bucket) == 1
+}
+
+priv fn reopen_index(mut s: App) -> bool needs { Platform } {
+    if s.sync.session_only || !restore_library(mut s) || s.library.book.subject != s.sync.subject { return false }
+    // A previous decision to send mail to an AI provider never crosses sign-out.
+    s.library.book.history_allowed = false
+    s.library.book.history_paused = false
+    s.seed.background = !s.library.book.complete
+    rebuild_mail(mut s)
+    if !read_local_page(mut s) { import_storage_error(mut s); return false }
+    return release_saved_index(mut s)
+}
+
+priv fn release_saved_index(mut s: App) -> bool needs { Platform } {
+    // The active keyring record now owns this key. Remove the signed-out
+    // copy only after both the new login and the checkpoint are usable.
+    if open_catalog(false) is .Some(list) {
+        list.items.retain { v => v.bucket != s.sync.bucket }
+        if commit_catalog(list) { s.saved_indexes = !list.items.is_empty() }
+    }
+    if !open_storage(s.sync.storage) { return false }
+    true
+}
+
+priv fn erase_saved_indexes(mut s: App) needs { Platform } {
+    if !s.sample || !s.saved_indexes || s.welcome != .Main || s.sync.validating { return }
+    dismiss(mut s)
+    let ok = false
+    if open_catalog(false) is .Some(list) {
+        ok = true
+        for item in list.items {
+            if Platform.mailbox(item.bucket) != 1 || Platform.clear_mail() != 1 { ok = false }
+        }
+        if ok { ok = commit_catalog(IndexCatalog {}) }
+    }
+    let _ = Platform.mailbox("")
+    let _ = Platform.unlock("")
+    s.saved_indexes = has_saved_indexes()
+    s.error = if ok { "" } else { "Couldn’t clear saved mail. Unlock the keyring and try again." }
+}

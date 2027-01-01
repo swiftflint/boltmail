@@ -1,0 +1,175 @@
+namespace boltmail
+
+@derive(Copy, Eq)
+priv enum FontTarget { Interface, Mail }
+
+priv struct FontFamily { name: str, key: str }
+
+priv struct FontPicker {
+    target: FontTarget = .Interface, search: Form = Form { fields: [""] },
+    families: Vec<FontFamily> = [], results: Vec<u64> = [],
+    loading: bool = false, refresh_at: i64 = 0, opened: i64 = -1,
+    focus: i64 = 0, top: i64 = 0
+}
+
+priv fn font_name(p: Preferences, target: FontTarget) -> str {
+    let name = if target == .Mail { p.mail_font.clone() } else { p.ui_font.clone() }
+    if name.is_empty() { default_font() } else { name }
+}
+
+priv fn default_font() -> str { "Boltmail Sans" }
+
+priv fn font_key(name: str) -> str {
+    name.trim().lower().replace(" ", "").replace("-", "").replace("_", "")
+}
+
+// Build the searchable keys once per catalog. Rows and keyboard focus use
+// indices so neither typing nor scrolling creates a second list of names.
+priv fn install_families(mut picker: FontPicker, names: str) {
+    picker.families.clear()
+    picker.families.push(FontFamily { name: default_font(), key: font_key(default_font()) })
+    picker.families.push(FontFamily { name: "Geist Mono", key: "geistmono" })
+    for name in names.split("\n") {
+        if !name.is_empty() { picker.families.push(FontFamily { name: name.clone(), key: font_key(name) }) }
+    }
+}
+
+priv fn filter_fonts(mut s: App) {
+    let query = font_key(s.typefaces.search.fields[0])
+    let selected = font_name(s.prefs, s.typefaces.target)
+    s.typefaces.focus = 0
+    s.typefaces.top = 0
+    s.typefaces.results.clear()
+    for i in 0..s.typefaces.families.len() {
+        let font = s.typefaces.families[i]
+        if query.is_empty() && font.name == selected { s.typefaces.focus = s.typefaces.results.len().to_i64() }
+        if query.is_empty() || font.key.starts_with(query) { s.typefaces.results.push(i) }
+    }
+    if !query.is_empty() {
+        for i in 0..s.typefaces.families.len() {
+            let font = s.typefaces.families[i]
+            if !font.key.starts_with(query) && font.key.contains(query) { s.typefaces.results.push(i) }
+        }
+    }
+    let rows = font_layout(s).rows
+    s.typefaces.top = FONT_ROW * std.num.clamp(s.typefaces.focus - rows / 2, 0,
+        std.num.max(0, s.typefaces.results.len().to_i64() - rows))
+}
+
+// WAKE is shared with network events. Drain a completed snapshot even if
+// the user closed the menu while the system font service was still working.
+priv fn receive_fonts(mut s: App) -> bool needs { Window } {
+    if !s.typefaces.loading { return false }
+    let empty: Vec<u8> = []
+    let size = Window.font_families(mut empty)
+    if size < 0 { return false }
+    s.typefaces.loading = false
+    s.typefaces.refresh_at = s.seconds + 60
+    if size > 0 {
+        let bytes: Vec<u8> = Vec.filled(size.to_u64(), 0)
+        if Window.font_families(mut bytes) == size {
+            let names = std.Vec.into_str(move bytes) ?? ""
+            install_families(mut s.typefaces, names)
+        }
+    }
+    if s.popup != .Fonts { return false }
+    filter_fonts(mut s)
+    true
+}
+
+priv fn close_font_picker(mut picker: FontPicker) {
+    picker.search = Form { fields: [""] }
+    picker.results.clear()
+    picker.opened = -1
+}
+
+priv fn font_action(mut s: App, action: Action) needs { Window, Platform } {
+    if action is .ChooseFont(target) {
+        if s.page != .Settings || s.popup != .None { return }
+        s.settings_tab = .General
+        s.typefaces.target = target
+        s.typefaces.opened = Platform.millis()
+        let button = font_trigger(s, target)
+        if button.y < settings_top(s.w) || button.y + button.h > s.h - 19 {
+            s.scroll = std.num.max(0, button.y + s.scroll + button.h - s.h + 32)
+        }
+        s.popup = .Fonts
+        if s.typefaces.families.is_empty() { install_families(mut s.typefaces, "") }
+        if !s.typefaces.loading && s.seconds >= s.typefaces.refresh_at {
+            s.typefaces.loading = true
+            if receive_fonts(mut s) { return }
+        }
+        filter_fonts(mut s)
+        return
+    }
+    if s.popup != .Fonts { return }
+    match action {
+        .FontSearch => focus_field(mut s.typefaces.search, 0, true),
+        .ClearFontSearch => {
+            s.typefaces.search = Form { fields: [""] }
+            filter_fonts(mut s)
+        },
+        .SelectFont(i) => {
+            if i >= s.typefaces.families.len() { return }
+            let name = if i == 0 { "" } else { s.typefaces.families[i].name.clone() }
+            let target = s.typefaces.target
+            dismiss(mut s)
+            if target == .Mail {
+                if s.prefs.mail_font == name { return }
+                s.prefs.mail_font = name
+            } else {
+                if s.prefs.ui_font == name { return }
+                s.prefs.ui_font = name
+            }
+            note_change(mut s)
+        },
+        _ => ()
+    }
+}
+
+priv fn scroll_fonts(mut s: App, input: Input) -> bool {
+    let menu = font_layout(s)
+    if !contains(menu.r, input.x, input.y) { return false }
+    let count = s.typefaces.results.len().to_i64()
+    if count <= menu.rows { return false }
+    // Trackpads can send 1 pt deltas. Keep the fractional row so a slow
+    // gesture doesn't skip over a whole family on every event.
+    let top = std.num.clamp(menu.top + input.delta, 0, (count - menu.rows) * FONT_ROW)
+    if top == menu.top { return false }
+    s.typefaces.top = top
+    let at = std.num.clamp(input.y - menu.r.y - FONT_HEADER, 0, menu.rows * FONT_ROW - 1)
+    s.typefaces.focus = (top + at) / FONT_ROW
+    true
+}
+
+priv fn font_input(mut s: App, input: Input, insert: str) -> Action needs { Window } {
+    let key = input.key
+    let ctrl = input.mods & CTRL != 0
+    if key == 27 || ctrl && key == 119 { return .Dismiss }
+    if ctrl && key == 102 { return .FontSearch }
+    let n = s.typefaces.results.len().to_i64()
+    let focus = s.typefaces.focus
+    if key == 13 {
+        if focus >= 0 && focus < n { return .SelectFont(s.typefaces.results[focus.to_u64()]) }
+        return .None
+    }
+    if key == UP || key == DOWN || key == 9 || key == PAGE_UP || key == PAGE_DOWN ||
+        (key == HOME || key == END) && (ctrl || s.typefaces.search.fields[0].is_empty()) {
+        if n == 0 { return .None }
+        let menu = font_layout(s)
+        let step = if key == PAGE_UP || key == PAGE_DOWN { menu.rows } else if key == HOME || key == END { n } else { 1 }
+        let back = key == UP || key == PAGE_UP || key == HOME || key == 9 && input.mods & SHIFT != 0
+        let next = std.num.clamp(focus + (if back { -step } else { step }), 0, n - 1)
+        s.typefaces.focus = next
+        s.typefaces.top = std.num.clamp(menu.top, (next + 1 - menu.rows) * FONT_ROW, next * FONT_ROW)
+        return .None
+    }
+    if insert.len() > 1024 || insert.contains("\n") || insert.contains("\r") { return .None }
+    let previous = s.typefaces.search.fields[0].clone()
+    let range = selection(s.typefaces.search)
+    if previous.len() - (range.end - range.start) + insert.len() > 1024 { return .None }
+    if edit_key(mut s.typefaces.search, input, insert, false) && s.typefaces.search.fields[0] != previous {
+        filter_fonts(mut s)
+    }
+    .None
+}

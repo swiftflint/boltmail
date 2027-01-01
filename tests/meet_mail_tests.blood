@@ -1,0 +1,78 @@
+namespace boltmail
+
+test "Only one unambiguous canonical Meet link can become the one-click action" {
+    let m = invite_sample()
+    m.body = "Room: (https://meet.google.com/abc-defg-hij?authuser=3)."
+    m.links = ["https://meet.google.com/abc-defg-hij#section"]
+    assert mail_room(m) == "https://meet.google.com/abc-defg-hij"
+    m.links.push("https://meet.google.com/xyz-abcd-efg")
+    assert mail_room(m).is_empty()
+    m.links.clear()
+    for bad in ["https://meet.google.com.evil.example/abc-defg-hij",
+        "https://meet.google.com/abc-defg-hij/redirect",
+        "https://evil.example/?next=https://meet.google.com/abc-defg-hij",
+        "lookalike-meet.google.com/abc-defg-hij", "http://meet.google.com/abc-defg-hij"] {
+        m.body = bad.clone()
+        assert mail_room(m).is_empty()
+    }
+    m.body = "Room: meet.google.com/AbC-defG-Hij."
+    assert mail_room(m) == "https://meet.google.com/abc-defg-hij"
+    m.misleading_link = true
+    assert mail_room(m).is_empty()
+}
+
+test "An unread message with a Meet button and a date is scheduled once with no Google write" {
+    provide { Platform } {
+        let s = notice_state()
+        s.prefs.copy_events = true
+        s.store.mail[0].subject = "Design sync"
+        s.store.mail[0].body = "When: 2027-07-10 13:30-14:15 UTC\nJoin with Google Meet"
+        let url = "https://meet.google.com/abc-defg-hij"
+        s.store.mail[0].links = ["$url?authuser=3"]
+        scan_invitation(mut s, 0, [])
+        scan_invitation(mut s, 0, [])
+        rebuild_calendar(mut s)
+        assert s.shown.len() == 1 && s.shown[0].meet == url && s.shown[0].title == "Design sync"
+        assert s.shown[0].end == s.shown[0].start + 45
+        assert s.sync.background.is_empty() && s.sync.pending.is_empty() && s.store.mail[0].flags.unread
+        s.store.events.push(Event { id: "host", calendar: "c", title: "Sync", meet: url.clone(), start: s.shown[0].start, end: s.shown[0].end })
+        rebuild_calendar(mut s)
+        assert s.shown.len() == 1 && s.shown[0].id == "host"
+        s.page = .Reader
+        assert event_room(s) == url
+        s.popup = .Appointment
+        assert event_room(s) == url
+    }
+}
+
+test "A Meet link alone pre-fills the editor and does not invent an appointment" {
+    provide { Platform } {
+        let s = notice_state()
+        s.store.mail[0].body = "Please join us on https://meet.google.com/abc-defg-hij"
+        s.store.mail[0].subject = "Design sync"
+        s.store.mail[0].loaded = true
+        scan_invitation(mut s, 0, [])
+        assert s.store.invitations.is_empty()
+        s.page = .Reader
+        s.reader = reader_state(s.store.mail[0])
+        assert event_room(s) == "https://meet.google.com/abc-defg-hij"
+        calendar_action(mut s, .FromMail, Input {})
+        assert s.editing.meet == "https://meet.google.com/abc-defg-hij"
+        assert s.store.events.is_empty()
+    }
+}
+
+test "A conference in an ICS or body is available on its private calendar placeholder" {
+    provide { Platform } {
+        let m = invite_sample()
+        let url = "https://meet.google.com/abc-defg-hij"
+        let raw = invite_ics().replace("LOCATION:", "X-GOOGLE-CONFERENCE:$url\r\nLOCATION:")
+        let item = mail_invitation(raw, "alex@example.test", m) ?? return assert_failed()
+        assert mail_placeholder(item).meet == url
+        let request = private_event_request(item, "Etc/UTC") ?? return assert_failed()
+        assert field(std.json.Cursor.new(request.body), "description") == "Google Meet · $url"
+        m.body = "Video call link: $url"
+        let plain = mail_invitation(invite_ics(), "alex@example.test", m) ?? return assert_failed()
+        assert plain.meet == url
+    }
+}

@@ -1,0 +1,104 @@
+namespace boltmail
+
+// Reject only clear mismatches. Names, emoji and short code fragments
+// provide little language evidence.
+@derive(std.Eq)
+priv enum Prose { Unknown, English, Spanish, French, German, Italian, Portuguese, Latin, Cyrillic, Arabic, Hebrew, Indic, EastAsian, Greek }
+
+priv fn prose_language(text: str) -> Prose {
+    let latin = 0i64
+    let letters = 0i64
+    let other = 0i64
+    let script = Prose.Unknown
+    for ch in text.chars() {
+        let kind = if ch >= 65 && ch <= 90 || ch >= 97 && ch <= 122 || ch >= 192 && ch < 688 { Prose.Latin }
+            else if ch >= 1024 && ch < 1328 { Prose.Cyrillic }
+            else if ch >= 1536 && ch < 1792 { Prose.Arabic }
+            else if ch >= 1424 && ch < 1536 { Prose.Hebrew }
+            else if ch >= 2304 && ch < 3584 { Prose.Indic }
+            else if ch >= 12352 && ch <= 12543 || ch >= 13312 && ch <= 40959 || ch >= 44032 && ch <= 55203 { Prose.EastAsian }
+            else if ch >= 880 && ch < 1024 { Prose.Greek }
+            else { continue }
+        letters += 1
+        if kind == .Latin { latin += 1 }
+        else {
+            if other == 0 { script = kind }
+            if script == kind { other += 1 } else { other -= 1 }
+        }
+    }
+    if other >= 6 && other * 3 >= letters * 2 { return script }
+    if latin < 8 || latin * 3 < letters * 2 { return .Unknown }
+    let en = 0i64
+    let es = 0i64
+    let fr = 0i64
+    let de = 0i64
+    let it = 0i64
+    let pt = 0i64
+    for token in text.ascii_lower_str().split_whitespace() {
+        let w = token.trim_matches(".").trim_matches(",").trim_matches("?")
+        if w.is_empty() || w.len() > 10 { continue }
+        let probe = " $w "
+        if " the you your this that from with has have been and will is are for our when please would does what we can to of ".contains(probe) { en += 1 }
+        if " el los las una del sus sobre para por con que es se y en de la un ".contains(probe) { es += 1 }
+        if " le les une des est votre et sur vous pour dans aux avec de la un ".contains(probe) { fr += 1 }
+        if " der die das und den von für ein eine ist hat sie wird mit auf ".contains(probe) { de += 1 }
+        if " il gli della di una per che del con su le è un la e ".contains(probe) { it += 1 }
+        if " os das uma um dos sua seu por com é que para sobre em de da do e ".contains(probe) { pt += 1 }
+    }
+    let top = 0i64
+    let next = 0i64
+    let result = Prose.Latin
+    for (n, kind) in [(en, Prose.English), (es, Prose.Spanish), (fr, Prose.French), (de, Prose.German), (it, Prose.Italian), (pt, Prose.Portuguese)] {
+        if n > top { next = top; top = n; result = kind }
+        else if n > next { next = n }
+    }
+    if top >= 2 && top > next && top * 2 >= 3 * next { return result }
+    .Latin
+}
+
+priv fn annotation_prose(data: str) -> str {
+    let root = std.json.Cursor.new(data)
+    let subject = field(root, "subject")
+    let message = field(root, "message")
+    "$subject $message"
+}
+
+priv fn annotation_instructions(data: str) -> str {
+    let language = prose_language(annotation_prose(data))
+    let target = match language {
+        .English => "English",
+        .Spanish => "Spanish",
+        .French => "French",
+        .German => "German",
+        .Italian => "Italian",
+        .Portuguese => "Portuguese",
+        _ => "the language of the main message",
+    }
+    if language == .English { return CLASSIFY }
+    CLASSIFY.replace("in English", "in $target")
+}
+
+priv fn latin_prose(kind: Prose) -> bool {
+    kind is .Latin | .English | .Spanish | .French | .German | .Italian | .Portuguese
+}
+
+priv fn matches_prose(source: str, summary: str) -> bool {
+    if summary.starts_with("{") || summary.starts_with("[{") || summary.contains("```") || summary.contains("�") { return false }
+    let prior = ""
+    let repeats = 0u64
+    for word in summary.split_whitespace() {
+        if prior == word { repeats += 1 } else { repeats = 1 }
+        if repeats >= 4 { return false }
+        prior = word.clone()
+    }
+    let a = prose_language(source)
+    if a == .Unknown { return true }
+    let b = prose_language(summary)
+    if b == .Unknown || a == b { return true }
+    if a == .Latin || b == .Latin { return latin_prose(a) && latin_prose(b) }
+    false
+}
+
+priv fn summary_matches_mail(m: Mail, item: Annotation) -> bool {
+    matches_prose(annotation_prose(model_input(m, item.detail)), item.summary)
+}

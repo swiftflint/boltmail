@@ -1,0 +1,237 @@
+namespace boltmail
+
+priv fn composing_contacts() -> App {
+    let s = photo_fixture()
+    s.photos.scopes = FACE_CONTACTS | FACE_OTHERS
+    s.sync.session_only = true
+    write_message(mut s, .New)
+    move s
+}
+
+test "directory lookup keeps exact display spelling through growth, enrichment and source reset" {
+    let s = composing_contacts()
+    directory_address(mut s.photos.directory, "", "Case+Studio@Example.org", 3)
+    directory_address(mut s.photos.directory, "Zoë 林", "case+studio@example.org", 2)
+    for i in 0..300 { directory_address(mut s.photos.directory, "Team $i", "other.$i@example.org", 2) }
+    directory_address(mut s.photos.directory, "Other source", "other@example.org", 2)
+    directory_address(mut s.photos.directory, "", "OTHER@Example.org", 3)
+    assert s.photos.directory.people.len() == 302
+    for i in 0..300 { assert directory_row(s.photos.directory, "other.$i@example.org") == .Some(i+1) }
+    let results = matching_people(s, "林 zoë")
+    assert results.len() == 1 && results[0].name == "Zoë 林" && results[0].email == "Case+Studio@Example.org"
+    let second = matching_people(s, "other@")
+    assert second.len() == 1 && second[0].name == "Other source" && second[0].email == "OTHER@Example.org"
+    reset_contact_source(mut s.photos.directory, 2)
+    assert s.photos.directory.people.len() == 2 && directory_row(s.photos.directory, "other@example.org") == .Some(1)
+    assert directory_row(s.photos.directory, "other.299@example.org").is_none()
+    assert directory_row(s.photos.directory, "case+studio@example.org") == .Some(0)
+    reset_contact_source(mut s.photos.directory, 3)
+    assert s.photos.directory.slots.is_empty() && s.photos.directory.people.is_empty()
+}
+
+test "composer searches past the former address cap and only displays matching permitted people" {
+    let s = composing_contacts()
+    for i in 0..20001 {
+        directory_address(mut s.photos.directory, "Person $i", "p$i@example.test", 2)
+    }
+    directory_address(mut s.photos.directory, "Alexandra Bloom", "late@example.org", 3)
+    directory_address(mut s.photos.directory, "Duplicate", "LATE@example.org", 2)
+    assert s.photos.directory.people.len() == 20002
+    assert matching_people(s, "").len() == CONTACT_MENU_LIMIT
+    let matches = matching_people(s, "bloom alex")
+    assert matches.len() == 1 && matches[0].email == "late@example.org"
+    assert matching_people(s, "p20000@").len() == 1
+    s.form.fields[2] = "Late@example.org"
+    assert matching_people(s, "bloom").is_empty()
+    s.photos.scopes = FACE_CONTACTS
+    assert matching_people(s, "p20000@").is_empty()
+    s.prefs.contact_photos = false
+    assert matching_people(s, "person").is_empty()
+}
+
+test "a directory page arriving during autocomplete preserves the keyboard target and Escape" {
+    let s = composing_contacts()
+    directory_address(mut s.photos.directory, "Avery Quinn", "a@example.org", 2)
+    replace_selection(mut s.form, "quinn")
+    prepare_recipients(mut s)
+    assert s.aid.people.len() == 1 && contact_key(mut s, DOWN)
+    let data = std.json.Cursor.new(r#"{"connections":[{"names":[{"displayName":"Quinn"}],"emailAddresses":[{"value":"b@example.org"}]}]}"#)
+    assert directory_reply(mut s, PhotoRequest { kind: .Contacts, url: "" }, data)
+    prepare_recipients(mut s)
+    assert s.aid.people.len() == 2 && s.aid.people[0].email == "b@example.org"
+    assert s.aid.choice == 1 && s.aid.people[1].email == "a@example.org"
+    assert contact_key(mut s, 27)
+    s.photos.contacts.revision += 1
+    prepare_recipients(mut s)
+    assert !offer_contacts(s)
+}
+
+test "contact progress counts people separately from addresses and waits for both feeds" {
+    let s = composing_contacts()
+    s.photos.pending.push(PhotoRequest { kind: .Image, url: "photo" })
+    start_contacts(mut s)
+    assert s.photos.pending.len() == 3 && s.photos.pending[2].kind == .Image
+    assert indexing_contacts(s) && sync_active(s) && showing_contacts(s)
+    let req = s.photos.pending.remove(0)?
+    assert req.kind == .Contacts && req.url.contains("pageSize=1000")
+    let first = std.json.Cursor.new(r#"{"connections":[{"emailAddresses":[{"value":"one@example.org"},{"value":"two@example.org"}]},{}],"totalItems":3,"nextPageToken":"a+b="}"#)
+    assert directory_reply(mut s, req, first)
+    assert contact_counts(s) == (2u64, 0u64)
+    let other = s.photos.pending.remove(0)?
+    assert other.kind == .Others
+    assert directory_reply(mut s, other, std.json.Cursor.new(r#"{"otherContacts":[{"emailAddresses":[{"value":"ONE@example.org"}]}],"totalSize":1}"#))
+    assert contact_counts(s) == (3u64, 4u64) && sync_percentage(s) == "75%"
+    assert s.photos.directory.people.len() == 2
+    let next = s.photos.pending.remove(0)?
+    assert next.url.ends_with("pageToken=a%2Bb%3D") && next.page == 1
+    assert !directory_reply(mut s, next, std.json.Cursor.new(r#"{"nextPageToken":"a+b="}"#))
+    assert !directory_reply(mut s, next, std.json.Cursor.new(r#"{"connections":{}}"#))
+    assert !directory_reply(mut s, next, std.json.Cursor.new(r#"{"connections":["#))
+    assert indexing_contacts(s)
+    assert directory_reply(mut s, next, std.json.Cursor.new(r#"{"connections":[{}]}"#))
+    assert !indexing_contacts(s) && !sync_active(s)
+    assert contact_counts(s) == (4u64, 4u64)
+}
+
+test "invalid People token restarts the affected feed and transient failures preserve its cursor" {
+    let s = composing_contacts()
+    start_contacts(mut s)
+    let saved = s.photos.pending.remove(0)?
+    let other = s.photos.pending.remove(0)?
+    assert directory_reply(mut s, saved, std.json.Cursor.new(r#"{"connections":[{"emailAddresses":[{"value":"stale@example.org"}]}],"nextPageToken":"expired"}"#))
+    assert directory_reply(mut s, other, std.json.Cursor.new(r#"{"otherContacts":[{"emailAddresses":[{"value":"keep@example.org"}]}]}"#))
+    let next = s.photos.pending.remove(0)?
+    contact_failure(mut s, next, 429)
+    assert s.photos.contacts.sources[0].next == "expired" && contact_retry_time(s) > s.seconds
+    contact_failure(mut s, next, 410)
+    assert s.photos.contacts.sources[0].next.is_empty() && s.photos.contacts.sources[0].page == 0
+    assert s.photos.contacts.sources[1].done
+    assert s.photos.directory.people.len() == 1 && directory_row(s.photos.directory, "keep@example.org") == .Some(0)
+    assert directory_row(s.photos.directory, "stale@example.org").is_none()
+}
+
+test "recent addresses are available after Sent headers leave memory and disappear when trashed" {
+    provide { Platform } {
+        let s = composing_contacts()
+        s.library.transient = true
+        let m = archived_letter(1)
+        m.flags.sent = true
+        m.recipient = "Dev Patel <dev@example.org>, me@example.org"
+        m.cc = "Jen Foster <jen@example.org>"
+        m.bcc = "no-reply@example.org, Lou <lou@example.org>"
+        let block = MailBlock {}
+        let _ = pack_mail(mut block, m, .Personal, "")
+        assert publish_block(mut s.library, move block)
+        assert s.store.mail.is_empty() && scanning_recipients(s)
+        let _ = scan_recipients(mut s)
+        assert !scanning_recipients(s)
+        assert matching_people(s, "").len() == 3
+        assert matching_people(s, "foster")[0].email == "jen@example.org"
+        s.library.entries[0].flags.trash = true
+        assert matching_people(s, "").is_empty()
+    }
+}
+
+test "the contact strip can browse an entire directory and select a match beyond the ranked suggestions" {
+    let s = composing_contacts()
+    for i in 0..211 { directory_address(mut s.photos.directory, "Taylor $i", "t$i@work.test", 3) }
+    s.form.fields[2] = "t72@work.test"
+    prepare_recipients(mut s)
+    assert s.aid.people.len() == CONTACT_MENU_LIMIT && address_total(s) == 210
+    assert contact_key(mut s, UP)
+    assert s.aid.choice == 209 && s.aid.highlighted == "t210@work.test"
+    assert contact_first(s, 5) == 205
+    directory_address(mut s.photos.directory, "Taylor Last", "last@work.test", 2)
+    s.photos.contacts.revision += 1
+    prepare_recipients(mut s)
+    assert s.aid.highlighted == "t210@work.test" && address_total(s) == 211
+    assert contact_key(mut s, 13)
+    assert s.form.fields[0] == "t210@work.test"
+}
+
+test "oversized contact pages reduce the request size without invalidating the other stream" {
+    let s = composing_contacts()
+    s.photos.contacts.sources[1].done = true
+    let job = PhotoRequest { kind: .Contacts, url: people_url(false, "") }
+    contact_failure(mut s, job, 413)
+    assert s.photos.contacts.sources[0].limit == 500 && s.photos.contacts.sources[1].done
+    assert s.photos.contacts.sources[1].limit == 1000
+    s.photos.contacts.sources[0].retry = 0
+    queue_contact_page(mut s.photos, 0)
+    assert s.photos.pending.len() == 1
+    assert s.photos.pending[0].url.contains("pageSize=500")
+    let next = s.photos.pending.remove(0)?
+    assert directory_reply(mut s, next, std.json.Cursor.new(r#"{"nextPageToken":"continue","connections":[]}"#))
+    assert s.photos.pending[0].url.contains("pageSize=500") && s.photos.pending[0].url.ends_with("pageToken=continue")
+    assert s.photos.contacts.page is .Some(page) && page.limit == 500
+}
+
+test "Google contact sources use their own partial fields and progress totals" {
+    let s = composing_contacts()
+    start_contacts(mut s)
+    let saved = s.photos.pending.remove(0)?
+    let other = s.photos.pending.remove(0)?
+    assert saved.url.contains("nextPageToken%2CtotalItems") && !saved.url.contains("totalSize")
+    assert other.url.contains("nextPageToken%2CtotalSize") && !other.url.contains("totalItems")
+    assert directory_reply(mut s, saved, std.json.Cursor.new(r#"{"connections":[{},{}],"totalItems":2}"#))
+    assert directory_reply(mut s, other, std.json.Cursor.new(r#"{"otherContacts":[{}],"totalSize":4,"nextPageToken":"continue"}"#))
+    assert contact_counts(s) == (3u64, 6u64) && sync_percentage(s) == "50%"
+    let next = s.photos.pending.remove(0)?
+    assert next.url == "${other.url}&pageToken=continue"
+    contact_failure(mut s, next, 503)
+    assert sync_title(s) == "Contacts paused" && can_retry_contacts(s)
+    retry_contacts(mut s)
+    retry_contacts(mut s)
+    assert s.photos.pending.len() == 1 && s.photos.pending[0].url == next.url
+    assert sync_title(s) == "Retrying contacts" && !can_retry_contacts(s)
+    assert s.photos.contacts.sources[0].done && s.photos.contacts.sources[0].count == 2
+}
+
+test "a rejected first contact request stops retry loops and preserves the successful source" {
+    provide { Window, Platform, Network, std.sys.Host } {
+        let s = composing_contacts()
+        start_contacts(mut s)
+        let saved = s.photos.pending.remove(0)?
+        let other = s.photos.pending.remove(0)?
+        assert directory_reply(mut s, saved, std.json.Cursor.new(r#"{"connections":[{"emailAddresses":[{"value":"kept@example.org"}]}]}"#))
+        contact_failure(mut s, other, 400)
+        assert failed_contacts(s) && can_retry_contacts(s) && contact_retry_time(s) == 0
+        assert sync_title(s) == "Contacts paused" && !s.photos.contacts.sources[0].blocked
+        s.seconds += 900
+        let _ = contact_step(mut s)
+        assert s.photos.pending.is_empty()
+        s.popup = .SyncDetails
+        assert typing(mut s, Input { key: 13 }, "") == .RetryContacts
+        activate(mut s, .RetryContacts, Input {})
+        let retry = s.photos.pending.remove(0)?
+        assert retry.kind == .Others && !failed_contacts(s) && s.photos.pending.is_empty()
+        contact_failure(mut s, retry, 429)
+        s.photos.contacts.sources[1].not_before = s.seconds+60
+        s.photos.contacts.sources[1].retry = s.seconds+60
+        retry_contacts(mut s)
+        assert s.photos.pending.is_empty() && !can_retry_contacts(s)
+        s.seconds += 60
+        assert contact_step(mut s)
+        assert s.photos.pending.len() == 1
+        assert directory_reply(mut s, retry, std.json.Cursor.new(r#"{"otherContacts":[],"totalSize":0}"#))
+        assert contact_pages_done(s) && !sync_active(s)
+        assert directory_row(s.photos.directory, "kept@example.org") == .Some(0)
+    }
+}
+
+test "an incomplete refresh keeps old recipients and exposes new ones as each feed succeeds" {
+    let s = composing_contacts()
+    directory_address(mut s.photos.directory, "Original", "original@studio.test", 3)
+    s.photos.contacts.replacing = true
+    start_contacts(mut s)
+    let saved = s.photos.pending.remove(0)?
+    let other = s.photos.pending.remove(0)?
+    assert directory_reply(mut s, saved, std.json.Cursor.new(r#"{"connections":[{"emailAddresses":[{"value":"updated@studio.test"}]}]}"#))
+    contact_failure(mut s, other, 503)
+    assert matching_people(s, "updated").len() == 1 && matching_people(s, "original").len() == 1
+    retry_contacts(mut s)
+    let next = s.photos.pending.remove(0)?
+    assert directory_reply(mut s, next, std.json.Cursor.new(r#"{"totalSize":0}"#))
+    assert contact_pages_done(s) && matching_people(s, "original").is_empty()
+    assert matching_people(s, "updated").len() == 1
+}

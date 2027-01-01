@@ -1,0 +1,271 @@
+namespace boltmail
+
+priv fn badge(f: Frame, x: i64, y: i64, title: str, color: u32) needs { Window } {
+    let w = Window.measure(title, 12, 480) + 18
+    box(x, y - 10, w, 20, 10, blend(f.p.paper, color, 12))
+    center(title, x, y, w, 12, 480, color)
+}
+
+priv fn caution_color(p: Palette) -> u32 {
+    if light_paper(p) { 0x905000 } else { 0xffc475 }
+}
+
+priv fn warning_badge(f: Frame, x: i64, y: i64) needs { Window } {
+    let color = caution_color(f.p)
+    box(x, y - 10, 104, 20, 10, blend(f.p.paper, color, 12))
+    glyph("shield-alert", x + 13, y, 13, color)
+    label("Likely spam", x + 24, y, 76, 12, 510, color)
+}
+
+priv fn insight_color(p: Palette, group: Focus) -> u32 {
+    match group { .Review => caution_color(p), .Reply => p.blue, .Updates => if light_paper(p) { 0x16735d } else { 0x80d4be },
+        .Orders => if light_paper(p) { 0x8c5a17 } else { 0xf2c66e },
+        .Lists => if light_paper(p) { 0x7343c7 } else { 0xd1befb }, _ => p.secondary }
+}
+
+priv fn category_title(m: Mail, group: Focus) -> str {
+    if group == .Orders && !m.order.is_empty() { return "Delivery" }
+    match group {
+        .Updates => "Notification", .Orders => "Receipt", .Lists => "Newsletter",
+        _ => focus_name(group)
+    }
+}
+
+priv fn show_category(m: Mail) -> bool {
+    !m.flags.sent && !m.flags.scheduled && !m.flags.draft && !m.flags.trash && !m.flags.spam
+}
+
+priv fn sender_display(m: Mail) -> str {
+    if m.flags.draft || m.flags.sent || m.flags.scheduled {
+        if m.recipient.is_empty() { return "No recipient" }
+        return "To ${m.recipient}"
+    }
+    m.sender.clone()
+}
+
+priv fn over_message(action: Action, id: u64) -> bool {
+    action == .Open(id) || action == .OpenThread(id) || action == .OpenStatus(id) || action == .More(id) || action == .QuickStar(id) || action == .PickMail(id) || action == .CopyOtp(id) || action == .DeleteDraft(id)
+}
+
+priv fn thread_count(mut f: Frame, id: u64, summary: ThreadRow, x: i64, y: i64) -> i64 needs { Window } {
+    if summary.count < 2 { return 0 }
+    let text = "${summary.count}"
+    let width = std.num.max(19, Window.measure(text, 11, 560) + 10)
+    let action = Action.OpenThread(id)
+    let over = f.hover == action
+    let color = if over || summary.unread { f.p.blue } else { f.p.secondary }
+    let r = rect(x + 6, y - 9, width, 18)
+    fill(r, 6, blend(f.p.paper, color, if over { 21 } else { 11 }))
+    center(text, r.x, y, width, 11, 560, color)
+    hit(mut f, rect(r.x, y - 13, r.w, 26), action)
+    if over { hint(mut f, "Show all $text messages", r.x + width / 2, y) }
+    if summary.answered { glyph("reply", r.x + width + 12, y, 13, f.p.icon) }
+    width + (if summary.answered { 26i64 } else { 8 })
+}
+
+priv fn draw_mail_row(s: App, mut f: Frame, index: u64, y: i64, height: i64, tight: bool) needs { Window } {
+    let id = s.rows[index]
+    let m = s.store.mail[id]
+    let p = f.p
+    let x = f.side
+    let w = f.w - x - 8
+    let r = rect(x + 9, y + 1, w - 18, height - 2)
+    let hover = over_message(f.hover, id)
+    let fading = over_message(f.motion.cool, id)
+    let heat = if hover && fading { 1000i64 } else if hover { f.motion.hover_in } else if fading { f.motion.hover_out } else { 0 }
+    let selected = (s.popup is .Actions | .Move | .Later) && s.current == id
+    let danger = show_category(m) && s.insights[id].group == .Review
+    if s.picks.ids.contains(m.id) { fill(r, 9, p.current) }
+    else if selected { fill(r, 9, p.selected) }
+    else if index == s.selected && s.menu_choice == -2 { fill(r, 9, p.current) }
+    else if heat > 0 { fill(r, 9, hover_color(p.paper, p.hover, heat)) }
+    if danger { tint(r, 9, caution_color(p), 12) }
+    hit(mut f, r, .Open(id))
+    let cy = y + height / 2
+    let size = if tight { 24i64 } else { 32i64 }
+    let travel = inbox_travel(mut f.motion, y)
+    let cx = x + 26 + size / 2 + travel
+    let summary = if index < s.thread_rows.len() { s.thread_rows[index] } else { ThreadRow { unread: m.flags.unread } }
+    if summary.unread { box(x + 13 + travel, cy - 9, 3, 18, 2, p.accent) }
+    select_avatar(s, mut f, id, cx, cy, size)
+    let tx = cx + size / 2 + 11
+    let right_x = f.w - 32 + travel
+    let end = right_x - 83
+    if m.flags.sent && !s.sample && can_read_part(m) {
+        if tight { end -= sent_row(s, mut f, id, end, cy, false) }
+        else { let _ = sent_row(s, mut f, id, tx, cy + 22, true) }
+    }
+    let code = s.picks.ids.is_empty() && code_ready(s, id)
+    let title = if code { "Your sign-in code" } else if summary.count > 1 { conversation_subject(m.subject) } else { m.subject.clone() }
+    let name = if summary.count > 1 && m.flags.sent && !m.recipient.contains(",") && !m.recipient.is_empty() {
+        let (person, email) = parse_sender(m.recipient)
+        if email_address(email) && !person.is_empty() { person.clone() } else { sender_display(m) }
+    } else { sender_display(m) }
+    let sender_weight = if summary.unread { 640i64 } else { 540i64 }
+    let stamp = timestamp_text(m.when, s.now)
+    let body_color = if summary.unread { blend(p.secondary, p.ink, 21) } else { p.secondary }
+    if tight {
+        // Senders and subjects line up in columns, so a list scans top to bottom.
+        line(tx, y + height - 1, right_x - tx, p.line)
+        let column = std.num.clamp((end - tx) * 26 / 100, 96, 196)
+        let badges = if summary.count < 2 { 0i64 } else if summary.answered { 52 } else { 32 }
+        let name_w = std.num.min(Window.measure(name, 14, sender_weight), column - badges)
+        label(name, tx, cy, name_w + 1, 14, sender_weight, p.ink)
+        let extra = if code { 114i64 } else if !m.attachments.is_empty() { 24i64 } else { 0i64 }
+        let _ = thread_count(mut f, id, summary, tx + name_w, cy)
+        let subject_x = tx + column + 12
+        let available = end - subject_x - extra
+        if danger {
+            if available >= 136 {
+                warning_badge(f, end - extra - 104, cy)
+                available -= 114
+            } else {
+                glyph("shield-alert", end - extra - 8, cy, 15, caution_color(p))
+                available -= 23
+            }
+        } else if show_category(m) && !summary.answered && available >= 170 && !code {
+            let group = s.insights[id].group
+            let category = category_title(m, group)
+            let width = Window.measure(category, 12, 480) + 18
+            badge(f, end - extra - width, cy, category, insight_color(p, group))
+            available -= width + 10
+        }
+        let weight = if summary.unread { 560i64 } else { 430 }
+        let used = std.num.min(available, Window.measure(title, 14, weight))
+        label(title, subject_x, cy, available, 14, weight, if summary.unread { p.ink } else { body_color })
+        let rest = available - used - 12
+        if rest >= 70 && !code && !m.snippet.is_empty() { label(m.snippet, subject_x + used + 12, cy, rest, 13, 400, p.muted) }
+        if code { code_chip(s, mut f, id, end - 104, cy) }
+        else if extra != 0 { glyph("paperclip", end - 8, cy, 14, p.icon) }
+    } else {
+        let n = std.num.min(Window.measure(name, 14, sender_weight), (right_x - tx) * 2 / 3)
+        label(name, tx, cy - 22, n + 2, 14, sender_weight, p.ink)
+        let subject_x = tx + n + 6 + thread_count(mut f, id, summary, tx + n, cy - 22)
+        label(title, subject_x, cy - 22, right_x - subject_x, 14, 420, body_color)
+        label(if code { "Use this code to finish signing in." } else { m.snippet.clone() }, tx, cy - 2, right_x - tx, 14, 400, p.secondary)
+        if code { code_chip(s, mut f, id, end - 104, cy + 22) }
+        let group = s.insights[id].group
+        if danger { warning_badge(f, tx, cy + 22) }
+        else if show_category(m) && !summary.answered { badge(f, tx, cy + 22, category_title(m, group), insight_color(p, group)) }
+    }
+    let sy = if tight { cy } else { cy + 22 }
+    if hover && s.picks.ids.is_empty() {
+        let star_color = if m.flags.starred { p.yellow } else { p.icon }
+        let reveal = tween(3, 0, heat)
+        if m.flags.draft { tool(mut f, right_x - 45 + reveal, sy, "trash", "Delete draft", .DeleteDraft(id), p.secondary) }
+        else { tool(mut f, right_x - 45 + reveal, sy, "star", if m.flags.starred { "Remove star" } else { "Star" }, .QuickStar(id), star_color) }
+        tool(mut f, right_x - 12 + reveal, sy, "dots-horizontal", "Actions", .More(id), p.secondary)
+    } else { right(stamp, right_x - 78, sy, 78, 12, 400, p.muted) }
+}
+
+priv fn draw_inbox(s: App, mut f: Frame) needs { Window } {
+    let p = f.p
+    let tight = compact_rows(s)
+    let h = inbox_row_height(s)
+    let x = f.side + 25
+    let right_x = f.w - 33
+    let top = inbox_top(s)
+    if split_bar(s) { draw_splits(s, mut f, 53) }
+    if !s.picks.ids.is_empty() { selection_strip(s, mut f, top) }
+    if s.searching {
+        let r = rect(f.side + 16, 62, f.w - f.side - 41, 36)
+        fill(r, 10, p.shade)
+        glyph("magnifier", x + 11, 80, 16, p.icon)
+        entry(mut f, s.search, 0, rect(x + 29, 63, r.w - 82, 34),
+            if external_client(s.sync.client) { "Search this mailbox" } else { "Search sender, subject or Gmail query" }, 14, 420, !s.sheet.open && s.popup == .None && s.menu_choice != -2)
+        tool(mut f, right_x - 10, 80, "x", "Close search", .Clear, p.icon)
+    }
+    let bottom = inbox_bottom(s)
+    let inset = list_inset(s)
+    let viewport = rect(f.side + 1, top + inset, f.w - f.side - 10, bottom - top - inset)
+    let first_hit = f.hits.len()
+    clip(viewport)
+    if s.rows.is_empty() {
+        let paged = mail_page_count(s.pager) > 1
+        let title = if paged { "No matching messages on this page" } else if s.searching { "No results" } else if s.unread { "You’re all caught up" }
+            else if s.focus != .All { "No matching messages" } else if s.folder == .Labelled { "No messages with this label" } else { "${folder_name(s.folder)} is empty" }
+        let sub = if !s.busy.is_empty() { s.busy.clone() } else if paged { "Try another page or change your filters." } else if s.searching { "Try a different search or remove a filter." }
+            else if s.folder == .Labelled { "Choose Add or remove labels on a message." }
+            else { "New messages will appear here." }
+        empty_state(f, if s.folder == .Labelled { "tag" } else { "tray" }, title, sub)
+    }
+    if !s.rows.is_empty() {
+        let origin = top - s.list_scroll
+        f.selected_y = origin + row_position(s, s.selected, h)
+        for i in first_visible(s, h)..s.rows.len() {
+            let at = origin + row_position(s, i, h)
+            if at - 38 >= bottom { break }
+            if group_start(s, i) && at > top {
+                label(mail_group(s, s.store.mail[s.rows[i]]), x + f.motion.travel, at - 18, 180, 12, 500, p.muted)
+            }
+            if at < bottom { draw_mail_row(s, mut f, i, at, h, tight) }
+        }
+    }
+    f.extent = inbox_extent(s)
+    if f.extent > 0 && s.list_scroll > 0 {
+        let track = viewport.h - 24
+        let thumb = std.num.max(36, track * track / (track + f.extent))
+        let at = (track - thumb) * std.num.min(s.list_scroll, f.extent) / f.extent
+        tint(rect(f.w - 14, viewport.y + 12 + at, 3, thumb), 2, p.ink, 49)
+    }
+    unclip()
+    for i in first_hit..f.hits.len() { f.hits[i].area = intersect(f.hits[i].area, viewport) }
+    if s.list_scroll == 0 || s.rows.is_empty() || inset > 0 {
+        let cy = top + 25
+        let right_x = draw_mail_pager(s, mut f, cy)
+        if inset > 0 && !s.rows.is_empty() {
+            let active: u64 = 0
+            for i in 1..s.rows.len() {
+                if row_position(s, i, h) - s.list_scroll > inset { break }
+                if group_start(s, i) { active = i }
+            }
+            label(mail_group(s, s.store.mail[s.rows[active]]), x + f.motion.travel, cy, right_x - x - 154, 12, 500, p.muted)
+            if s.list_scroll > 0 { tint(rect(x, top + inset - 1, f.w - 33 - x, 1), 0, p.ink, 18) }
+        }
+        if split_bar(s) { read_control(s, mut f, right_x - 40, cy) }
+        else if s.folder == .Inbox && !s.searching {
+            let name = if s.focus == .All { "All mail" } else { focus_name(s.focus) }
+            let size = Window.measure(name, 12, 500) + 28
+            let r = rect(right_x - size - 28, cy - 12, size, 24)
+            read_control(s, mut f, r.x - 22, cy)
+            if f.hover == .Filters { fill(r, 7, p.shade) }
+            label(name, r.x + 6, cy, size - 18, 12, 480, if s.focus == .All { p.muted } else { p.accent })
+            glyph("chevron-down", r.x + size - 9, cy, 10, p.icon)
+            hit(mut f, r, .Filters)
+        }
+        if s.folder == .Labelled && !s.searching && !external_client(s.sync.client) {
+            tool(mut f, right_x - 74, cy, "pencil-square", "Edit label", .RenameLabel, p.icon)
+            tool(mut f, right_x - 40, cy, "trash", "Delete label", .DeleteLabel, p.icon)
+        }
+        if (s.folder is .Drafts | .Trash | .Spam) && !s.searching && !s.unread {
+            let title = if s.folder == .Drafts { "Clear saved drafts" } else { "Empty ${folder_name(s.folder)}" }
+            tool(mut f, right_x - 40, cy, "trash", title, .EmptyFolder, p.icon)
+        }
+        tool(mut f, right_x - 6, cy, "filter-lines", "Unread only", .ToggleUnread, if s.unread { p.accent } else { p.icon })
+    }
+}
+
+priv fn draw_label_editor(s: App, mut f: Frame) needs { Window } {
+    let p = f.p
+    let r = rect((s.w - 420) / 2, (s.h - 246) / 2, 420, 246)
+    let create = s.label_edit.is_empty()
+    let x = r.x + 23
+    let y = r.y
+    overlay(mut f, r)
+    tint(rect(0, 0, f.w, f.h), 14, 0x000000, if f.dark { 88 } else { 42 })
+    let native = floating(mut f, r, 16, true)
+    glyph("tag", x + 7, y + 32, 17, p.secondary)
+    label(if create { "New label" } else { "Edit label" }, x + 26, y + 32, 330, 16, 600, p.ink)
+    small_field(mut f, s.label_form, 0, rect(x, y + 60, 374, 36), "Label name", !s.saving)
+    color_choices(s, mut f, x, y + 125, 374)
+    if s.error.is_empty() {
+        let help = if s.tags.ids.len() == 1 { "Apply this label to the selected message." }
+            else if !s.tags.ids.is_empty() { "Apply this label to ${s.tags.ids.len()} selected messages." }
+            else { "Use a slash for a nested label, like Projects/Print." }
+        label(help, x, y + 162, 374, 12, 400, p.muted)
+    } else { label(s.error, x, y + 162, 374, 12, 450, p.red) }
+    cancel_button(mut f, rect(x + 144, y + 191, 90, 34), .Dismiss)
+    let caption = if s.saving { "Saving…" } else if !s.tags.ids.is_empty() { "Create & apply" } else if create { "Create label" } else { "Save changes" }
+    button(mut f, rect(x + 241, y + 191, 133, 34), caption, .SaveLabel)
+    finish_glass(native)
+}

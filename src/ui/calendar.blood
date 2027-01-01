@@ -1,0 +1,359 @@
+namespace boltmail
+
+priv const GRID_TOP: i64 = 171
+priv const HOUR_H: i64 = 58
+
+priv fn event_color(f: Frame, color: u64) -> u32 {
+    let light: [u32; 6] = [0x3672d8, 0x8054c4, 0x0981df, 0xb07d11, 0x258475, 0xc65373]
+    let dark: [u32; 6] = [0x76a6ff, 0xb09aff, 0x3ca8ff, 0xf0c258, 0x6ac9af, 0xef89ab]
+    if f.dark { dark[color % 6] } else { light[color % 6] }
+}
+
+priv fn overlay(mut f: Frame, r: Rect) {
+    hit(mut f, rect(0, 0, f.w, f.h), .Dismiss)
+    hit(mut f, r, .Background)
+    f.modal_start = f.hits.len()
+}
+
+priv fn event_action(s: App, index: u64) -> Action {
+    let key = s.shown[index].source_order
+    if !key.is_empty() {
+        if order_index(s.store.orders, key) is .Some(i) { return .Order(i) }
+    }
+    .Event(index)
+}
+
+priv fn date_label(day: i64) -> str { "${weekday(day)} ${std.time.civil_from_days(day).day.to_i64()}" }
+
+priv fn calendar_week(day: i64) -> i64 {
+    // The Thursday in a displayed week determines its ISO week-year.
+    let thursday = week_start(day) + 4
+    let year = std.time.civil_from_days(thursday).year
+    let january = date_key("$year-01-01") ?? return 1
+    1 + (thursday - january) / 7
+}
+
+priv fn period_button(width: i64) -> Rect { rect(width - 187, 63, 90, 30) }
+
+priv fn calendar_picker(mut f: Frame, r: Rect, text: str, open: bool) needs { Window } {
+    let action = Action.CalendarViews
+    let heat = if open { 1000i64 } else { warmth(f, action) }
+    action_face(mut f, r, 10, f.p.button, heat, pressure(f, action), action)
+    let cy = r.y + r.h / 2
+    label(text, r.x + 11, cy, r.w - 33, 13, 520, f.p.on_button)
+    glyph("chevron-down", r.x + r.w - 15, cy, 12, f.p.on_button)
+    hit(mut f, r, action)
+}
+
+priv fn draw_calendar_header(s: App, mut f: Frame) needs { Window } {
+    let p = f.p
+    let x = f.side + 22
+    let cy: i64 = 78
+    let view = period_button(f.w)
+    let narrow = f.w - f.side < 652
+    let editing = s.page == .Edit
+    let title = if s.period == .Day { "${date_short(s.day)}, ${std.time.civil_from_days(s.day).year}" } else { month_title(s.day) }
+    let size = if narrow { 17i64 } else { 21i64 }
+    let width = std.num.min(Window.measure(title, size, 580) + 2, view.x - x - 103)
+    let jump = rect(x - 9, cy - 17, width + 23, 34)
+    if !editing {
+        hit(mut f, jump, .PickWhen(0))
+        if f.hover == .PickWhen(0) { tint(jump, 8, p.ink, 14); hint(mut f, "Go to date", x + width / 2, cy) }
+    }
+    label(title, x + f.motion.travel, cy, width, size, 580, p.ink)
+    if s.period == .Week && view.x - x - width >= 148 {
+        label("W${calendar_week(s.day)}", x + width + 9 + f.motion.travel, cy + 1, 50, 15, 450, p.muted)
+    }
+    tool(mut f, view.x - 55, cy, "chevron-left", "Previous", .Previous, p.secondary)
+    tool(mut f, view.x - 23, cy, "chevron-right", "Next", .Next, p.secondary)
+    calendar_picker(mut f, view, period_name(s.period), s.popup == .CalendarViews)
+    button(mut f, rect(view.x + view.w + 8, view.y, 65, view.h), "Today", .Today)
+    if !editing && (s.period is .Agenda | .Month) {
+        tool(mut f, view.x - 93, cy, "plus", "New event", .NewEvent, p.secondary)
+    }
+}
+
+priv fn event_tone(s: App, f: Frame, event: Event) -> u32 {
+    if !event.source_order.is_empty() { return 0x0981df }
+    if event.calendar == MAIL_CAL { return 0x219669 }
+    if event.color < s.store.calendars.len() && s.store.calendars[event.color].id == event.calendar {
+        return calendar_ink(s, f, event.color)
+    }
+    event_color(f, event.color)
+}
+
+priv fn appointment_box(s: App, mut f: Frame, i: u64, r: Rect, short: bool) needs { Window } {
+    if r.w < 3 || r.h < 2 { return }
+    let e = s.shown[i]
+    let action = event_action(s, i)
+    let color = event_tone(s, f, e)
+    let over = f.hover == action || f.hover == .ResizeEvent(i, true) || f.hover == .ResizeEvent(i, false)
+    let selected = s.popup == .Appointment && s.event == i
+    if over && r.w < 167 { hint(mut f, "${e.title} · ${time_range(e)}", r.x + r.w / 2, std.num.max(118, r.y + r.h / 2)) }
+    let luma = ((color >> 16) & 255) * 299 + ((color >> 8) & 255) * 587 + (color & 255) * 114
+    let amount = if f.dark { if luma < 95000 { 56u32 } else { 23u32 } }
+        else if luma > 174000 { 58u32 } else { 34u32 }
+    let accent = blend(color, f.p.ink, amount)
+    let ink = if selected { f.p.raised } else { accent }
+    let bg = if selected { accent } else { blend(f.p.paper, color, if over { 28 } else if f.dark { 17 } else { 20 }) }
+    fill(r, 5, blend(bg, color, if f.dark { 14 } else { 26 }))
+    if r.h >= 5 && r.w >= 5 { box(r.x + 1, r.y + 1, r.w - 2, r.h - 2, 4, bg) }
+    let parcel = !e.source_order.is_empty() && r.h >= 17 && r.w >= 20
+    if parcel { glyph("package", r.x + 12, r.y + r.h / 2, 13, ink) }
+    else if r.w > 14 && r.h > 8 { box(r.x + 4, r.y + 4, 3, r.h - 8, 2, if selected { ink } else { color }) }
+    if r.w > 32 && r.h >= 15 {
+        let cy = if short || r.h < 37 { r.y + r.h / 2 } else { r.y + 13 }
+        let size = if !short && r.w >= 106 { 13i64 } else { 12i64 }
+        let inset = if parcel { 23i64 } else { 11i64 }
+        label(e.title, r.x + inset, cy, r.w - inset - 4, size, 540, ink)
+        if !short && r.h >= 38 { label(time_range(e), r.x + 11, r.y + 30, r.w - 15, 11, 460, ink) }
+        if !short && r.h >= 61 && !e.location.is_empty() {
+            label(e.location, r.x + 11, r.y + 48, r.w - 15, 11, 400, ink)
+        }
+    }
+    hit(mut f, r, action)
+}
+
+priv fn delivery_bar(s: App, mut f: Frame, i: u64, r: Rect) needs { Window } {
+    let action = event_action(s, i)
+    let w = std.num.min(17, r.w)
+    if w < 4 || r.h < 6 { return }
+    let bar = rect(r.x, r.y, w, r.h)
+    let blue = if f.hover == action { 0x279effu32 } else { 0x0085e8u32 }
+    fill(bar, 7, blue)
+    // Keep the original parcel silhouette readable over a diagonal weave.
+    if r.h > 25 {
+        let j: i64 = 15
+        while j < r.h - 5 {
+            for dx in 1..w.to_u64() - 1 {
+                let dy = j + (w - dx.to_i64()) / 2
+                if dy < r.h - 4 { tint(rect(r.x + dx.to_i64(), r.y + dy, 1, 3), 0, 0xffffff, 32) }
+            }
+            j += 7
+        }
+    }
+    if w >= 14 && r.h >= 17 { glyph("package", r.x + w / 2, r.y + 9, 12, 0xffffff) }
+    hit(mut f, rect(r.x - 3, r.y, w + 6, r.h), action)
+}
+
+priv fn zone_short(s: App) -> str {
+    if s.offset == 0 { return "UTC" }
+    let prefix = if s.offset < 0 { "−" } else { "+" }
+    let n = if s.offset < 0 { -s.offset } else { s.offset }
+    if n % 60 == 0 { "UTC$prefix${n / 60}" } else { "$prefix${clock_text(n)}" }
+}
+
+priv fn grid_extent(height: i64) -> i64 {
+    std.num.max(0, DAY - (height - GRID_TOP - 24) * 60 / HOUR_H)
+}
+
+priv fn grid_calendar(s: App, mut f: Frame) needs { Window } {
+    let p = f.p
+    let (a, b) = bounds(s.day, s.period)
+    let days = b - a
+    let base = f.side
+    let gutter = grid_gutter(f.w - base)
+    let left = base + gutter
+    let w = f.w - left - 12
+    let bottom = f.h - 12
+    let first = GRID_TOP - s.cal_scroll * HOUR_H / 60
+    let today = day_of(s.now)
+    let all_day: Option<(i64, i64)> = if s.editing.all_day { preview_times(s) } else { .None }
+    let now_y = first + time_of(s.now) * HOUR_H / 60
+    let show_now = today >= a && today < b
+    let editing = s.page == .Edit
+    let add = !editing && gutter >= 74
+    if add { tool(mut f, base + 19, 118, "plus", "New event", .NewEvent, p.icon) }
+    right(zone_short(s), base + (if add { 28 } else { 2 }), 118, gutter - (if add { 35 } else { 8 }), 11, 460, p.muted)
+    right("All day", base + 1, 152, gutter - 10, if gutter < 70 { 11 } else { 12 }, 410, p.muted)
+    line(base + 1, 133, f.w - base - 10, p.line)
+    line(base + 1, GRID_TOP - 1, f.w - base - 10, p.line)
+    for j in 0..days.to_u64() {
+        let n = j.to_i64()
+        let date = a + n
+        let x = left + n * w / days
+        let cw = left + (n + 1) * w / days - x
+        let weekend = date - week_start(date) == 0 || date - week_start(date) == 6
+        if weekend {
+            tint(rect(x, 134, cw, bottom - 134), 0, p.ink, if f.dark { 5 } else { 6 })
+        }
+        let header = rect(x, 100, cw, 33)
+        if f.hover == .Jump(date) { tint(rect(x + 4, 103, cw - 8, 27), 8, p.ink, 13) }
+        let number = "${std.time.civil_from_days(date).day.to_i64()}"
+        let day_name = weekday(date)
+        let size = if cw < 83 { 12i64 } else { 14i64 }
+        let name_w = Window.measure(day_name, size, 480) + 1
+        let date_w = Window.measure(number, size, 550) + 1
+        let text_x = x + (cw - name_w - date_w - 6 + f.motion.travel) / 2
+        let muted = if date == today { p.ink } else { p.secondary }
+        label(day_name, text_x, 118, name_w, size, 480, muted)
+        label(number, text_x + name_w + 6, 118, date_w, size, 550, if date == today { p.red } else { muted })
+        hit(mut f, header, .Jump(date))
+        box(x, 134, 1, bottom - 134, 0, p.line)
+        hit(mut f, rect(x, 134, cw, 36), .NewSlot(date * DAY - 1))
+        let row = s.calendar_days[n.to_u64()]
+        let count = row.count
+        if all_day is .Some(times) && times.0 <= date * DAY && times.1 > date * DAY {
+            count += 1
+            preview_card(s, f, rect(x + 3 + cw * (count - 1) / count, 138, cw / count - 5, 27), times.0, times.1)
+        }
+        if row.count > 0 {
+            let num: i64 = 0
+            for i in row.cards {
+                appointment_box(s, mut f, i, rect(x + 3 + cw * num / count, 138, cw / count - 5, 27), true)
+                num += 1
+            }
+        }
+    }
+    let viewport = rect(base + 1, GRID_TOP, f.w - base - 10, bottom - GRID_TOP)
+    let first_timed_hit = f.hits.len()
+    clip(viewport)
+    for i in 0..25 {
+        let hour = i.to_i64()
+        let y = first + hour * HOUR_H
+        if y >= GRID_TOP - 10 && y < bottom + 10 {
+            if y > GRID_TOP { line(left, y, w, p.line) }
+            if hour != 24 && y >= GRID_TOP + 10 && y + 10 < bottom && (!show_now || y < now_y - 15 || y > now_y + 15) {
+                right("${two(hour)}:00", base + 1, y, gutter - 11, 12, numerals(), p.muted)
+            }
+        }
+    }
+    for j in 0..days.to_u64() {
+        let n = j.to_i64()
+        let day = a + n
+        let x = left + n * w / days
+        let cw = left + (n + 1) * w / days - x
+        hit(mut f, rect(x, GRID_TOP, cw, bottom - GRID_TOP), .NewSlot(day * DAY))
+        for slot in s.calendar_days[j].timed {
+            let top = first + slot.first * HOUR_H / 60 + 1
+            let end = first + slot.last * HOUR_H / 60 - 1
+            if end <= GRID_TOP || top >= bottom { continue }
+            let bar_w = std.num.min(24, cw / std.num.max(1, slot.columns))
+            let regular_w = (cw - slot.bars * bar_w) / std.num.max(1, slot.columns - slot.bars)
+            let delivery = !s.shown[slot.index].source_order.is_empty()
+            let bx = x + 3 + (if delivery { slot.col * bar_w } else { slot.bars * bar_w + slot.col * regular_w })
+            let bw = (if delivery { bar_w } else { regular_w }) - 6
+            let r = rect(bx, top, bw, std.num.max(18, end - top))
+            if s.shown[slot.index].source_order.is_empty() {
+                appointment_box(s, mut f, slot.index, r, false)
+                event_handles(s, mut f, slot.index, r, day, slot)
+            } else { delivery_bar(s, mut f, slot.index, r) }
+        }
+    }
+    if s.page == .Edit { draw_event_preview(s, f, a, days, first, left, w) }
+    if show_now && now_y >= GRID_TOP + 8 && now_y < bottom - 8 {
+        let red = if f.dark { 0xff515au32 } else { 0xdf303e }
+        let tx = left + (today - a) * w / days
+        right(clock_text(s.now), base + 1, now_y, gutter - 11, 12, numerals(), red)
+        tint(rect(left, now_y, w, 1), 0, red, 64)
+        box(tx + 5, now_y - 1, w / days - 7, 2, 1, red)
+        box(tx + 2, now_y - 6, 4, 13, 2, red)
+    }
+    if s.grid.moved && s.grid.inside { draw_grid_drag(s, f, a, days, first, left, w) }
+    unclip()
+    for i in first_timed_hit..f.hits.len() { f.hits[i].area = intersect(f.hits[i].area, viewport) }
+    f.extent = grid_extent(f.h)
+}
+
+priv fn month_calendar(s: App, mut f: Frame) needs { Window } {
+    let left = f.side + 1
+    let w = f.w - left - 9
+    let top: i64 = 135
+    let height = s.h - top - 12
+    let (a, _) = bounds(s.day, .Month)
+    let tentative = preview_times(s)
+    let p = f.p
+    for i in 0..42 {
+        let date = a + i.to_i64()
+        let col = i.to_i64() % 7
+        let row = i.to_i64() / 7
+        let x = left + col * w / 7
+        let y = top + row * height / 6
+        let cw = left + (col + 1) * w / 7 - x
+        let h = top + (row + 1) * height / 6 - y
+        if row == 0 { center(weekday(date), x + f.motion.travel / 2, 117, cw, 12, 500, p.muted) }
+        if f.hover == .Jump(date) { tint(rect(x + 1, y + 1, cw - 1, h - 1), 0, p.ink, 9) }
+        line(x, y, cw, p.line)
+        if col > 0 { box(x, y, 1, h, 0, p.line) }
+        let today = date == day_of(s.now)
+        if today { circle(x + 18, y + 16, 22, p.red) }
+        let ink = if today { 0xffffffu32 } else if month_start(date) == month_start(s.day) { p.ink } else { p.ghost }
+        center("${std.time.civil_from_days(date).day.to_i64()}", x + 3, y + 16, 30, 12, 520, ink)
+        hit(mut f, rect(x, y, cw, h), .Jump(date))
+        let line_y = y + 30
+        if tentative is .Some(t) && t.0 < (date + 1) * DAY && t.1 > date * DAY && line_y + 18 <= y + h - 1 {
+            preview_card(s, f, rect(x + 3, line_y, cw - 6, 18), t.0, t.1)
+            line_y += 20
+        }
+        let more = s.calendar_days[i].count
+        for j in s.calendar_days[i].cards {
+            if line_y + 19 > y + h - 2 { break }
+            appointment_box(s, mut f, j, rect(x + 3, line_y, cw - 6, 18), true)
+            line_y += 20
+            more -= 1
+        }
+        if more > 0 { right("+$more", x + 34, y + 16, cw - 44, 11, 500, p.blue) }
+    }
+}
+
+priv fn agenda_calendar(s: App, mut f: Frame) needs { Window } {
+    let p = f.p
+    let x = f.side + 26 + f.motion.travel
+    let y = 110 - s.scroll
+    let last: i64 = -999999
+    let view = rect(f.side + 1, 105, f.w - f.side - 10, s.h - 120)
+    clip(view)
+    let preview = preview_times(s)
+    if preview is .Some(times) {
+        label(day_title(day_of(times.0), day_of(s.now)), x, y + 23, view.w - 52, 13, 550, p.muted)
+        y += 42
+        let span = if s.editing.all_day { "All day" } else { "${clock_text(times.0)}–${clock_text(times.1)}" }
+        label(span, x, y + 23, 127, 13, 430, p.secondary)
+        preview_card(s, f, rect(x + 140, y + 6, view.w - 190, 34), times.0, times.1)
+        y += 48
+    }
+    for i in 0..s.shown.len() {
+        let e = s.shown[i]
+        let day = day_of(e.start)
+        if last != day {
+            if y + 42 > view.y && y < s.h { label(day_title(day, day_of(s.now)), x, y + 23, 360, 13, 550, p.muted) }
+            last = day
+            y += 42
+        }
+        let r = rect(x - 10, y, f.w - f.side - 40, 47)
+        if y + 47 < view.y || y > s.h { y += 48; continue }
+        let action = event_action(s, i)
+        if f.hover == action { fill(r, 8, p.hover) }
+        label(time_range(e), x, y + 23, 127, 13, 430, p.secondary)
+        box(x + 140, y + 11, 3, 25, 2, event_tone(s, f, e))
+        let extra = if f.w - x < 640 { 32i64 } else { 240i64 }
+        label(e.title, x + 158, y + 23, f.w - x - 158 - extra, 14, 520, p.ink)
+        if extra > 32 { right(e.location, f.w - 230, y + 23, 190, 12, 400, p.muted) }
+        hit(mut f, intersect(r, view), action)
+        y += 48
+    }
+    unclip()
+    if s.shown.is_empty() && preview.is_none() { empty_state(f, "calendar-blank", "Nothing on the agenda", "Choose another date or add an event.") }
+    f.extent = std.num.max(0, y + s.scroll + 36 - s.h)
+}
+
+priv fn draw_calendar(s: App, mut f: Frame) needs { Window } {
+    if f.side > 8 {
+        let page = f.p
+        let dark = f.dark
+        f.p = rail_palette(page)
+        f.dark = dark_rail(page)
+        draw_calendar_sidebar(s, mut f)
+        f.p = page
+        f.dark = dark
+    }
+    let before = f.hits.len()
+    match s.period {
+        .Day | .Week => grid_calendar(s, mut f),
+        .Month => month_calendar(s, mut f),
+        .Agenda => agenda_calendar(s, mut f)
+    }
+    // A click in the background grid cannot replace an unsaved draft.
+    if s.page == .Edit { f.hits.truncate(before) }
+    draw_calendar_header(s, mut f)
+}

@@ -1,0 +1,160 @@
+namespace boltmail
+
+// A generated class is a suggestion, never a Gmail command. Only the
+// arrival path may propose this single, reversible system-label change.
+priv fn inference_category(value: str) -> Option<Focus> {
+    if value == "spam" { .Some(.Review) } else { model_category(value) }
+}
+
+priv fn solicitation(text: str) -> bool {
+    text.contains("get rich quick") || text.contains("double your money") || text.contains("risk-free investment") ||
+        text.contains("unclaimed inheritance") || text.contains("lottery winner") || text.contains("cash prize") ||
+        text.contains("casino bonus") || text.contains("earn money fast") || text.contains("free bitcoin") ||
+        text.contains("buy backlinks") || text.contains("adult dating") || text.contains("guaranteed profit") ||
+        text.contains("no deposit bonus") || text.contains("claim your winnings") || text.contains("free crypto") ||
+        text.contains("get paid for liking") || text.contains("work from home and earn") ||
+        (text.contains("earn up to") && (text.contains("no experience") || text.contains("per day without"))) ||
+        (text.contains("instant loan") && (text.contains("no credit check") || text.contains("guaranteed approval")))
+}
+
+// A score is an evidence rank, not a probability returned by a provider.
+// Only corroborated evidence can reach the automatic threshold.
+priv const LIKELY_SPAM: i64 = 55
+priv const STRONG_SPAM: i64 = 90
+
+priv struct SpamRank { score: i64 = 0, reason: str = "" }
+
+priv fn protected_warning(text: str) -> bool {
+    auth_hint(text).is_some() || text.contains("never share") || text.contains("do not share") ||
+        text.contains("scam alert") || text.contains("security alert") || text.contains("beware of") ||
+        text.contains("fraud warning") || text.contains("phishing attempt") || text.contains("how to avoid")
+}
+
+priv fn scam_rank(m: Mail, text: str, by_model: bool) -> SpamRank {
+    if protected_warning(text) { return SpamRank {} }
+    let lure = solicitation(text) || text.contains("claim your prize") || text.contains("you have won") ||
+        text.contains("guaranteed returns")
+    let ask = text.contains("verify your password") || text.contains("confirm your password") ||
+        text.contains("send gift cards") || text.contains("send your recovery phrase") ||
+        text.contains("wire money") || text.contains("pay a processing fee")
+    let deception = m.auth_failed || m.misleading_link || (!m.verified && !impersonated_brand(m).is_empty())
+    if lure && ask { return SpamRank { score: 98, reason: "An offer asks for money or private information." } }
+    if deception && (lure || ask) {
+        let detail = if m.auth_failed { "Sender verification failed" }
+            else if m.misleading_link { "A link hides its destination" } else { "The sender’s name and domain differ" }
+        return SpamRank { score: 96, reason: "$detail on a suspicious request." }
+    }
+    if by_model && lure { return SpamRank { score: 92, reason: "A scam offer matches the model’s spam warning." } }
+    if ask { return SpamRank { score: 73, reason: "Requests sensitive information or a payment." } }
+    if lure { return SpamRank { score: 62, reason: "Uses language common in prize or money scams." } }
+    if by_model { return SpamRank { score: 58, reason: "The selected model flagged this message." } }
+    SpamRank {}
+}
+
+priv fn spam_evidence(m: Mail, by_model: bool) -> bool {
+    scam_rank(m, "${m.subject} ${m.snippet}".ascii_lower_str(), by_model).score >= STRONG_SPAM
+}
+
+priv fn sender_rank(s: App, m: Mail, by_model: bool) -> SpamRank {
+    let text = "${m.subject} ${m.snippet}".ascii_lower_str()
+    let rank = scam_rank(m, text, by_model)
+    if rank.score >= STRONG_SPAM || protected_warning(text) || m.one_click || !m.list_id.is_empty() ||
+        !m.in_reply_to.is_empty() || !m.references.is_empty() || m.flags.starred ||
+        !m.order.is_empty() || m.calendar_hint || !m.invite.is_empty() ||
+        !choice_for(s.prefs.choices, m.id).is_empty() || !sender_mode(s.prefs.rules, m.address).is_empty() {
+        return rank
+    }
+    let prior = campaign_history(s.library, m)
+    if prior.similar < 3 || prior.engaged || wrote_to(s.library, m.address) { return rank }
+    let reported = false
+    for lesson in s.prefs.lessons {
+        if !lesson.address.eq_ignore_ascii_case(m.address) { continue }
+        if !lesson.junk { return rank }
+        reported = true
+    }
+    // Frequency or a history of unread promotions alone is never enough.
+    if reported || prior.discarded >= 2 && by_model {
+        let reason = if reported { "You reported this sender and received ${prior.similar} similar offers." }
+            else { "Model warning and ${prior.discarded} similar offers in Spam or Trash." }
+        return SpamRank { score: 93, reason }
+    }
+    if prior.discarded >= 2 {
+        return SpamRank { score: 77, reason: "${prior.discarded} similar messages from this sender went to Spam or Trash." }
+    }
+    if by_model { return SpamRank { score: 72, reason: "Model warning and ${prior.similar} similar offers in the past 60 days." } }
+    rank
+}
+
+priv fn ranked_insight(s: App, m: Mail, move base: Insight) -> Insight {
+    if m.flags.sent || m.flags.draft || m.flags.scheduled || m.flags.trash { return base }
+    if m.flags.spam { base.confidence = 100; return base }
+    let flagged = base.group == .Review
+    if !flagged && (base.fixed || base.group == .Quiet || !base.code.is_empty() || m.flags.starred ||
+        !m.invite.is_empty() || !m.order.is_empty() || !m.in_reply_to.is_empty() || !m.references.is_empty() ||
+        !choice_for(s.prefs.choices, m.id).is_empty() || !sender_mode(s.prefs.rules, m.address).is_empty() ||
+        kept(s.prefs, m.id)) { return base }
+    let by_model = flagged && !base.author.is_empty()
+    let rank = sender_rank(s, m, by_model)
+    if flagged {
+        base.confidence = if by_model { 58 } else { std.num.min(86, 45 + base.risk * 5) }
+        if rank.score > base.confidence { base.confidence = rank.score; base.reason = move rank.reason }
+        return base
+    }
+    if rank.score < LIKELY_SPAM || m.one_click || !m.list_id.is_empty() || wrote_to(s.library, m.address) { return base }
+    for lesson in s.prefs.lessons { if !lesson.junk && lesson.address.eq_ignore_ascii_case(m.address) { return base } }
+    Insight { group: .Review, reason: rank.reason, confidence: rank.score, risk: 4 }
+}
+
+priv fn may_file_spam(s: App, m: Mail, by_model: bool) -> bool {
+    if !s.prefs.auto_spam || !can_process(s) || !can_read_part(m) || !m.flags.inbox ||
+        m.flags.sent || m.flags.starred || !m.flags.unread || m.opened || m.one_click || !m.list_id.is_empty() ||
+        !m.invite.is_empty() || m.calendar_hint || !m.order.is_empty() || !m.in_reply_to.is_empty() ||
+        !m.references.is_empty() || !valid_id(m.id) || m.id.starts_with("local-") || !email_address(m.address) ||
+        m.address.eq_ignore_ascii_case(s.bound) || !sender_mode(s.prefs.rules, m.address).is_empty() ||
+        !choice_for(s.prefs.choices, m.id).is_empty() || s.photos.sources.contains_str(m.address.ascii_lower_str()) ||
+        wrote_to(s.library, m.address) || sender_rank(s, m, by_model).score < STRONG_SPAM { return false }
+    for lesson in s.prefs.lessons { if !lesson.junk && lesson.address.eq_ignore_ascii_case(m.address) { return false } }
+    for other in s.store.mail {
+        if other.flags.sent && (!m.thread.is_empty() && m.thread == other.thread ||
+            parse_sender(other.recipient).1.eq_ignore_ascii_case(m.address)) { return false }
+    }
+    for label in m.labels { if mailbox_label(label) { return false } }
+    let kind = purpose(m, "${m.subject} ${m.snippet}".ascii_lower_str())
+    if kind != .Letter && kind != .Automated { return false }
+    !bulk_pending(s.sync, m.id) && !fetching(s.sync, .Modify, m.id) && !fetching(s.sync, .Label, m.id)
+}
+
+priv fn schedule_spam(mut s: App, m: Mail, by_model: bool) -> bool {
+    if !may_file_spam(s, m, by_model) { return false }
+    let request = mutation(m.id, .Spam)
+    let job = Job { task: .Modify, request, id: m.id.clone(), before: m.flags, after: changed(m.flags, .Spam),
+        background: true, automatic_spam: true, model_spam: by_model }
+    enqueue(mut s, move job)
+    true
+}
+
+priv fn still_spam(s: App, job: Job) -> bool {
+    let i = find_mail(s.store.mail, job.id) ?? return false
+    let m = s.store.mail[i]
+    if job.model_spam && (i >= s.insights.len() || s.insights[i].group != .Review) { return false }
+    m.flags == job.before && may_file_spam(s, m, job.model_spam)
+}
+
+priv fn spam_suggestion(mut s: App, job: AnalysisRequest) {
+    if job.trial || job.probe || job.history || job.detail || !s.prefs.auto_spam { return }
+    let i = find_mail(s.store.mail, job.id) ?? return
+    if i >= s.insights.len() || s.insights[i].group != .Review { return }
+    let _ = schedule_spam(mut s, s.store.mail[i], true)
+}
+
+priv fn spam_moved(mut s: App, job: Job) {
+    // Don't steal the Undo action from a send, a calendar edit or an
+    // interactive mailbox action already in progress.
+    if s.toast_end > s.seconds || !s.undo_send.is_empty() || s.popup != .None { return }
+    notice(mut s, "Filtered to Spam")
+    s.toast_end = s.seconds + 10
+    s.undo_id = job.id.clone()
+    s.undo_flags = job.before
+    s.undo_change = .Spam
+    s.undo_filter = true
+}

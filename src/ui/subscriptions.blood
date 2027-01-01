@@ -1,0 +1,235 @@
+namespace boltmail
+
+priv fn checkbox(mut f: Frame, x: i64, y: i64, selected: bool, action: Action) needs { Window } {
+    let p = f.p
+    let checked = if f.hover == action { blend(p.button, 0xffffff, 14) } else { p.button }
+    box(x - 8, y - 8, 16, 16, 5, if selected { checked } else if f.hover == action { p.icon } else { blend(p.paper, p.muted, 46) })
+    if selected { glyph("check", x, y, 13, p.on_button) }
+    else { box(x - 7, y - 7, 14, 14, 4, p.paper) }
+    hit(mut f, rect(x - 14, y - 14, 28, 28), action)
+}
+
+priv fn draw_lists(s: App, mut f: Frame) needs { Window } {
+    let p = f.p
+    let available = f.w - f.side - 8
+    // The two tabs share one gutter so switching never moves the switcher.
+    let limit = if s.plans.len() == 1 { 624i64 } else { 936i64 }
+    let w = std.num.min(limit, available - (if available < 590 { 34 } else { 58 }))
+    let x = f.side + (available - w) / 2
+    let end = x + w
+    plan_tabs(mut f, x, end, s.paid)
+    if s.paid { draw_plans(s, mut f, x, end); return }
+    let page = subscription_range(s)
+    let scanning = s.list_scan.scanning || s.list_scan.pending
+    if page.total == 0 {
+        empty_state(f, "list", if scanning { "Finding mailing lists…" } else { "No mailing lists yet" },
+            if scanning { "Checking saved messages." } else { "Newsletters and recurring updates appear here." })
+        return
+    }
+    let room = subscription_pager(mut f, page, end, w < 600)
+    let selection = list_selection(s.lists)
+    list_toolbar(selection, mut f, x, room, scanning)
+    line(x - 8, SUB_TOP - 3, w + 16, p.line)
+    let y = SUB_TOP
+    for i in page.first..page.past {
+        publication_row(s, mut f, i, rect(x - 10, y + 2, w + 20, SUB_LIST_STEP - 4), selection.selected, scanning)
+        y += SUB_LIST_STEP
+        if i + 1 < page.past { line(x + 70, y, w - 70, p.line) }
+    }
+}
+
+priv fn list_toolbar(c: ListSelection, mut f: Frame, x: i64, end: i64, scanning: bool) needs { Window } {
+    let cy: i64 = 126
+    let at = end
+    let p = f.p
+    if c.available == 0 {
+        label("Mailing lists", x, cy, end - x, 13, 480, p.muted)
+        return
+    }
+    let all = c.selected == c.available
+    let partial = c.selected > 0 && !all
+    checkbox(mut f, x + 8, cy, all, .AllLists)
+    if partial {
+        box(x, cy - 8, 16, 16, 5, p.button)
+        glyph("minus", x + 8, cy, 13, p.on_button)
+    }
+    let batch = !scanning && c.selected > 0
+    let review = batch && c.one_click > 0
+    if scanning {
+        right("Checking saved mail…", end - 149, cy, 149, 12, 430, p.muted)
+        at -= 162
+    } else if review {
+        let title = if c.selected == 1 { "Unsubscribe" } else { "Unsubscribe ${c.one_click}" }
+        let width = Window.measure(title, 13, 520) + 24
+        at -= width
+        button(mut f, rect(at, cy - 15, width, 30), title, .LeaveSelected)
+        if f.hover == .LeaveSelected {
+            hint(mut f, if c.one_click == c.selected { "Unsubscribe from selected lists now" }
+                else { "Only ${c.one_click} of ${c.selected} support one-click unsubscribe" }, at + width / 2, cy)
+        }
+        at -= 12
+    }
+
+    // Keep local actions next to the selection, away from the one-click request.
+    let reserve = if review { 80i64 } else if batch { 47i64 } else { 0i64 }
+    let room = at - x - 27 - reserve
+    let text = if c.selected == 0 { "Select all ${c.available}" } else { "${c.selected} selected" }
+    let width = Window.measure(text, 13, 500) + 6
+    if c.selected > 0 && width > room {
+        text = "${c.selected}"
+        width = Window.measure(text, 13, 500) + 6
+    }
+    width = std.num.min(width, room)
+    label(text, x + 27, cy, width, 13, 500, if c.selected > 0 { p.action_ink } else { p.secondary })
+    hit(mut f, rect(x + 20, cy - 14, width + 10, 28), .AllLists)
+    if f.hover == .AllLists { hint(mut f, if c.selected > 0 { "Clear selection" } else { "Select all pages" }, x + 41, cy) }
+    if batch {
+        let divider = x + 33 + width
+        box(divider, cy - 7, 1, 14, 0, p.line)
+        tool(mut f, divider + 24, cy, "bell-off", "Mute selected senders", .MuteSelected, p.secondary)
+        if review { tool(mut f, divider + 57, cy, "eye", "Review unsubscribe links", .Unsubscribe, p.secondary) }
+    }
+}
+
+// The bell follows the sender, even when a long name is ellipsized.
+// Reserve the same hit area in both states so a second click reverses mute.
+priv fn sender_bell(mut f: Frame, action: Action, muted: bool, address: str, x: i64, y: i64) needs { Window } {
+    let p = f.p
+    let heat = warmth(f, action)
+    let rest = if muted { p.accent } else { p.icon }
+    if muted || heat > 0 {
+        tint(rect(x - 12, y - 12, 24, 24), 8, p.accent, tween(if muted { 28 } else { 0 }, 43, heat))
+    }
+    glyph(if muted { "bell-off" } else { "bell" }, x, y, tween(16, 13, pressure(f, action)),
+        hover_color(rest, p.action_ink, heat))
+    hit(mut f, rect(x - 14, y - 14, 28, 28), action)
+    if f.hover == action { hint(mut f, if muted { "Unmute $address" } else { "Mute $address" }, x, y) }
+}
+
+// The totals and the action share the trailing column. Reserve the wider
+// of the two so even a truncated sender and its bell stay put on hover.
+priv fn publication_counts(f: Frame, item: Subscription, x: i64, slot: Rect, show: bool) -> i64 needs { Window } {
+    let end = slot.x + slot.w
+    let cy = slot.y + slot.h / 2
+    let total = if item.count == 1 { "1 email" } else { "${sync_number(item.count)} emails" }
+    let unread = if item.unread > 0 { "${sync_number(item.unread)} unread" } else { "" }
+    let tw = Window.measure(total, 12, 450) + 2
+    let uw = if unread.is_empty() { 0i64 } else { Window.measure(unread, 12, 450) + 2 }
+    let room = end - x - 16
+    let inline = uw > 0 && room - (tw + 18 + uw) >= 240
+    let width = if inline { tw + 18 + uw } else { std.num.max(tw, uw) }
+    if show {
+        let offset = if !inline && uw > 0 { 9i64 } else { 0i64 }
+        right(total, end - (if inline { width } else { tw }), cy - offset, tw, 12, 450, f.p.muted)
+        if inline { circle(end - uw - 9, cy, 3, f.p.icon) }
+        right(unread, end - uw, cy + offset, uw, 12, 450, f.p.secondary)
+    }
+    room - std.num.max(width, slot.w)
+}
+
+priv fn publication_row(s: App, mut f: Frame, i: u64, row: Rect, selected: u64, scanning: bool) needs { Window } {
+    let item = s.lists[i]
+    let p = f.p
+    let x = row.x + 10
+    let end = row.x + row.w - 10
+    let cy = row.y + row.h / 2
+    let action = Action.SelectList(i)
+    let mute = Action.MuteList(i)
+    let enabled = can_select(item)
+    let muted = sender_mode(s.prefs.rules, item.sender) == "quiet"
+    let has_link = !item.endpoint.is_empty()
+    let leave = rect(end - 110, cy - 15, 110, 30)
+    let focused = !s.sub_pages.focus.is_empty() && item.source == s.sub_pages.focus
+    let over = f.hover == action || f.hover == mute || f.hover == .LeaveList(i) || f.hover == .ListLink(i)
+    let on_list = f.hover is .SelectList(_) | .MuteList(_) | .LeaveList(_) | .ListLink(_)
+    let active = over || (focused && !on_list)
+    // Only the active row can offer a button. Selection moves the signed
+    // action to the toolbar. A single manual list can still open its site.
+    let offer = enabled && has_link && (selected == 0 && active || selected == 1 && item.selected)
+    let signed = offer && can_unsubscribe(item)
+    let reveal = offer && (selected == 0 || !signed)
+    // Moving from the sender to either control keeps one continuous hover.
+    let heat = std.num.min(1000, warmth(f, action) + warmth(f, mute) +
+        warmth(f, .LeaveList(i)) + warmth(f, .ListLink(i)))
+    if item.selected || focused { fill(row, 10, p.current) }
+    else if heat > 0 { fill(row, 10, hover_color(p.paper, p.hover, heat)) }
+    // Pending and completed rows still reveal the local mute control.
+    // list_action checks can_select before changing a selection.
+    hit(mut f, row, action)
+    if enabled {
+        checkbox(mut f, x + 8, cy, item.selected, action)
+    } else if item.completed { glyph("check-circle", x + 8, cy, 17, p.green) }
+    else { glyph("clock", x + 8, cy, 16, p.icon) }
+
+    person_avatar(s, mut f, item.name, if item.verified { item.sender.clone() } else { "" }, item.verified, x + 44, cy, 32)
+    let tx = x + 72
+    let width = publication_counts(f, item, tx, leave, enabled && !reveal && !item.error)
+    let title_w = width - 30
+    label(item.name, tx, cy - 10, title_w, 14, 560, if muted { p.secondary } else { p.ink })
+    label(item.sender, tx, cy + 10, width, 12, 430, p.muted)
+    if f.hover == action && Window.measure(item.sender, 12, 430) > width { hint(mut f, item.sender, tx, cy) }
+    if active || muted || (item.selected && selected == 1) {
+        let name_w = std.num.min(title_w, Window.measure(item.name, 14, 560) + 2)
+        sender_bell(mut f, mute, muted, item.sender, tx + name_w + 14, cy - 10)
+    }
+
+    if !enabled {
+        let title = if item.pending { "Sending…" } else if s.sample { "Simulated" } else { "Requested" }
+        right(title, leave.x, cy, leave.w, 12, 480, if item.pending { p.muted } else { p.green })
+    } else if reveal {
+        if scanning && signed {
+            right("Checking…", leave.x, cy, leave.w, 12, 440, p.muted)
+            return
+        }
+        let title = if !signed { "Open site" } else if item.error { "Try again" } else { "Unsubscribe" }
+        let target = if signed { Action.LeaveList(i) } else { Action.ListLink(i) }
+        button(mut f, leave, title, target)
+        if over && !focused && !item.selected && heat < 1000 {
+            tint(leave, 10, p.hover, tween(220, 0, heat))
+        }
+        if f.hover == target {
+            let host = https_host(item.endpoint) ?? ""
+            hint(mut f, if signed { "Unsubscribe via $host" } else { "Visit $host to manage this list" }, end - 55, cy)
+        }
+    } else if item.error {
+        right("Request failed", leave.x, cy, leave.w, 12, 480, p.red)
+    }
+}
+
+priv fn confirm_lists(s: App, mut f: Frame) needs { Window } {
+    let (count, _) = selection_counts(s.lists)
+    let rows = std.num.min(count.to_i64(), list_view_size(s))
+    let h = 199 + rows * 43
+    let r = rect((s.w - 430) / 2, (s.h - h) / 2, 430, h)
+    let p = f.p
+    let x = r.x + 22
+    let w = r.w - 44
+    let end = x + w
+    overlay(mut f, r)
+    tint(rect(0, 0, f.w, f.h), 14, 0x000000, if f.dark { 90 } else { 40 })
+    let native = floating(mut f, r, 16, true)
+    let name = if count == 1 { "1 list" } else { "$count lists" }
+    label("Unsubscribe from $name?", x, r.y + 31, w, 17, 610, p.ink)
+    label(if s.sample { "Sample account. These requests will be simulated." } else { "Each service receives its own unsubscribe request." },
+        x, r.y + 60, w, 13, 420, p.secondary)
+    label("Past messages stay in your mailbox.", x, r.y + 80, w, 13, 420, p.secondary)
+    let y = r.y + 103
+    let index: i64 = 0
+    for item in s.lists {
+        if !item.selected || !can_unsubscribe(item) { continue }
+        index += 1
+        if index <= s.menu_scroll || index > s.menu_scroll + rows { continue }
+        line(x, y, w, p.line)
+        label(item.name, x, y + 21, w / 2 - 7, 13, 530, p.ink)
+        right(https_host(item.endpoint) ?? "", x + w / 2, y + 21, w / 2, 12, 420, p.muted)
+        y += 43
+    }
+    line(x, y, w, p.line)
+    if count.to_i64() > rows {
+        label("${s.menu_scroll + 1}–${s.menu_scroll + rows} of $count · Scroll", x, y + 21, w, 12, 460, p.muted)
+    }
+    let by = r.y + h - 56
+    cancel_button(mut f, rect(end - 243, by, 96, 35), .Dismiss)
+    button(mut f, rect(end - 136, by, 136, 35), if s.sample { "Simulate" } else { "Unsubscribe" }, .ConfirmUnsubscribe)
+    finish_glass(native)
+}

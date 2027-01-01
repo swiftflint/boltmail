@@ -1,0 +1,1219 @@
+namespace boltmail
+
+priv fn prepare_layout(mut s: App) needs { Window } {
+    if s.popup == .Appointment { prepare_appointment(mut s) }
+    else if !s.appointment.id.is_empty() { s.appointment = AppointmentCard {} }
+    if (s.page == .Calendar || side_editor(s)) && (s.period is .Day | .Week) {
+        s.cal_scroll = std.num.clamp(s.cal_scroll, 0, grid_extent(s.h))
+    }
+    if s.page == .Mail && s.list_scroll > 0 { s.list_scroll = std.num.min(s.list_scroll, inbox_extent(s)) }
+    if s.popup == .Preview { prepare_file_text(mut s) }
+    if s.popup == .SnippetEditor {
+        wrap_text(mut s.form, 426, 142)
+    } else if s.popup == .Signature {
+        wrap_text(mut s.form, 386, 112)
+    } else if s.page == .Compose {
+        prepare_recipients(mut s)
+        prepare_topics(mut s)
+        prepare_reference(mut s)
+        if compose_stage(s) == .Body {
+            let width = writing_panel(s).w - 2 * writing_inset(s)
+            wrap_text(mut s.form, width, 0)
+            let height = compose_bounds(s).h
+            wrap_text(mut s.form, width, height)
+        }
+    } else if s.page == .Reader {
+        if s.current < s.store.mail.len() {
+            let width = reader_width(s)
+            let column = if thread_mode(s) { width - 48 } else { width }
+            if !layout_paper(mut s.form, mut s.reader, s.store.mail[s.current], column) {
+                layout_reader(mut s.form, mut s.reader.layout, s.store.mail[s.current], s.reader.reply, column)
+                place_images(mut s.reader, s.form.lines, s.store.mail[s.current], column)
+            }
+            prepare_brief(mut s, if s.conversation.expanded { column } else { width })
+        }
+    } else if s.page == .Edit {
+        prepare_event_preview(mut s)
+        let width = event_bounds(s).w
+        wrap_text(mut s.form, width, 0)
+        let height = event_bounds(s).h
+        wrap_text(mut s.form, width, height)
+    }
+}
+
+priv fn paint(mut s: App, mut frame: Frame, intermediate: bool) needs { Window, Platform } {
+    sync_key_host(mut s, mut frame)
+    let resized = frame.w != s.w || frame.h != s.h
+    let pointer = frame.hover
+    // Keyboard focus reveals the same actions as pointer hover, without
+    // leaving a synthetic pointer over a different control on the next page.
+    if frame.control != .None { frame.hover = frame.control }
+    begin_motion(mut frame.motion, s, frame.hover, Platform.millis(), resized)
+    sync_font_sample(s, mut frame)
+    let dark = is_dark(s)
+    let p = app_palette(s)
+    frame.p = p
+    frame.dark = dark
+    frame.w = s.w
+    frame.h = s.h
+    frame.side = frame.motion.panel.value.w
+    frame.hits.clear()
+    frame.photos.clear()
+    frame.text_spots.clear()
+    frame.text_extent = 0
+    frame.update_anchor = rect(0, 0, 0, 0)
+    frame.reference_view = rect(0, 0, 0, 0)
+    frame.reference_extent = 0
+    frame.text_scroll = rect(0, 0, 0, 0)
+    frame.modal_start = 0
+    frame.content_start = 0
+    frame.host_w = window_width(s)
+    frame.tooltip = ""
+    frame.extent = 0
+    frame.header_y = s.header_y
+    frame.material = Window.begin(if dark { 1 } else { 0 }, p.chrome, if s.prefs.opaque { 1 } else { 0 }, if intermediate { 1 } else { 0 }) == 1
+    if onboarding(s) { draw_welcome(s, mut frame) }
+    else if s.sheet.open && s.page == .Compose { sheet_workspace(mut s, mut frame, resized) }
+    else {
+        draw_workspace(mut s, mut frame)
+        if s.page == .Deliveries || shortcuts_open(s) { s.scroll = std.num.min(s.scroll, frame.extent) }
+        workspace_fade(frame)
+        if sync_sidebar(s) && frame.side >= 200 && s.popup != .SyncDetails {
+            let page = frame.p
+            frame.p = rail_palette(page)
+            draw_sync_card(s, mut frame)
+            frame.p = page
+        }
+        sheet_shade(frame)
+    }
+    if !onboarding(s) { draw_chat(mut s, mut frame) }
+    if s.popup != .None && s.chat.open && s.w < window_width(s) {
+        hit(mut frame, rect(s.w, 0, window_width(s) - s.w, s.h), .Dismiss)
+    }
+    draw_popup(s, mut frame)
+    if s.welcome != .Syncing {
+        draw_event_alert(s, mut frame)
+        draw_arrival(s, mut frame)
+        draw_notice(s, mut frame)
+    }
+    draw_update(s, mut frame)
+    if frame.control != .None { draw_control_focus(mut frame) }
+    if s.tip_display && (s.popup is .None | .Appointment) { frame.w = window_width(s); tooltip(s, mut frame); frame.w = s.w }
+    frame.hover = pointer
+    s.scroll_limit = frame.extent
+    frame.motion.switches.truncate(frame.motion.seen)
+    Window.end()
+}
+
+priv fn draw_workspace(mut s: App, mut frame: Frame) needs { Window } {
+    chrome(s, mut frame)
+    frame.content_start = frame.hits.len()
+    match s.page {
+        .Calendar => draw_calendar(s, mut frame),
+        .Deliveries => draw_deliveries(s, mut frame),
+        .Lists => draw_lists(s, mut frame),
+        .Review => draw_review(s, mut frame),
+        .Settings | .Help => draw_settings(s, mut frame),
+        .Reader => draw_reader(mut s, mut frame),
+        .Compose => draw_compose(s, mut frame),
+        .Edit => draw_event_edit(s, mut frame),
+        _ => draw_inbox(s, mut frame)
+    }
+}
+
+priv fn draw_popup(s: App, mut frame: Frame) needs { Window } {
+    match s.popup {
+        .BulkConfirm => {
+            let trash = s.picks.confirmation == .Trash
+            let count = s.picks.ids.len()
+            let title = if trash { "Move selection to trash?" } else { "Report selection as spam?" }
+            confirm_panel(mut frame, if trash { "trash" } else { "shield-alert" }, title,
+                "Selected messages  ·  $count", if s.sample { "This affects the sample account only." } else { "This change will sync to Gmail." },
+                if trash { "Move to trash" } else { "Mark as spam" }, .ConfirmBulk, true)
+        },
+        .Fonts => draw_font_picker(s, mut frame),
+        .Shortcut => draw_key_recorder(s, mut frame),
+        .Preview => draw_file_preview(s, mut frame),
+        .Provider => draw_model_form(s, mut frame),
+        .HistoryConsent => history_sheet(s, mut frame),
+        .MeetLink => draw_meet_link(s, mut frame),
+        .Find => draw_finder(s, mut frame),
+        .Order => draw_order(s, mut frame),
+        .Appointment => draw_appointment(s, mut frame),
+        .Schedule => draw_schedule(s, mut frame),
+        .Picker => draw_when_picker(s, mut frame),
+        .ConfirmLists => confirm_lists(s, mut frame),
+        .ConfirmCarrier => confirm_panel(mut frame, "truck", "Check with Shippo?",
+            "Share the carrier and tracking number for this order.", "Checks run every 10 minutes while Boltmail is open.", "Enable checks", .ConfirmLive, false),
+        .Pages => draw_page_jump(s, mut frame),
+        .SyncDetails => draw_sync_details(s, mut frame),
+        .Connect => { if !onboarding(s) { draw_connect(s, mut frame) } },
+        .GoogleClient => draw_google_client(s, mut frame),
+        .Signature => draw_signature(s, mut frame),
+        .SnippetEditor => draw_snippet_editor(s, mut frame),
+        .LabelEditor => draw_label_editor(s, mut frame),
+        .DeleteLabel => confirm_panel(mut frame, "tag", "Delete this label?", s.label_title,
+            "The messages will stay in your account.", if s.saving { "Deleting…" } else { "Delete label" }, .RemoveLabel, true),
+        .ResetLearning => confirm_panel(mut frame, "shield-alert", "Reset junk feedback?",
+            "Remove the examples you marked as spam or kept.", "Existing Gmail labels will stay where they are.", "Reset", .ConfirmReset, true),
+        .EnableAgent => confirm_panel(mut frame, "lock", "Allow local agents?",
+            "Agents can see mail headers, calendar titles and orders.",
+            if s.prefs.agent_auto_approve { "They can send mail, delete it permanently and edit events." }
+            else { "You approve changes in Review → Agents." }, "Allow access", .EnableAgent, false),
+        .AllowSpam => confirm_panel(mut frame, "shield-alert", "Filter high-confidence spam?",
+            "New mail needs a score of 90+ and safety checks.",
+            "Gmail deletes mail in Spam after 30 days.", "Enable", .AllowSpam, false),
+        .AllowEvents => confirm_panel(mut frame, "calendar", "Save private copies to Google?",
+            "Add missing invites addressed to you, without an RSVP.",
+            "Sync changes and cancellations on untouched copies.", "Enable sync", .AllowEvents, false),
+        .AllowPhotos => confirm_panel(mut frame, "user", "Look up public photos?",
+            "Gravatar gets a hash of each verified sender’s email.",
+            if s.photos.logo_key.is_empty() { "A hash can still identify a person." } else { "Logo.dev also gets missing company domains." },
+            "Allow lookups", .AllowPhotos, false),
+        .AllowLogos => confirm_panel(mut frame, "globe", "Look up company logos?",
+            "Favicon.im receives company domains from your mail.",
+            "These lookups omit addresses and message content.",
+            "Allow lookups", .AllowLogos, false),
+        .AllowFolders => confirm_panel(mut frame, "envelope", "Include Sent and Drafts?",
+            "Agents can see recipients and subjects in these folders.", "The separate message text permission still applies.", "Include folders", .AllowFolders, false),
+        .AllowText => confirm_panel(mut frame, "envelope", "Share message text?",
+            "Connected agents can read opened mail.", "Their providers may process that text off device.", "Allow text", .AllowText, false),
+        .ApproveMail => {
+            if proposal_index(s.agents.pending, s.agents.selected) is .Some(i) {
+                let item = s.agents.pending[i]
+                confirm_panel(mut frame, proposal_mark(item.kind), proposal_question(item), item.target, item.subject,
+                    "Apply change", .AcceptProposal, item.kind == "move_to_trash" || item.kind == "mark_spam")
+            }
+        },
+        .Reindex => confirm_panel(mut frame, "refresh", "Re-index this account?",
+            "Boltmail will download a fresh copy of your mail.",
+            "Gmail, drafts and queued sends stay unchanged.", "Re-index", .ConfirmReindex, false),
+        .SignOut => {
+            if s.accounts.book.items.len() > 1 {
+                let keep = can_keep_index(s)
+                confirm_panel(mut frame, "log-out", "Sign out of this account?", s.bound,
+                    if keep { "Keeps offline mail. Removes local drafts, queue and keys." }
+                    else { "Removes local data for this account only." }, "Sign out", .ConfirmLogout, !keep)
+            } else if can_keep_index(s) {
+                confirm_panel(mut frame, "log-out", "Sign out of Boltmail?",
+                    "Your encrypted mail stays here for your next sign-in.",
+                    "Local drafts, queued sends and saved keys are removed.", "Sign out", .ConfirmLogout, false)
+            } else {
+                confirm_panel(mut frame, "log-out", "Sign out on this device?",
+                    "Remove the saved login, cache, drafts and local queue.",
+                    "Mail and events in Google will stay there.", "Sign out", .ConfirmLogout, true)
+            }
+        },
+        .RemoveLocal => {
+            if s.sample && s.welcome == .Main && s.bound.is_empty() {
+                confirm_panel(mut frame, "trash", "Remove saved mail?",
+                    "Clear the encrypted mail of all signed-out accounts.",
+                    "Your next sign-in will build a new index.", "Remove mail", .ConfirmRemoveLocal, true)
+            } else {
+                confirm_panel(mut frame, "trash", "Sign out and remove local data?",
+                    if s.accounts.book.items.len() > 1 { s.bound.clone() } else { "Clear this account’s mail, drafts and queued sends." },
+                    "Mail and events in Google will stay there.", "Remove data", .ConfirmRemoveLocal, true)
+            }
+        },
+        .ReadAll => read_confirmation(s, mut frame),
+        .Cleanup => {
+            let ready = s.cleanup.step == .Ready
+            let name = folder_name(s.cleanup.folder)
+            let count = sync_number(s.cleanup.targets.len())
+            let title = if !ready { "Checking $name…" } else if !s.cleanup.only.is_empty() {
+                if find_mail(s.store.mail, s.cleanup.only) is .Some(row) {
+                    let subject = bounded(clean_line(s.store.mail[row].subject), 32)
+                    if subject.is_empty() { "Delete this saved draft?" } else { "Delete draft “$subject”?" }
+                } else { "Delete this saved draft?" }
+            }
+                else { "Delete $count from $name?" }
+            let note = if !ready { "You can cancel while Boltmail checks the folder." }
+                else if s.cleanup.folder == .Drafts { "Can’t be undone. Open drafts and queued sends stay." }
+                else { "Permanently delete these messages. This can’t be undone." }
+            confirm_panel(mut frame, "trash", title, if s.sample { "Demo inbox" } else { s.cleanup.owner.clone() },
+                note, "Delete", if ready { .ConfirmCleanup } else { .None }, true)
+        },
+        .ConfirmGuests => confirm_panel(mut frame, "user", "Notify guests?",
+            "Your calendar provider will notify guests.", "Review the guest list before continuing.", "Save and notify", .NotifyGuests, false),
+        .RemoveEvent => confirm_panel(mut frame, "trash", "Delete this event?",
+            if s.event < s.shown.len() { s.shown[s.event].title.clone() } else { "" },
+            if s.sample { "This removes it from the sample calendar." } else { "Your calendar provider may notify guests." }, "Delete", .ConfirmDelete, true),
+        .ConfirmImages => confirm_panel(mut frame, "file-image", "Load images for this message?",
+            "Image hosts may see your IP address and open time.", "Applies only while you’re reading this message.", "Load images", .LoadImages, false),
+        .ConfirmLink => confirm_panel(mut frame, "link", "Open external link?",
+            https_host(s.url) ?? "Unknown host", s.url, "Open link", .External, false),
+        .RecoveryFailed => confirm_panel(mut frame, "alert-circle", "Quit with unsaved drafts?",
+            "Draft recovery is unavailable on this device.", "Your unsaved changes may be lost.", "Quit anyway", .ConfirmDiscard, true),
+        .Discard => {
+            if s.pending_action is .CloseDraft(i) {
+                confirm_panel(mut frame, "trash", "Discard unsaved changes?", tab_title(s, i),
+                    "Cancel to keep working on this draft.", "Discard", .ConfirmDiscard, true)
+            } else {
+                confirm_panel(mut frame, "trash", "Discard changes?",
+                    if s.page == .Compose { "Use Save draft to keep this message." } else { "This edit has unsaved changes." },
+                    "Leaving now will discard your changes.", "Discard", .ConfirmDiscard, true)
+            }
+        },
+        _ => { if is_menu(s.popup) { draw_menu(s, mut frame) } }
+    }
+}
+
+priv fn leaving(action: Action) -> bool {
+    action is .ChatSource(_, _) | .ChatSettings | .ViewAlert | .OpenArrival(_) | .QuickFind | .Resume(_) | .UseAccount(_) | .Inbox | .Calendar | .DeliveryDay | .Deliveries | .Folder(_) | .New | .NewEvent | .Lists | .Review | .Settings |
+        .Help | .Back | .Discard | .PickLabel(_) | .NewLabel | .Search | .Connect | .SwitchAccount | .Logout | .CancelSend
+}
+
+priv fn activate(mut s: App, action: Action, input: Input) needs { Window, Platform, Network, std.sys.Fs } {
+    if action == .None || action == .Background { return }
+    if action is .CheckUpdates | .DownloadUpdate | .UpdateLater | .RestartUpdate {
+        if s.popup == .None && (input.kind == CLICK || input.kind == KEY) { update_action(mut s, action) }
+        return
+    }
+    if thread_mode(s) && (action is .ShowHistory | .ShowDetails | .ShowHighlights | .SentStatus |
+        .ShowImages | .ShowFiles | .FoldBlock(_) | .ToggleLayout) { release_position(mut s.conversation.flow) }
+    // A context click or the second half of a double-click is never consent.
+    if (action is .LeaveList(_) | .LeaveSelected | .MuteList(_) | .MuteSelected) && input.kind != CLICK { return }
+    if s.popup == .GoogleClient && !(action is .Close | .Drag | .Minimize | .Zoom) {
+        // Opening confirmation is harmless after a quick keyboard cancel.
+        // Never let a double click submit credentials or confirm removal.
+        if input.kind != RIGHT_CLICK && (input.kind != DOUBLE || action == .ClientForget) { client_action(mut s, action) }
+        return
+    }
+    if onboarding(s) && welcome_action(mut s, action) { return }
+    let choice: Action = if action != .CloseTab { action } else if s.popup != .None { .Dismiss } else { current_tab_close(s) }
+    if choice == .None { return }
+    if s.popup == .Cleanup && !(choice is .Dismiss | .ConfirmCleanup | .Close | .Drag | .Minimize | .Zoom) { return }
+    if choice == .ConfirmCleanup { if input.kind == CLICK { confirm_cleanup(mut s) }; return }
+    if s.popup == .ReadAll && !(choice is .Dismiss | .CloseTab | .IncludeArchive | .ConfirmAll | .Close | .Drag | .Minimize | .Zoom) { return }
+    if s.writer.pending && (choice is .Send | .Schedule) {
+        notice(mut s, "Review your draft before sending")
+        return
+    }
+    if !s.sync.draft_intent.is_empty() { s.sync.draft_intent = "" }
+    if choice is .OpenStatus(i) { if input.kind == RIGHT_CLICK { choice = .Open(i) } }
+    if choice is .OpenThread(i) && input.kind == RIGHT_CLICK { choice = .Open(i) }
+    if s.popup == .Provider && choice is .ClientGuide(client) { client_guide(mut s, client); return }
+    if s.popup == .Find && (choice is .Open(_) | .More(_) | .Order(_)) { dismiss(mut s) }
+    if s.popup == .Appointment && s.appointment.answering && choice == .Dismiss { choice = .EventReplies }
+    if s.popup == .Picker && choice == .Dismiss { close_when_picker(mut s); return }
+    if s.popup == .Connect && choice == .Dismiss { choice = .CancelLogin }
+    if !s.sample && s.sync.paused && (choice is .Send | .SaveDraft | .SaveEvent | .ConfirmDelete | .Rsvp(_) | .Change(_) | .QuickStar(_) | .Report(_) | .GroupLabel(_) | .Bulk(_) | .ConfirmBulk | .Undo | .ResultArchive | .ResultRead | .Label(_) | .ToggleTag(_) | .RemoveLabel | .SaveLabel) {
+        s.popup = .Connect
+        s.error = "Reconnect Google to make changes."
+        return
+    }
+    if s.popup == .Account && (choice is .AccountSearch | .ClearAccountSearch) {
+        account_search(mut s, choice == .ClearAccountSearch)
+        return
+    }
+    if is_menu(s.popup) && !(choice is .ToggleCal(_)) {
+        dismiss(mut s)
+    }
+    let confirmed_tab = choice == .ConfirmDiscard && s.popup == .Discard && s.pending_action is .CloseDraft(_)
+    if choice == .ConfirmDiscard {
+        if s.pending_action == .Close && s.popup == .RecoveryFailed {
+            s.running = false
+            return
+        }
+        choice = s.pending_action
+        s.pending_action = .None
+        if !confirmed_tab { s.form.dirty = false }
+        dismiss(mut s)
+    }
+    if s.saving {
+        if choice is .UseAccount(i) { choose_account(mut s, i); return }
+        if !(choice is .Close | .Drag | .Minimize | .Zoom | .ChatUndo(_) | .Account) { return }
+    }
+    if choice is .CloseDraft(i) {
+        close_draft_tab(mut s, i, confirmed_tab)
+        return
+    }
+    if choice is .CloseMail | .CloseCalendar {
+        let was = s.page
+        close_section(mut s, choice)
+        if s.page == .Calendar && was != .Calendar && !s.sample { ensure_events(mut s) }
+        return
+    }
+    if choice is .UseAccount(i) && i == s.accounts.book.current {
+        choose_account(mut s, i)
+        return
+    }
+    if s.page == .Compose && choice == .New { write_message(mut s, choice); return }
+    let from_draft = s.page == .Compose && (choice is .Settings | .Help | .ChatSettings)
+    if s.page == .Compose && leaving(choice) && !(choice is .Discard | .Back | .Connect | .SwitchAccount | .UseAccount(_) | .Logout | .Resume(_)) {
+        park_compose(mut s)
+        if choice == .QuickFind { s.mail_tab = true }
+    }
+    if (s.page is .Compose | .Edit) && !(s.page == .Compose && choice is .Resume(_) | .SwitchAccount | .UseAccount(_)) && (leaving(choice) || (choice == .Close && s.page == .Edit)) {
+        if s.form.dirty {
+            s.pending_action = choice
+            s.popup = .Discard
+            return
+        }
+        let back = choice == .Back || choice == .Discard
+        if s.page == .Compose { finish_compose(mut s) }
+        else { s.form = Form {}; s.original = .None; s.meet_request = ""; show_page(mut s, .Calendar) }
+        if back { return }
+    }
+    match choice {
+        .Close => {
+            if !save_recovery(mut s) {
+                s.pending_action = .Close
+                s.popup = .RecoveryFailed
+                return
+            }
+            s.running = false
+        },
+        .MarkAll | .ConfirmAll | .IncludeArchive => if input.kind != DOUBLE && input.kind != RIGHT_CLICK { read_all_action(mut s, choice) },
+        .SelectSet | .SelectTags | .PickMail(_) | .ChooseMail(_) | .GroupLabel(_) | .Bulk(_) | .ConfirmBulk =>
+            selection_action(mut s, choice, input),
+        .DraftAssist => request_reply(mut s),
+        .StopDraft => cancel_reply(mut s),
+        .ToggleChat | .ChatClose | .ChatFocus | .ChatResize | .ChatSend | .ChatStop | .ChatClear | .ChatSettings |
+        .ChatPerson(_, _) | .ChatCancel(_) | .ChatApprove(_) | .ChatReject(_) | .ChatEdit(_) | .ChatUndo(_) | .ChatSuggestion(_) | .ChatMore(_) | .ChatSource(_, _) | .ChatCopy(_) | .ChatRetry(_) | .ChatBottom => chat_action(mut s, choice, input),
+        .QuickFind => quick_find(mut s),
+        .SetFind(kind) => set_find_mode(mut s, kind),
+        .MakeTime(start) => make_time(mut s, start),
+        .SearchAll => search_all(mut s),
+        .ResultRead | .ResultReply | .ResultArchive => result_action(mut s, choice),
+        .Resume(i) => resume_compose(mut s, i),
+        .Haptics => { if std.os.macos() { let _ = Window.haptic(HAPTIC_TOGGLE) } },
+        .Zoom => Window.command(2),
+        .Minimize => Window.command(1),
+        .Drag => Window.command(if input.kind == DOUBLE { 2 } else { 3 }),
+        .Collapse => {
+            if s.page is .Calendar | .Edit {
+                if has_month_space(s) { s.prefs.calendar_collapsed = !s.prefs.calendar_collapsed }
+                else { menu_open(mut s, .Calendars, input) }
+            } else if s.page == .Compose { s.writing_sidebar = !s.writing_sidebar }
+            else { s.prefs.collapsed = !s.prefs.collapsed }
+        },
+        .Theme => s.prefs.appearance = if is_dark(s) { "light" } else { "dark" },
+        .RestoreTheme => s.prefs.appearance = "system",
+        .Density => s.prefs.detailed = !s.prefs.detailed,
+        .UseAccount(index) => choose_account(mut s, index),
+        .Connect | .SignIn | .ClientSetup | .AddWithClient | .SwitchAccount | .Logout | .ConfirmLogout | .RemoveLocal | .ConfirmRemoveLocal | .CancelLogin => auth_action(mut s, choice),
+        .Refresh => {
+            if s.seed.background && !s.seed.issue.is_empty() { retry_sync(mut s) }
+            else { refresh_account(mut s, true) }
+        },
+        .SyncDetails => { if sync_active(s) { s.popup = .SyncDetails } },
+        .SyncCompact => {
+            if sync_active(s) { s.seed.compact = !s.seed.compact }
+            if s.popup == .SyncDetails { dismiss(mut s) }
+        },
+        .RetryContacts => retry_contacts(mut s),
+        .SyncRetry => {
+            if showing_contacts(s) { retry_contacts(mut s) }
+            else if !s.seed.issue.is_empty() { retry_sync(mut s) }
+        },
+        .Reindex | .ConfirmReindex => reindex_action(mut s, choice),
+        .Pages => open_page_jump(mut s),
+        .GoPage => {
+            if jump_target(s.pager) is .Some(i) {
+                dismiss(mut s)
+                go_to_mail_page(mut s, i)
+            }
+        },
+        .MailPage(index) => { dismiss(mut s); go_to_mail_page(mut s, index) },
+        .PreviousMailPage => {
+            let at = s.pager.current.index
+            if at > 0 { go_to_mail_page(mut s, at - 1) }
+        },
+        .NextMailPage => {
+            let at = s.pager.current.index
+            go_to_mail_page(mut s, at + 1)
+        },
+        .ShowTabs | .Filters | .Account | .Calendars | .CalendarViews | .View | .BrowseLabels => menu_open(mut s, choice, input),
+        .Folder(folder) => set_folder(mut s, folder),
+        // The first horizontal tab is the current mailbox, including a search,
+        // its scroll position and pagination. The sidebar selects a fresh folder.
+        .Inbox => show_page(mut s, .Mail),
+        .Calendar => open_calendar(mut s),
+        .Deliveries => show_page(mut s, .Deliveries),
+        .ContactPhotos | .PublicPhotos | .AllowPhotos | .CompanyIcons | .AllowLogos => photo_setting(mut s, choice),
+        .MailAlerts | .MailPreviews => {
+            if choice == .MailAlerts { s.prefs.mail_alerts = !s.prefs.mail_alerts }
+            else { s.prefs.mail_previews = !s.prefs.mail_previews }
+            s.arrivals = Arrivals {}
+            s.sync.added.clear()
+            note_change(mut s)
+        },
+        .MailPosition(i) => {
+            if i < POSITIONS.len() {
+                s.prefs.mail_position = i
+                note_change(mut s)
+                preview_arrival(mut s)
+            }
+        },
+        .PreviewArrival => preview_arrival(mut s),
+        .OpenArrival(token) => open_arrival(mut s, token),
+        .DismissArrival => {
+            if s.arrivals.banners.is_empty() { s.arrivals.preview_end = 0 }
+            else { dismiss_arrival(mut s.arrivals) }
+        },
+        .ViewAlert | .DeferAlert | .DismissAlert => take_alert(mut s, choice),
+        .DesktopAlerts => {
+            if s.sample { notice(mut s, "Connect Google to enable desktop notifications") }
+            else if s.prefs.desktop_alerts { s.prefs.desktop_alerts = false; note_change(mut s) }
+            else if s.prefs.event_alerts && Window.alert(0) == 1 {
+                s.prefs.desktop_alerts = true
+                note_change(mut s)
+            } else { notice(mut s, "Desktop notifications are unavailable on this system") }
+        },
+        .ChooseFont(_) | .SelectFont(_) | .FontSearch | .ClearFontSearch => font_action(mut s, choice),
+        .ShortcutSearch | .ShortcutClear | .ShortcutFilter | .RecordKey(_) | .ClearKey(_) | .RestoreKey(_) |
+        .ReplaceKey | .ResetKeys | .ConfirmKeys => shortcut_action(mut s, choice),
+        .Settings | .Help | .Preference(_) | .Appearance(_) | .Design(_) | .Accent(_) | .EventAlerts | .Transparency | .InteractionSounds | .ReduceMotion | .Cache | .AutoOrders | .AutoEvents | .CopyEvents | .AllowEvents |
+        .RemoteImages | .JunkFilter | .SpamRouting | .AllowSpam | .ResetLearning | .ConfirmReset | .ResetRule(_) | .SplitInbox | .EditSignature | .SaveSignature |
+        .ClearHistory | .StopTracking | .CleanText => settings_action(mut s, choice),
+        .ToggleTracking | .SentStatus | .OpenStatus(_) => receipt_action(mut s, choice),
+        .LabelHistory | .ApproveHistory | .UseModel(_) | .ChooseProgram | .ChooseModel | .SelectModel(_) | .RevealKey | .GetKey | .TestModel | .ForgetModel | .ConfirmRemoveKey => model_action(mut s, choice),
+        .Register(_) | .ClientGuide(_) | .ToggleMcp | .EnableAgent | .ToggleAgentActions | .ShareText | .AllowText | .ShareFolders | .AllowFolders | .CopyAgentKey | .Approve(_) | .Reject(_) |
+        .AcceptProposal => agent_action(mut s, choice),
+        .Review | .ReviewTab(_) | .Snooze | .SnoozeUntil(_) | .Wake(_) | .ViewLater(_) |
+        .Trust(_) | .Report(_) | .Answer(_) | .LocateEvent(_) | .CopyOtp(_) | .FinishPromise(_) => review_action(mut s, choice),
+        .Snippets | .UseSnippet(_) | .KeepSnippet | .NewSnippet | .EditSnippet(_) | .SaveSnippet | .DropSnippet(_) => snippet_action(mut s, choice, input),
+        .Remind | .RemindIn(_) | .OpenReminder(_) | .Nudge(_) | .DropReminder(_) => reminder_action(mut s, choice, input),
+        .NextSplit(back) => next_split(mut s, back),
+        .WaitDays(_) | .OpenWaiting(_) | .FollowUp(_) | .DismissWaiting(_) | .DraftReplies | .StopReplies | .OpenReply(_) | .DropReply(_) => followup_action(mut s, choice),
+        .Lists | .PlanView(_) | .SubscriptionPage(_) | .ViewPlan(_) | .ManagePlan(_) | .SelectList(_) | .AllLists | .ListLink(_) |
+        .Unsubscribe | .ConfirmUnsubscribe | .LeaveList(_) | .LeaveSelected | .MuteList(_) | .MuteSelected => list_action(mut s, choice),
+        .Back => {
+            if s.page is .Settings | .Help { leave_settings(mut s) }
+            else if s.page == .Reader {
+                let page = s.reader_return
+                show_page(mut s, page)
+                s.form = Form {}
+            } else if s.page != .Mail || s.folder != .Inbox || s.focus != .All || s.unread {
+                set_folder(mut s, .Inbox)
+                request_folder(mut s)
+            }
+        },
+        .Order(i) => {
+            s.order = i
+            s.menu_x = input.x
+            s.menu_y = input.y
+            s.popup = .Order
+            s.expanded = false
+            s.track_detail = false
+            s.item_scroll = 0
+        },
+        .Event(i) | .ResizeEvent(i, _) => open_appointment(mut s,i,input.x,input.y),
+        .EventGuests | .EventNotes | .EventReplies | .OpenEventFile(_) | .InvitationFile(_) | .EventLocation => change_appointment(mut s, choice),
+        .AwaitingOrders => { s.awaiting_open = !s.awaiting_open },
+        .ShowItems => { s.expanded = !s.expanded; s.item_scroll = 0 },
+        .CopyTracking => {
+            if s.order < s.store.orders.len() {
+                let item = s.store.orders[s.order]
+                Window.copy(if item.tracking.is_empty() { item.number.clone() } else { item.tracking.clone() })
+            }
+        },
+        .Track | .OrderLink | .Original | .Live | .ConfirmLive | .CheckCarrier | .DeliveryDay | .MarkDelivered => order_action(mut s, choice),
+        .PickWhen(i) => open_when_picker(mut s, i),
+        .MoveMonth(step) => move_picker_month(mut s.picker, step),
+        .ChooseWhen(value) => {
+            apply_when_picker(mut s, value)
+            if !s.sample && s.page == .Calendar { ensure_events(mut s) }
+        },
+        .MiniMonth(step) => browse_month(mut s, step),
+        .MiniDay(day) => select_mini_day(mut s, day),
+        .Period(p) => { s.period = p; navigate_calendar(mut s) },
+        .Previous | .Next => {
+            s.day = shift_day(s.day, s.period, if action == .Next { 1 } else { -1 })
+            navigate_calendar(mut s)
+        },
+        .Jump(day) => { s.day = day; s.period = .Day; navigate_calendar(mut s) },
+        .Today => { s.reveal_day = .None; s.mini.offset = 0; s.day = day_of(s.now); s.cal_scroll = std.num.clamp(time_of(s.now) - 180, 0, 900); rebuild_calendar(mut s) },
+        .ToggleMeet => toggle_meet(mut s),
+        .CopyMeet => copy_meet(mut s),
+        .EnterMeet => edit_link(mut s),
+        .UseMeet => use_link(mut s),
+        .ClearMeet => {
+            if s.page == .Edit && !s.saving && !s.editing.conference {
+                s.editing.meet = ""
+                s.meet_request = ""
+                s.form.dirty = true
+            }
+        },
+        .OpenMeet | .Join => {
+            let url = event_room(s)
+            if !url.is_empty() { join_room(mut s, url) }
+        },
+        .RemoveGuest(_) | .ToggleCal(_) | .AddCalendar | .Invitation | .SourceMail | .HideMailEvent | .RestoreMailEvent | .SaveMailEvent | .NewSlot(_) | .NewEvent | .FromMail | .EditEvent | .AllDay |
+        .Repeat | .Reminder | .SelectCalendar | .SetRepeat(_) | .SetReminder(_) | .SetCalendar(_) |
+        .SaveEvent | .NotifyGuests | .DeleteEvent | .ConfirmDelete | .Rsvp(_) | .EventWeb => calendar_action(mut s, choice, input),
+        .Dismiss | .CloseAppointment => dismiss(mut s),
+        _ => mail_action(mut s, choice, input)
+    }
+    if from_draft { s.settings_origin = .Compose }
+    if choice is .Collapse | .Theme | .RestoreTheme | .Density | .ToggleCal(_) { note_change(mut s) }
+    if !s.sample {
+        match choice {
+            .Folder(_) | .Focus(_) | .Clear | .ToggleUnread => request_folder(mut s),
+            .Search => { if !s.searching { request_folder(mut s) } },
+            .Deliveries => { if s.prefs.auto_orders { supplemental_mail(mut s, true) } },
+            .Calendar | .DeliveryDay | .Today | .MiniDay(_) | .Jump(_) | .Period(_) | .Next | .Previous | .ToggleCal(_) => ensure_events(mut s),
+            _ => {}
+        }
+    }
+}
+
+priv fn until_next_action(s: App) -> i64 needs { Platform } {
+    if s.scan.active { return 1 }
+    let deferred = s.index_budget.resume > 0
+    let resume = if deferred { std.num.max(1, s.index_budget.resume - Platform.millis()) } else { std.i64.MAX }
+    if s.sync.continue_cache || !deferred && (s.seed.bulk.window.left > 0 || contact_cache_pending(s)) { return 1 }
+    let wake = if s.page is .Calendar | .Edit | .Review { s.seconds + 60 - s.seconds % 60 } else { s.seconds + (DAY - time_of(s.now)) * 60 }
+    let contacts_due = contact_retry_time(s)
+    if s.welcome == .Syncing {
+        wake = if s.seed.wake > 0 { s.seed.wake } else { s.seconds + 300 }
+        if contacts_due > 0 { wake = std.num.min(wake, contacts_due) }
+        let wait = std.num.max(0, wake - s.seconds) * 1000
+        if show_index_clock(s) { wait = std.num.min(wait, index_clock_wait(s, Platform.millis())) }
+        return std.num.min(wait, resume)
+    }
+    if contacts_due > 0 { wake = std.num.min(wake, contacts_due) }
+    if thread_work(s) || watching_waiting(s) { return 1 }
+    if s.replies.active && s.ai.running.is_none() && !s.ai.cancelled {
+        if s.replies.scan.active { return 1 }
+        wake = std.num.min(wake, if s.replies.loading.is_empty() { s.seconds + 1 } else { s.replies.wait_until })
+    }
+    if !deferred && scanning_recipients(s) { return 4 }
+    if (!deferred && threading_cache(s)) || (s.library.pending && indexed_folder(s) && !s.library.broken) {
+        return std.num.min(12, resume)
+    }
+    if s.chat.lookup is .Some(search) {
+        if waiting_for_people(s, search.people) { wake = std.num.min(wake, search.people.wait_until) }
+        else if waiting_for_thread(s, search) { wake = std.num.min(wake, search.wait_until) }
+        else if !search.people.query.is_empty() && search.people.header < search.people.count || search.cursor < search.size || s.ai.running.is_none() && !s.ai.cancelled { return 1 }
+    }
+    if s.writer.pending && s.ai.running.is_none() && !s.ai.cancelled { wake = std.num.min(wake, s.writer.wait_until) }
+    wake = delivery_wake(s, wake)
+    if s.seed.wake > 0 { wake = std.num.min(wake, s.seed.wake) }
+    if s.sync.offline_at > 0 && offline_enabled(s) && s.sync.active.is_none() {
+        wake = std.num.min(wake, s.sync.offline_at)
+    }
+    if s.arrivals.preview_end > 0 { wake = std.num.min(wake, s.arrivals.preview_end) }
+    if s.arrivals.expires > 0 { wake = std.num.min(wake, s.arrivals.expires) }
+    if s.alerts.next > 0 { wake = std.num.min(wake, s.alerts.next) }
+    if session_wait(s.chat) is .Some(expiry) { wake = std.num.min(wake, expiry) }
+    if pending_review(s.chat) is .Some(expiry) { wake = std.num.min(wake, expiry) }
+    if !s.agents.pending.is_empty() { wake = std.num.min(wake, s.agents.pending[0].expires) }
+    if !s.prefs.later.is_empty() { wake = std.num.min(wake, s.prefs.later[0].until) }
+    if s.toast_end > s.seconds { wake = std.num.min(wake, s.toast_end) }
+    if s.copied_until > s.seconds { wake = std.num.min(wake, s.copied_until) }
+    if s.code_due > s.seconds { wake = std.num.min(wake, s.code_due) }
+    if s.receipts.next > s.seconds && relay_available(s) && s.receipts.check.is_none() {
+        wake = std.num.min(wake, s.receipts.next)
+    }
+    if s.oauth.reveal_until > s.seconds { wake = std.num.min(wake, s.oauth.reveal_until) }
+    if s.ai.reveal_until > s.seconds { wake = std.num.min(wake, s.ai.reveal_until) }
+    if s.clear_copy > s.seconds { wake = std.num.min(wake, s.clear_copy) }
+    if s.recovery_due != 0 { wake = std.num.min(wake, s.recovery_due) }
+    if waiting_for_labels(s) {
+        if s.ai.retry > s.seconds { wake = std.num.min(wake, s.ai.retry) }
+        else { return 3 }
+    } else if !s.ai.queue.is_empty() && s.ai.retry > s.seconds { wake = std.num.min(wake, s.ai.retry) }
+    if s.sync.next_cache != 0 { wake = std.num.min(wake, s.sync.next_cache) }
+    if s.sync.next_sync != 0 && (!s.sync.paused || s.sync.retries > 0) { wake = std.num.min(wake, s.sync.next_sync) }
+    if s.sync.invite_due != 0 && !s.sync.paused { wake = std.num.min(wake, s.sync.invite_due) }
+    if s.sync.meet_due != 0 && !s.sync.paused { wake = std.num.min(wake, s.sync.meet_due) }
+    if s.sync.next_calendar != 0 && !s.sync.paused { wake = std.num.min(wake, s.sync.next_calendar) }
+    if s.sync.archive.next > 0 && s.sync.verified && !s.sync.paused { wake = std.num.min(wake, s.sync.archive.next) }
+    if s.sync.next_carrier != 0 && !s.sync.paused { wake = std.num.min(wake, s.sync.next_carrier) }
+    wake = listener_deadline(s, push_deadline(s, wake))
+    let ms = std.num.max(0, (wake - s.seconds) * 1000 - s.fraction)
+    // A paint can take time without updating the application clock.
+    let elapsed = if s.queue.is_empty() { 0i64 } else { std.num.max(0, Platform.wall_ms() - s.seconds * 1000 - s.fraction) }
+    for item in s.queue {
+        if item.held { continue }
+        let left = send_left(s, item)
+        let ticking = item.immediate && item.id == s.undo_send && s.foreground && s.popup == .None
+        let tick = if ticking && left > 0 { (left - 1) % 1000 + 1 } else { left }
+        ms = std.num.min(ms, std.num.max(0, tick - elapsed))
+    }
+    if show_index_clock(s) { ms = std.num.min(ms, index_clock_wait(s, Platform.millis())) }
+    if reading_lists(s) { ms = std.num.min(ms, 8) }
+    if scanning_photos(s) { ms = std.num.min(ms, std.num.max(10, s.library.photo_scan.next - Platform.millis())) }
+    if repairing(s) { ms = std.num.min(ms, std.num.max(1, s.ai.next_scan - Platform.millis())) }
+    if s.sync.search_due > 0 { ms = std.num.min(ms, std.num.max(0, s.sync.search_due - Platform.millis())) }
+    std.num.min(ms, resume)
+}
+
+priv fn update_time(mut s: App) -> bool needs { Platform, Window } {
+    let wall = Platform.wall_ms()
+    let seconds = wall / 1000
+    let before = countdown(s)
+    let old = s.seconds
+    s.fraction = wall % 1000
+    s.seconds = seconds
+    let changed = before != countdown(s) || s.toast_end > old && s.toast_end <= seconds
+    if importing(s) && advance_index_time(mut s, Platform.millis()) && index_clock_visible(s) { changed = true }
+    for q in s.queue { if !q.held && send_left(s, q) <= 0 { changed = true; break } }
+    if old == seconds && !changed { return false }
+    if !s.agents.pending.is_empty() && s.agents.pending[0].expires <= seconds { changed = true }
+    if !s.prefs.later.is_empty() && s.prefs.later[0].until <= seconds { changed = true }
+    let minute = seconds / 60 != s.now - s.offset
+    if minute {
+        s.offset = Platform.offset(seconds)
+        let zone = device_zone()
+        if zone != s.zone && !zone.is_empty() {
+            s.zone = move zone
+            reset_archive(mut s, seconds)
+            s.sync.archive.first = 0
+            s.sync.archive.last = 0
+            if s.sync.verified { request_events(mut s) }
+        }
+    }
+    let old_time = s.now
+    let old_day = day_of(s.now)
+    s.now = seconds / 60 + s.offset
+    if minute && delivery_changed(s.store.orders, old_time, s.now) {
+        changed = true
+        if s.popup == .Find && s.finder.kind == .Orders { find_local(mut s, true) }
+    }
+    if day_of(s.now) != old_day { index_sections(mut s); changed = true }
+    if s.oauth.reveal_until > 0 && seconds >= s.oauth.reveal_until { s.oauth.reveal_until = 0; changed = true }
+    if s.ai.reveal_until > 0 && seconds >= s.ai.reveal_until { s.ai.reveal_until = 0; changed = true }
+    if s.clear_copy > 0 && seconds >= s.clear_copy { Window.expire_copy(); s.clear_copy = 0 }
+    if s.copied_until > 0 && seconds >= s.copied_until {
+        s.copied_id = ""
+        s.copied_until = 0
+        changed = true
+    }
+    if s.code_due != 0 && seconds >= s.code_due { next_code_change(mut s); changed = true }
+    if s.welcome == .Syncing { return changed }
+    if s.recovery_due != 0 && s.recovery_due <= seconds {
+        if !save_recovery(mut s) { notice(mut s, "Couldn’t save draft recovery"); changed = true }
+    }
+    expire_snoozes(mut s)
+    if minute && check_reminders(mut s) { changed = true }
+    expire_proposals(mut s)
+    if expire_review(mut s) { changed = true }
+    release_outbox(mut s)
+    if minute && s.page == .Review { prepare_review(mut s) }
+    changed || minute && (s.page is .Calendar | .Edit | .Review)
+}
+
+priv fn next_jobs(mut s: App, input: Input) -> bool needs { Platform, Window, Network, std.sys.Fs } {
+    begin_index_turn(mut s.index_budget)
+    let redraw = media_step(mut s)
+    if preview_step(mut s) { redraw = true }
+    if scan_step(mut s) { redraw = true }
+    if waiting_step(mut s) { redraw = true }
+    if s.demo_only { return chat_step(mut s) || redraw }
+    if standby_step(mut s) { redraw = true }
+    if s.sync.search_due > 0 && Platform.millis() >= s.sync.search_due {
+        s.sync.search_due = 0
+        if s.searching && s.page == .Mail { request_folder(mut s); redraw = true }
+    }
+    wake_import(mut s)
+    if !s.sample && s.welcome != .Syncing {
+        if s.sync.next_sync > 0 && s.seconds >= s.sync.next_sync && (!s.sync.paused || s.sync.retries > 0) {
+            refresh_account(mut s, false)
+        }
+        if s.sync.invite_due > 0 && s.seconds >= s.sync.invite_due && !s.sync.paused { scan_new_attachments(mut s) }
+        if s.sync.meet_due > 0 && s.seconds >= s.sync.meet_due && !s.sync.paused { check_meet(mut s) }
+        if s.sync.next_calendar > 0 && s.seconds >= s.sync.next_calendar && !s.sync.paused { request_events(mut s) }
+        if s.sync.next_carrier > 0 && s.seconds >= s.sync.next_carrier && !s.sync.paused { check_carriers(mut s) }
+        if s.sync.next_cache > 0 && s.seconds >= s.sync.next_cache {
+            let toast = s.toast_end
+            save_account(mut s)
+            if toast != s.toast_end { redraw = true }
+        }
+    }
+    if push_step(mut s) { redraw = true }
+    if listener_step(mut s) { redraw = true }
+    if photo_step(mut s) { redraw = true }
+    if contact_step(mut s) { redraw = true }
+    if s.popup == .SyncDetails && !sync_active(s) { dismiss(mut s); redraw = true }
+    if !s.sample && !s.photos.directory_ready && !contact_cache_pending(s) && s.photos.pending.is_empty() && s.photos.active.is_none() && s.sync.verified {
+        apply_photo_misses(mut s)
+        s.photos.directory_ready = true
+        if s.prefs.public_photos || company_icons_enabled(s) { redraw = true }
+    }
+    if calendar_cache_step(mut s) { redraw = true }
+    if network_step(mut s) {
+        redraw = true
+        // A message may have just arrived from the local cache or Gmail.
+        let _ = media_step(mut s)
+        let _ = preview_step(mut s)
+        if s.media.awaiting && s.sync.active.is_none() { let _ = network_step(mut s) }
+    }
+    // The profile or exact header can have just completed. Start the
+    // resulting fetch now, without waiting for a second user event.
+    if resume_arrival(mut s) {
+        redraw = true
+        if s.sync.active.is_none() { let _ = network_step(mut s) }
+    }
+    if s.sync.waiting_login && s.sync.active.is_none() && !s.sync.cancelled {
+        s.sync.waiting_login = false
+        if s.popup == .Connect && s.sync.reauthorizing { begin_login(mut s) }
+        redraw = true
+    }
+    if bulk_step(mut s) {
+        redraw = true
+        // The last IMAP range queues a normal Gmail list to catch
+        // changes, hidden folders and missing IDs.
+        if s.sync.active.is_none() { let _ = network_step(mut s) }
+    }
+    // A system click can be the last event to wake an idle window. Resolve
+    // it before account switching and before looking up the reader summary,
+    // just as for an inbox click. Leave modal edits and saves uninterrupted.
+    if s.arrivals.clicked > 0 && !s.saving && !onboarding(s) && s.grid.mode == .Idle &&
+        (s.popup == .None || is_menu(s.popup)) {
+        let token = std.mem.replace(mut s.arrivals.clicked, 0)
+        if known_arrival(s, token) {
+            activate(mut s, .OpenArrival(token), input)
+            if s.accounts.target.is_none() && s.sync.active.is_none() { let _ = network_step(mut s) }
+            redraw = true
+        }
+    }
+    if thread_headers(mut s) { redraw = true }
+    if model_step(mut s) { redraw = true }
+    if threading_cache(s) && index_ready(mut s.index_budget) && thread_cache_step(mut s) { redraw = true }
+    if s.welcome != .Syncing && local_mail(s) && !s.library.broken && (!flush_headers(mut s) || !read_local_page(mut s)) {
+        if !s.seed.background { s.welcome = .Syncing }
+        import_storage_error(mut s)
+        redraw = true
+    }
+    if scanning_recipients(s) && index_ready(mut s.index_budget) && scan_recipients(mut s) { redraw = true }
+    if receipt_step(mut s) { redraw = true }
+    if lists_step(mut s) { redraw = true }
+    if input.kind == WAKE && !redraw && scanning_photos(s) && Platform.millis() >= s.library.photo_scan.next {
+        scan_photo_headers(mut s)
+    }
+    if !s.photos.pending.is_empty() { start_photo(mut s) }
+    else if s.photos.changed && s.photos.active.is_none() && photo_disk(s) &&
+        (s.photos.unsaved == 0 || s.photos.unsaved >= 16 || !scanning_photos(s)) {
+        let _ = save_photo_index(mut s)
+    }
+    redraw
+}
+
+priv fn run_app(move initial: App) needs { Window, Platform, Network, std.sys.Fs } {
+    let s = move initial
+    let owner = 0u64
+    let frame = Frame { p: app_palette(s), dark: is_dark(s), w: s.w, h: s.h, side: sidebar(s) }
+    frame.motion.reduced = Window.reduce_motion() == 1
+    let input = Input {}
+    let bytes: Vec<u8> = Vec.filled(65536, 0)
+    let work = AccountWrites {}
+    let drop_serial = 0i64
+    let desktop_alerts = false
+    let previews = s.prefs.mail_previews
+    // A restored profile is already queued. Start it before the very first
+    // window wait, even if the host never sends an initial activation event.
+    if !s.sample { let _ = network_step(mut s) }
+    begin_updates(mut s)
+    while s.running {
+        let wait = if s.agents.search.is_some() && s.welcome != .Syncing { 1i64 } else { standby_wait(s, until_next_action(s)) }
+        if s.sync.request_wake > 0 && !s.sync.paused && s.sync.active.is_none() {
+            wait = std.num.min(wait, std.num.max(0, s.sync.request_wake - s.seconds) * 1000)
+        }
+        wait = write_wait(s, work, wait)
+        if s.tip_at > 0 && !s.tip_display { wait = std.num.min(wait, std.num.max(0, s.tip_at - Platform.millis())) }
+        let deadline = frame.motion.clock.next
+        let delay = if deadline == 0 { wait } else { std.num.max(0, deadline - Platform.millis()) }
+        let timeout = std.num.min(wait, delay)
+        if std.os.macos() || std.os.windows() {
+            // Keep the C entry point reachable from the executable root.
+            if false { let _ = live_reflow(0, 0, 0, 0, 0) }
+            let scene = LiveScene { app: move s, frame: move frame }
+            if owner == 0 { owner = std.hot.box_new<LiveScene>(move scene) }
+            else { std.hot.box_put<LiveScene>(owner, move scene) }
+            Window.next(mut input, mut bytes, timeout, owner)
+            let resumed = std.hot.box_take<LiveScene>(owner)
+            s = move resumed.app
+            frame = move resumed.frame
+        } else { Window.next(mut input, mut bytes, timeout, 0) }
+        // A timer expiry is distinct from a network or agent wake. Repaint
+        // intermediate positions without polling providers or wrapping text.
+        if input.kind == TIMEOUT && delay < wait && Platform.now() == s.seconds {
+            paint(mut s, mut frame, true)
+            continue
+        }
+        if input.kind == TIMEOUT { input.kind = WAKE }
+        let redraw = update_time(mut s)
+        if input.kind == WAKE && deadline > 0 && Platform.millis() >= deadline { redraw = true }
+        let mailbox = s.accounts.serial
+        let arrival = s.alert_serial
+        let prior_notice = s.toast_end
+        let previous_slot = s.accounts.book.current
+        let connected = account_total(s)
+        let previous_welcome = welcome_screen(s)
+        let previous_page = s.page
+        let previous_popup = s.popup
+        let previous_tabs = s.tabs.len()
+        let previous_mail = s.mail_tab
+        let previous_calendar = s.calendar_tab
+        if input.kind == WHEEL && input.mods & SHIFT != 0 && can_swipe_account(s) && over_account_sidebar(s,input) {
+            input.kind = HORIZONTAL
+            input.key = 4
+        }
+        if input.kind == RESIZE || input.kind == ACTIVATION || input.kind == KEY || input.kind == QUIT ||
+            input.kind == RIGHT_CLICK || input.kind == WHEEL { frame.swipe = AccountSwipe {} }
+        if input.kind == CLICK || input.kind == DOUBLE || input.kind == RIGHT_CLICK || input.kind == WHEEL || input.kind == HORIZONTAL ||
+            input.kind == RESIZE || input.kind == ACTIVATION { frame.control = .None }
+        if input.kind != MOVE && input.kind != WAKE && input.kind != RELEASE { clear_tip(mut s, 0) }
+        let cancel_grid = s.grid.mode != .Idle && (input.kind == RESIZE || input.kind == QUIT ||
+            input.kind == RIGHT_CLICK || input.kind == ACTIVATION && input.key == 0 || input.kind == KEY)
+        if s.conversation.flow.index.held && (input.kind == CLICK || input.kind == KEY ||
+            input.kind == RESIZE || input.kind == RIGHT_CLICK || input.kind == ACTIVATION || input.kind == WHEEL) {
+            s.conversation.flow.index.held = false
+        }
+        if cancel_grid { s.grid = GridDrag {}; frame.hover = .None; Window.cursor(0) }
+        match input.kind {
+            1 => size_workspace(mut s, input),
+            2 | 3 | 11 => {
+                let action = target(frame, input.x, input.y)
+                if !in_chat(s, input) { s.chat.focus = false }
+                // A double-click on a sign-in or policy link should open one browser tab.
+                if onboarding(s) && input.kind == DOUBLE && (action is .OpenBrowser | .PrivacyPolicy | .TermsOfService) { continue }
+                if input.kind == CLICK { s.welcome_focus = .None; press_feedback(mut frame.motion, action, Platform.millis()) }
+                if start_account_drag(s, mut frame.swipe, input, action) {
+                    frame.hover = action
+                } else if action is .PeekPart(_) && (input.kind == CLICK || input.kind == DOUBLE) {
+                    hold_index(mut s)
+                    frame.hover = action
+                } else if action is .ChatText(i) {
+                    s.chat.focus = true
+                    s.selecting = true
+                    text_position(mut s.chat.entry, frame, 0, i, input)
+                } else if press_grid(mut s, action, input) {
+                    if s.grid.mode == .Move { Window.cursor(3) }
+                    else if s.grid.mode != .Draw { Window.cursor(4) }
+                    frame.hover = .None
+                } else if action is .Quote(i) { jump_to_quote(mut s, i, frame.reader_y, frame.extent) }
+                else if action is .EditText(_, _) | .Field(_) { text_click(mut s, frame, action, input) }
+                else if input.kind != RIGHT_CLICK || (action is .Open(_) | .OpenThread(_) | .OpenStatus(_) | .More(_) | .Dismiss) {
+                    user_action(mut s, action, input)
+                }
+            },
+            4 => {
+                let hover = target(frame, input.x, input.y)
+                if frame.swipe.dragging {
+                    if input.mods & BUTTON == 0 { frame.swipe = AccountSwipe {} }
+                    else { frame.swipe.travel = frame.swipe.x-input.x }
+                    clear_tip(mut s,0)
+                    frame.hover = .None
+                    Window.cursor(3)
+                } else if s.chat.dragging && input.mods & BUTTON != 0 {
+                    s.chat.width = window_width(s) - input.x + s.chat.grab
+                    s.chat.width = panel_width(s)
+                    fit_workspace(mut s)
+                } else if s.selecting && s.chat.focus && input.mods & BUTTON != 0 && hover is .ChatText(i) {
+                    text_position(mut s.chat.entry, frame, 0, i, input)
+                } else if s.grid.mode != .Idle {
+                    let moved = follow_grid(mut s, input.x, input.y)
+                    if moved && s.grid.inside && s.grid.moved { haptic(s, HAPTIC_ALIGN) }
+                    if !moved && !redraw { continue }
+                } else if s.selecting && input.mods & BUTTON != 0 && hover is .EditText(_, _) {
+                    text_click(mut s, frame, hover, input)
+                } else if hover == frame.hover { continue }
+                if is_menu(s.popup) { s.menu_choice = -1 }
+                clear_tip(mut s, Platform.millis())
+                if s.grid.mode == .Idle && !s.chat.dragging && !frame.swipe.dragging {
+                    frame.hover = hover
+                    Window.cursor(if hover is .None | .Drag | .Background | .EventHint(_) { 0 } else if hover is .Field(_) | .EditText(_, _) | .ChatText(_) { 2 } else if hover == .ChatResize { 5 }
+                        else if hover is .ResizeEvent(_, _) { 4 } else { 1 })
+                }
+            },
+            21 => {
+                let picked = swipe_account(s, mut frame.swipe, input, Platform.millis())
+                if picked == .None { continue }
+                frame.hover = .None
+                user_action(mut s, picked, input)
+            },
+            5 => {
+                if onboarding(s) && s.popup != .Account { continue }
+                if !scroll_by(mut s, frame, input) { continue }
+                if s.popup is .Fonts | .Account { frame.hover = .None }
+                if s.grid.mode != .Idle { let _ = follow_grid(mut s, input.x, input.y) }
+            },
+            6 | 7 => {
+                let insert = std.text.from_utf8_slice(bytes[0..input.length.to_u64()]) ?? ""
+                let edited = edit_length(s)
+                let selected = s.selected
+                let key_action = if onboarding(s) && !(s.popup is .SignOut | .RemoveLocal | .Account | .GoogleClient) && input.kind == KEY && input.key == 9 {
+                    welcome_tab(mut s, frame, input.mods & SHIFT != 0)
+                    Action.None
+                } else if cancel_grid && input.key == 27 { Action.None } else { control_input(mut s, mut frame, mut input, insert) }
+                if input.kind == CLICK || key_action == .Refresh { press_feedback(mut frame.motion, key_action, Platform.millis()) }
+                if input.kind == KEY && s.popup == .None && (key_action is .More(_) | .Tags | .Move | .Snooze | .Filters | .View | .BrowseLabels | .Calendars | .ShowTabs) {
+                    let anchor = control_target(frame, key_action) ?? rect(frame.side + 120, if s.page == .Reader { 92 } else { frame.selected_y + 20 }, 0, 0)
+                    input.x = anchor.x + anchor.w / 2
+                    input.y = anchor.y + anchor.h
+                    s.menu_x = input.x
+                    s.menu_y = input.y
+                }
+                if key_action == .None { sound(s, direct_key_cue(s, edited, selected, input)) }
+                user_action(mut s, key_action, input)
+            },
+            15 | 16 => {
+                if s.popup == .GoogleClient && (s.oauth.page is .Credentials | .Guide) && s.oauth.drop_id != 0 && input.key == s.oauth.drop_id {
+                    frame.hover = .None
+                    s.oauth.dropping = input.kind == DROP_HOVER && input.delta != 0
+                    if input.kind == DROP_FILES {
+                        let path = std.text.from_utf8_slice(bytes[0..input.length.to_u64()]) ?? ""
+                        if input.delta != 1 || path.is_empty() { s.error = "Drop one Google desktop JSON file." }
+                        else { import_desktop_file(mut s, path) }
+                    }
+                } else {
+                    if !can_attach_files(s) || s.aid.drop_id == 0 || input.key != s.aid.drop_id { continue }
+                    frame.hover = .None
+                    s.aid.dropping = input.kind == DROP_HOVER && input.delta != 0
+                    if input.kind == DROP_FILES {
+                        let paths = std.text.from_utf8_slice(bytes[0..input.length.to_u64()]) ?? ""
+                        let attached = s.draft.attachments.len()
+                        drop_files(mut s, paths, input.delta)
+                        if s.draft.attachments.len() > attached { haptic(s, HAPTIC_CONFIRM); sound(s, CUE_ATTACH) }
+                        else if !s.error.is_empty() { sound(s, CUE_ERROR) }
+                    }
+                }
+            },
+            8 => activate(mut s, .Close, input),
+            9 => { if reveal_tip(mut s, Platform.millis()) { redraw = true } },
+            10 => {
+                if s.chat.dragging { s.chat.dragging = false; frame.hover = .None; Window.cursor(0) }
+                s.selecting = false
+                if frame.swipe.dragging {
+                    let under = target(frame,input.x,input.y)
+                    let picked = end_account_drag(s,mut frame.swipe,input,under)
+                    frame.hover = .None
+                    Window.cursor(0)
+                    if picked != .None {
+                        input.kind = CLICK
+                        user_action(mut s,picked,input)
+                    }
+                } else if s.conversation.flow.index.held {
+                    let picked = release_index(mut s, target(frame, input.x, input.y))
+                    frame.hover = .None
+                    if picked != .None {
+                        input.kind = CLICK
+                        user_action(mut s, picked, input)
+                    }
+                } else {
+                    if s.grid.mode == .Idle { continue }
+                    release_grid(mut s, input)
+                    sound(s, CUE_SELECT)
+                    frame.hover = .None
+                    Window.cursor(0)
+                }
+            },
+            12 => { s.system_dark = Window.dark() == 1; frame.motion.reduced = Window.reduce_motion() == 1 },
+            13 => { set_foreground(mut s, input.key == 1); if !s.foreground { s.selecting = false; s.chat.dragging = false; s.ai.reveal_until = 0; s.oauth.reveal_until = 0 } },
+            17 => {
+                if !desktop_alerts || !known_arrival(s, input.key) { continue }
+                s.arrivals.clicked = input.key
+                Window.command(5)
+            },
+            18 => {
+                if desktop_alerts && known_arrival(s, input.key) {
+                    queue_banner(mut s.arrivals, input.key)
+                }
+            },
+            19 => { if desktop_alerts { s.arrivals.blocked = input.key == 0 } },
+            20 => {
+                if s.popup != .Shortcut || s.keys.reset || s.keys.candidate.key != 0 { continue }
+                s.keys.held = input.mods & (CTRL | SHIFT | ALT)
+                s.keys.revision += 1
+            },
+            _ => continue
+        }
+        if s.running {
+            let waiting = s.sync.login.is_some()
+            if write_step(mut s, mut work) { redraw = true }
+            if next_jobs(mut s, input) { redraw = true }
+            if standby_index_step(mut s, mut work) { redraw = true }
+            if switch_step(mut s, mut work) {
+                // A new mailbox can enqueue its first profile or import after
+                // the worker pass above. Launch it before waiting for input.
+                if mailbox != s.accounts.serial { let _ = next_jobs(mut s, input) }
+                redraw = true
+            }
+            if mailbox != s.accounts.serial {
+                if !s.sample && s.bound != "locked" { haptic(s, HAPTIC_LEVEL); sound(s, CUE_ACCOUNT) }
+                frame.motion = account_motion(s, previous_slot, Platform.millis(), Window.reduce_motion() == 1)
+                frame.hover = .None
+                frame.control = .None
+                frame.photos.clear()
+                frame.captions.clear()
+                frame.hits.clear()
+                Window.cursor(0)
+                redraw = true
+            }
+            // Only a matching browser callback can advance to token exchange.
+            if waiting && s.sync.validating && s.sync.login.is_none() { Window.command(5) }
+            let reminder = s.alerts.expires
+            if s.welcome != .Syncing && wake_alerts(mut s) {
+                if s.alerts.expires > 0 && s.alerts.expires != reminder &&
+                    (s.foreground || s.alerts.notify && !std.os.macos()) { sound(s, CUE_EVENT) }
+                redraw = true
+            }
+            let enabled = !s.sample && (s.prefs.mail_alerts || s.accounts.background.other_alerts) && (desktop_alerts || s.sync.verified && !onboarding(s))
+            if desktop_alerts && (!enabled || previews != s.prefs.mail_previews || account_total(s) < connected) {
+                let _ = Window.mail_enable(0)
+                desktop_alerts = false
+            }
+            if enabled && !desktop_alerts {
+                desktop_alerts = true
+                previews = s.prefs.mail_previews
+                s.arrivals.blocked = Window.mail_enable(1) == 0
+            }
+            hold_arrival(mut s, if frame.control != .None { frame.control } else { frame.hover })
+            if wake_arrivals(mut s) { redraw = true }
+            // One cue per accepted batch, including inactive accounts. On
+            // macOS Notification Center owns the sound for background mail.
+            if s.alert_serial > arrival && (s.foreground || !std.os.macos() && !s.arrivals.blocked) {
+                sound(s, CUE_INBOX)
+            }
+            else if input.kind == WAKE && s.foreground && s.sound_event == 0 &&
+                prior_notice != s.toast_end && s.toast_end > s.seconds && !onboarding(s) {
+                sound(s, CUE_NOTIFY)
+            }
+            flush_sound(mut s)
+            if s.alerts.notify {
+                s.alerts.notify = false
+                let _ = Window.alert(1)
+            }
+            if input.kind == WAKE && registration_step(mut s) { redraw = true }
+            if s.welcome != .Syncing && (input.kind == WAKE || s.agents.listening != s.prefs.mcp) {
+                if agent_step(mut s) { redraw = true }
+            }
+            if input.kind == WAKE && s.typefaces.loading && receive_fonts(mut s) { redraw = true }
+            if input.kind == WAKE && update_step(mut s, work) {
+                if !s.running { break }
+                redraw = true
+            }
+            if input.kind == WAKE && !redraw { continue }
+            if previous_welcome != welcome_screen(s) { s.welcome_focus = .None }
+            if previous_page != s.page || previous_popup != s.popup || previous_welcome != welcome_screen(s) ||
+                previous_tabs != s.tabs.len() { frame.control = .None }
+            if frame.hover != .None && (input.kind == RESIZE || input.kind == KEY || input.kind == TEXT ||
+                previous_welcome != welcome_screen(s) || previous_page != s.page || previous_popup != s.popup || previous_tabs != s.tabs.len() ||
+                previous_mail != s.mail_tab || previous_calendar != s.calendar_tab) {
+                frame.hover = .None
+                Window.cursor(0)
+            }
+            if previous_page != s.page || s.popup != .None { s.chat.focus = false }
+            if s.popup == .Account { load_account_faces(mut s) }
+            fit_workspace(mut s)
+            if frame.fonts.ui != s.prefs.ui_font || frame.fonts.catalog != s.typefaces.refresh_at { frame.captions.clear() }
+            sync_fonts(mut s, mut frame.fonts)
+            prepare_layout(mut s)
+            if s.popup == .GoogleClient && (s.oauth.page is .Credentials | .Guide) {
+                if s.oauth.drop_id == 0 { drop_serial += 1; s.oauth.drop_id = drop_serial }
+            } else if previous_popup == .GoogleClient {
+                s.oauth.drop_id = 0
+                s.oauth.dropping = false
+                Window.drop_zone(0, 0, 0, 0, 0)
+            }
+            if can_attach_files(s) {
+                if s.aid.drop_id == 0 { drop_serial += 1; s.aid.drop_id = drop_serial }
+            } else if previous_page == .Compose || s.page == .Compose {
+                s.aid.dropping = false
+                s.aid.drop_id = 0
+                Window.drop_zone(0, 0, 0, 0, 0)
+            }
+            paint(mut s, mut frame, false)
+            // Closing a quotation from the keyboard or removing a message
+            // during sync can make a previously valid position unreachable.
+            if s.page == .Reader && s.scroll > frame.extent {
+                s.scroll = frame.extent
+                paint(mut s, mut frame, false)
+            }
+            if !frame.photos.is_empty() {
+                if resolve_portraits(mut s, frame.photos) { paint(mut s, mut frame, false) }
+                start_photo(mut s)
+            }
+            if frame.tooltip.is_empty() || !(s.popup is .None | .Appointment) || s.selecting || s.grid.mode != .Idle || s.chat.dragging || !s.foreground {
+                if s.tip_display || s.tip_at > 0 { clear_tip(mut s, 0) }
+            } else if input.kind == MOVE || input.kind == KEY && frame.control != .None {
+                arm_tip(mut s, frame.motion.clock.now)
+            }
+        }
+    }
+    Window.sound(0)
+    Window.expire_copy()
+    close_writes(s, work)
+    if s.agents.listening { let _ = Platform.agent_enable(0) }
+    cancel_push(mut s)
+    cancel_photos(mut s)
+    stop_preview(mut s, false)
+    halt_model(mut s.ai)
+    if s.receipts.check.is_some() { Network.receipt_cancel() }
+    Network.close_programs()
+    clear_media(mut s)
+    let _ = Platform.portrait_put(-1, "")
+    if s.accounts.background.active != .Idle { Network.standby_cancel() }
+    if s.sync.active.is_some() { Network.cancel() }
+    if s.sample || s.sync.session_only { let _ = retire_parts(mut s, true) }
+    if !s.demo_only && !s.sample { save_account(mut s) }
+    if !s.sync.storage.is_empty() { let _ = Platform.unlock("") }
+    if owner != 0 {
+        std.hot.box_put<LiveScene>(owner, LiveScene { app: move s, frame: move frame })
+        std.hot.box_drop<LiveScene>(owner)
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, Window, Platform, Network, WireIO } {
+        // Root the C callback invoked on a native network worker.
+        if false { let _ = provider_worker(0, "", "", "", "", "") }
+        let args = std.os.args()
+        if args.contains("--version") {
+            if Platform.write_line(APP_VERSION) == 0 { return 1 }
+            return 0
+        }
+        if args.contains("--font-licenses") {
+            let notices: Vec<u8> = Vec.filled(16384, 0)
+            let n = Window.font_notices(mut notices)
+            notices.truncate(n)
+            if n == 0 || Platform.write_line(std.Vec.into_str(move notices) ?? "") == 0 { return 1 }
+            return 0
+        }
+        if args.contains("--mcp") {
+            let tag = ""
+            for arg in args {
+                if arg.starts_with("--registration=") {
+                    let pair = arg.split_once("=") ?? return 1
+                    if pair.after.len() != 22 || !valid_id(pair.after) { return 1 }
+                    tag = pair.after.clone()
+                }
+            }
+            if args.contains("--pi-registration") {
+                if !tag.is_empty() { return 1 }
+                tag = std.sys.Env.var_non_empty("BOLTMAIL_PI_REGISTRATION") ?? return 1
+                if tag.len() != 43 || !valid_id(tag) { return 1 }
+            }
+            return run_rpc(args.contains("--demo"), tag)
+        }
+        if !args.contains("--demo") && Platform.update_boot(APP_VERSION) == 1 { return 0 }
+        if Window.open(1140, 740) == 0 { std.sys.Stdio.eprintln("Boltmail needs a desktop display."); return 1 }
+        let wall = Platform.wall_ms()
+        let seconds = wall / 1000
+        let offset = Platform.offset(seconds)
+        let now = seconds / 60 + offset
+        let s = App { demo_only: args.contains("--demo"), now, seconds, fraction: wall % 1000, offset, day: day_of(now), zone: device_zone(),
+            system_dark: Window.dark() == 1 }
+        if !s.demo_only {
+            s.interaction_sounds = read_slot(INTERACTION_SOUNDS) == "on"
+        }
+        Window.sound(if s.interaction_sounds { -1 } else { 0 })
+        open_account(mut s, args.contains("--full-inbox"))
+        if !s.demo_only { s.cal_scroll = std.num.clamp(time_of(now) - 180, 0, 900) }
+        if args.contains("--dark") { s.prefs.appearance = "dark" }
+        if args.contains("--light") { s.prefs.appearance = "light" }
+        if args.contains("--detailed") { s.prefs.detailed = true }
+        if args.contains("--compact") { s.prefs.collapsed = true }
+        rebuild_mail(mut s)
+        rebuild_calendar(mut s)
+        if !onboarding(s) && args.contains("--calendar") && s.page != .Compose && s.popup == .None { show_page(mut s, .Calendar) }
+        run_app(move s)
+        Window.close()
+        if !args.contains("--demo") { Platform.update_finish() }
+        0
+    }
+}

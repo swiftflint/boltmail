@@ -1,0 +1,112 @@
+namespace boltmail
+
+priv const PART_LINE: i64 = 24
+
+priv fn inline_label(row: InlineMail, offline: bool) -> str {
+    if row.unsafe_body { return "Check the sender before opening this message" }
+    if row.failed { return "Couldn’t load message · Open to retry" }
+    if !row.ready { return if offline { "Connect to load this message" } else { "Loading message…" } }
+    if row.file.is_empty() && row.text.is_empty() { return "View original email" }
+    ""
+}
+
+// Inline copies use the same mail font and margins as the selected letter.
+// Only the selected letter owns interactive HTML, images and file actions.
+priv fn measure_inline(mut b: InlineMail, width: i64, offline: bool) needs { Window } {
+    let key = if !b.ready && offline { -width } else { width }
+    if b.measure == key { return }
+    b.measure = key
+    b.more = b.truncated
+    b.lines.clear()
+    let max = std.num.max(48, width - 2)
+    let weight = mail_weight(400)
+    if !inline_label(b, offline).is_empty() {
+        b.body_height = PART_LINE
+        return
+    }
+    let h = 0i64
+    let start = 0u64
+    let text = b.text
+    while start < text.len() && text.byte(start) <= 32 { start += 1 }
+    let last = text.len()
+    while last > start && text.byte(last - 1) <= 32 { last -= 1 }
+    while start < last {
+        if b.lines.len() >= 128 { b.more = true; break }
+        let limit = text.floor_char_boundary(std.num.min(last, start + 320))
+        let lf = text[start..limit].find("\n") ?? limit - start
+        let stop = start + lf
+        let end = fit_offset(text, TextLine { start, end: stop }, max, 16, weight)
+        if end < stop {
+            let split = end
+            while split > start && text.byte(split - 1) > 32 { split -= 1 }
+            if split > start { end = split }
+            else if end > start { end = std.text.prev_grapheme(text, std.text.next_grapheme(text, end)) }
+            if end == start { end = std.text.next_grapheme(text, start) }
+        }
+        let right = end
+        while right > start && text.byte(right - 1) <= 32 { right -= 1 }
+        if right > start {
+            h += PART_LINE
+            b.lines.push(TextLine { start, end: right })
+        } else if !b.lines.is_empty() && b.lines[b.lines.len() - 1].start != b.lines[b.lines.len() - 1].end {
+            b.lines.push(TextLine { start, end: start })
+            h += 9
+        }
+        start = end
+        while start < last && text.byte(start) == 32 { start += 1 }
+        if start < last && text.byte(start) == 10 { start += 1 }
+    }
+    if !b.file.is_empty() { h += 30 }
+    if b.more || b.quoted { h += 26 }
+    b.body_height = std.num.max(PART_LINE, h)
+}
+
+priv fn fill_sections(mut s: App, width: i64) -> bool needs { Window } {
+    let changed = false
+    for i in s.conversation.flow.first..s.conversation.flow.end {
+        if i == s.conversation.current || !s.conversation.flow.rows[i].open { continue }
+        if !s.conversation.flow.rows[i].ready && s.conversation.flow.rows[i].measure == 0 {
+            let at = find_mail(s.store.mail, s.conversation.parts[i].id)
+            if at is .Some(k) && s.store.mail[k].loaded && can_read_part(s.store.mail[k]) &&
+                s.store.mail[k].thread == s.conversation.parts[i].thread {
+                inline_letter(mut s.conversation.flow.rows[i], s.store.mail[k])
+            }
+        }
+        let prior = s.conversation.flow.rows[i].body_height
+        measure_inline(mut s.conversation.flow.rows[i], width, s.sync.paused)
+        if prior != s.conversation.flow.rows[i].body_height { changed = true }
+    }
+    changed
+}
+
+priv fn prepare_sections(mut s: App, width: i64, height: i64, lead: i64, progress: i64) needs { Window } {
+    let anchor = section_anchor(s.conversation.flow, s.scroll)
+    let active = s.conversation.current
+    if s.conversation.flow.selected != s.conversation.parts[active].id { s.conversation.flow.active_extra = 0 }
+    sync_sections(mut s.conversation)
+    if width != s.conversation.flow.width {
+        for row in mut s.conversation.flow.rows { row.measure = 0 }
+        s.conversation.flow.width = width
+    }
+    s.conversation.flow.height = std.num.max(1, height)
+    let measured = std.num.max(24, s.reader.layout.height) + s.conversation.flow.active_extra
+    if s.conversation.flow.resized || s.conversation.flow.lead != lead ||
+        s.conversation.flow.rows[active].body_height != measured || !s.conversation.flow.folding.is_empty() {
+        s.conversation.flow.rows[active].body_height = measured
+        s.conversation.flow.lead = lead
+        place_sections(mut s.conversation.flow, progress)
+    }
+    s.scroll = thread_offset(s.conversation, anchor, s.scroll)
+    for _ in 0..2 {
+        let _ = section_window(mut s.conversation.flow, s.scroll)
+        if !fill_sections(mut s, width) { break }
+        place_sections(mut s.conversation.flow, progress)
+        s.scroll = thread_offset(s.conversation, anchor, s.scroll)
+    }
+    if s.conversation.pending.is_empty() {
+        s.conversation.flow.pin = ""
+        if progress == 1000 { s.conversation.flow.folding = "" }
+    }
+    let (first, end) = section_window(mut s.conversation.flow, s.scroll)
+    request_sibling(mut s, first, end)
+}

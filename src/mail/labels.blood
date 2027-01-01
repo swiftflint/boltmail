@@ -1,0 +1,155 @@
+namespace boltmail
+
+priv fn label_index(labels: Vec<Label>, id: str) -> Option<u64> {
+    for i in 0..labels.len() { if labels[i].id == id { return .Some(i) } }
+    .None
+}
+
+priv fn open_label(mut s: App, index: u64) {
+    if index >= s.store.labels.len() { return }
+    let item = s.store.labels[index].clone()
+    set_folder(mut s, .Labelled)
+    s.label_view = item.id
+    s.library.sorted = false
+    s.label_title = item.name
+    let key = s.label_view.clone()
+    request_tone(mut s, key)
+    filter_mail(mut s)
+    request_folder(mut s)
+}
+
+// Tagging keeps the original Gmail location. Moving also removes INBOX.
+priv fn tag_message(mut s: App, i: u64, id: str, remove: bool) {
+    if external_client(s.sync.client) || i >= s.store.mail.len() || !valid_id(id) { return }
+    let mail = s.store.mail[i].id.clone()
+    let flags = s.store.mail[i].flags
+    if flags.draft || flags.scheduled || flags.spam || flags.trash || s.store.mail[i].labels.contains(id) != remove { return }
+    let req = if remove {
+        Request { url: "$GMAIL/messages/${encode(mail)}/modify", method: "POST",
+            body: "{\"removeLabelIds\":[${quote(id)}]}" }
+    } else { label_request(mail, id, false) }
+    if remove { s.store.mail[i].labels.retain { v => v != id } }
+    else { s.store.mail[i].labels.push(id.clone()) }
+    enqueue(mut s, Job { task: .Label, request: req, id: mail, aux: id.clone(), before: flags, after: flags,
+        removing_label: remove })
+    if local_mail(s) && i < s.insights.len() {
+        sync_ref(mut s.library, s.store.mail[i], s.insights[i].group, s.unread)
+    }
+    filter_mail(mut s)
+    note_change(mut s)
+}
+
+priv fn toggle_tag(mut s: App, index: u64) {
+    let mail = s.current
+    tag_one(mut s, mail, index)
+}
+
+priv fn tag_one(mut s: App, i: u64, index: u64) {
+    if external_client(s.sync.client) || i >= s.store.mail.len() || index >= s.store.labels.len() { return }
+    let flags = s.store.mail[i].flags
+    if flags.draft || flags.scheduled || flags.spam || flags.trash { return }
+    let item = s.store.labels[index].clone()
+    let remove = s.store.mail[i].labels.contains(item.id)
+    tag_message(mut s, i, item.id, remove)
+    notice(mut s, if remove { "Removed ${item.name}" } else { "Added ${item.name}" })
+    s.undo_change = .Archive
+    s.undo_id = s.store.mail[i].id.clone()
+    s.undo_flags = flags
+    s.undo_label = item.id
+    s.undo_add_label = remove
+}
+
+priv fn label_editor(mut s: App, create: bool) {
+    if external_client(s.sync.client) || !create && s.label_view.is_empty() { return }
+    s.label_edit = if create { "" } else { s.label_view.clone() }
+    let value = if create { s.tags.query.trim() } else { s.label_title.clone() }
+    s.tags = TagPicker {}
+    s.label_form = Form { fields: [value] }
+    focus_field(mut s.label_form, 0, true)
+    s.popup = .LabelEditor
+    s.error = ""
+}
+
+priv fn write_label(mut s: App, remove: bool) {
+    if external_client(s.sync.client) || s.saving || (remove && s.popup != .DeleteLabel) || (!remove && s.popup != .LabelEditor) { return }
+    let id = s.label_edit.clone()
+    if (remove || !id.is_empty()) && (!valid_id(id) || label_index(s.store.labels, id).is_none()) {
+        dismiss(mut s)
+        notice(mut s, "This label has changed")
+        return
+    }
+    let name = ""
+    if !remove {
+        name = s.label_form.fields[0].trim()
+        if name.is_empty() || name.len() > 200 || name != clean_line(name) ||
+            name.starts_with("/") || name.ends_with("/") || name.contains("//") {
+            s.error = "Use a short name with no empty folder names."
+            return
+        }
+        for item in s.store.labels {
+            if item.id != id && item.name.eq_ignore_ascii_case(name) { s.error = "This name is already in use."; return }
+        }
+    }
+    let url = if id.is_empty() { "$GMAIL/labels" } else { "$GMAIL/labels/${encode(id)}" }
+    let method = if remove { "DELETE" } else if id.is_empty() { "POST" } else { "PATCH" }
+    let body = if remove { "" } else { label_body(name, s.tags.tone) }
+    let job = Job { task: if remove { Task.DeleteLabel } else { Task.SaveLabel }, id: id.clone(), aux: name,
+        ids: s.tags.ids.clone(), intent: if s.tags.many { .SelectTags } else { .None },
+        request: Request { url, method, body } }
+    if s.sample {
+        s.revision += 1
+        let key = if id.is_empty() { "tag${s.revision}" } else { id }
+        finish_label(mut s, job, std.json.Cursor.new("{\"id\":${quote(key)}}"))
+    } else {
+        s.saving = true
+        enqueue(mut s, move job)
+    }
+}
+
+priv fn finish_label(mut s: App, job: Job, root: std.json.Cursor) {
+    s.saving = false
+    let picked = s.tags.tone
+    s.tags = TagPicker {}
+    dismiss(mut s)
+    s.label_edit = ""
+    s.label_form = Form {}
+    if job.task == .DeleteLabel {
+        s.store.labels.retain { item => item.id != job.id }
+        for i in 0..s.library.entries.len() {
+            if indexed_label(s.library, i, job.id) {
+                let item = expand_ref(s.library, i)
+                item.labels.retain { id => id != job.id }
+                store_ref(mut s.library, i, move item)
+                index_changed(mut s.library, i)
+            }
+        }
+        for m in mut s.store.mail { m.labels.retain { id => id != job.id } }
+        set_folder(mut s, .Inbox)
+        request_folder(mut s)
+        notice(mut s, "Label removed. Messages are still in Gmail.")
+    } else {
+        let id = field(root, "id")
+        if !valid_id(id) || (!job.id.is_empty() && job.id != id) {
+            if !s.sample { get_labels(mut s) }
+            notice(mut s, "Refreshing labels…")
+            return
+        }
+        let name = field(root, "name")
+        if name.is_empty() { name = job.aux.clone() }
+        let tone = label_color(root)
+        if tone == 0 { tone = picked }
+        if tone == 0 {
+            if label_index(s.store.labels, id) is .Some(i) { tone = s.store.labels[i].tone }
+        }
+        if picked != 0 && !s.sync.colored.contains(id) { s.sync.colored.push(id.clone()) }
+        s.store.labels.retain { item => item.id != id }
+        s.store.labels.push(Label { id: id.clone(), name: clean_line(name), tone })
+        s.store.labels.sort_by { a, b => a.name.cmp(b.name) }
+        let at = label_index(s.store.labels, id) ?? return
+        if job.ids.is_empty() {
+            open_label(mut s, at)
+            notice(mut s, if job.id.is_empty() { "Label created" } else { "Label updated" })
+        } else { apply_created_tag(mut s, job, at) }
+    }
+    note_change(mut s)
+}

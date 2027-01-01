@@ -1,0 +1,174 @@
+namespace boltmail
+
+// Source ranges, never generated text. An excerpt is selectable in context
+// and is discarded as soon as the reader moves to a different message.
+priv struct Reader {
+    simplified: bool = false, reply: ReplyText = ReplyText {},
+    meet: str = "", layout: ReadingLayout = ReadingLayout {},
+    quotes: Vec<TextLine> = [], collapsed: bool = false, hide_files: bool = false,
+    brief: Brief = Brief {}, revision: u64 = 0, summary: str = "", author: str = "", brief_anchor: i64 = -1,
+    checked_brief: bool = false, saved_brief: bool = false, waiting_brief: bool = false,
+    preview: TextLine = TextLine { start: 0, end: 0 },
+    details: bool = false, receipts: bool = false, media_id: u64 = 0, remote: bool = false,
+    images: Vec<ImageSize> = []
+}
+
+priv struct Candidate { score: i64 = 0, span: TextLine = TextLine { start: 0, end: 0 } }
+
+priv fn sentence_score(text: str, first: bool) -> i64 {
+    if text.len() < 15 || text.len() > 320 || text.starts_with(">") { return 0 }
+    let lower = text.ascii_lower_str()
+    if review_noise(lower) || lower.contains("https://") || lower.contains("http://") || lower.contains("unsubscribe") ||
+        lower.contains("view in browser") || lower.contains("confidentiality notice") ||
+        lower.contains("sent from my") || auth_hint(lower).is_some() { return 0 }
+    let score = if first { 3i64 } else { 1i64 }
+    if lower.ends_with("?") { score += 12 }
+    for cue in ["please ", "could you ", "can you ", "let me know", "we need ", "you need ", "your feedback",
+        "bring ", "confirm ", "send me ", "reply by", "i need ", "action required"] {
+        if lower.contains(cue) { score += 7; break }
+    }
+    for cue in ["deadline", "due ", "tomorrow", "today", " by ", "before ", "next week",
+        "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday", "scheduled", "approved"] {
+        if lower.contains(cue) { score += 6; break }
+    }
+    score
+}
+
+priv fn excerpts(text: str) -> Vec<TextLine> { ranked_excerpts(text, []) }
+
+priv fn ranked_excerpts(text: str, spans: Vec<MailSpan>) -> Vec<TextLine> {
+    let cursor = 0u64
+    let best = Candidate {}
+    let second = Candidate {}
+    let at: u64 = 0
+    let limit = text.floor_char_boundary(std.num.min(text.len(), 12288u64))
+    while at < limit {
+        while at < limit && text.byte(at) <= 32 { at += 1 }
+        if at >= limit { break }
+        while cursor < spans.len() && spans[cursor].end <= at { cursor += 1 }
+        if cursor < spans.len() && spans[cursor].start <= at &&
+            spans[cursor].style & (BLOCK_TEXT | TITLE_TEXT | SUMMARY_TEXT | LIST_MARK | QUOTED_TEXT) != 0 {
+            at = spans[cursor].end
+            continue
+        }
+        let start = at
+        while at < limit {
+            let b = text.byte(at)
+            if b == 10 || b == 13 { break }
+            at += 1
+            if (b == 46 || b == 63 || b == 33) && (at == limit || text.byte(at) <= 32) { break }
+        }
+        let end = at
+        while end > start && text.byte(end - 1) <= 32 { end -= 1 }
+        if end <= start || end == limit && limit < text.len() { continue }
+        let part = text[start..end]
+        if part == "--" || part.starts_with("-----Original Message") || part.starts_with("---------- Forwarded") ||
+            part.starts_with("On ") && part.ends_with("wrote:") { break }
+        if part == "Inline Comments" || text_match(part, "commented on this pull request") ||
+            part.starts_with("Ask CodeRabbit") || part.starts_with("Prompt to fix") { continue }
+        let score = sentence_score(part, best.score == 0)
+        if score == 0 || part == text[best.span.start..best.span.end] { continue }
+        let candidate = Candidate { score, span: TextLine { start, end } }
+        if score > best.score { second = best; best = candidate }
+        else if score > second.score { second = candidate }
+    }
+    if best.score == 0 || best.score <= 3 && text.len() < 650 { return [] }
+    if second.score <= 3 { return [best.span] }
+    if second.span.start < best.span.start { [second.span, best.span] } else { [best.span, second.span] }
+}
+
+// Reader setup also handles quote folding and meeting links. Keep those
+// independent of who supplies the highlights, including during a slow request.
+priv fn reader_metadata(m: Mail) -> Reader {
+    let link = if m.loaded { mail_room(m) } else { "" }
+    if !local_brief_allowed(m) { return Reader { meet: link } }
+    let reply = reply_slice(m)
+    Reader { meet: link, reply, simplified: folded_reply(reply) && !m.paper.is_empty() }
+}
+
+priv fn local_brief_allowed(m: Mail) -> bool {
+    m.loaded && can_read_part(m) && !m.auth_failed && !m.misleading_link &&
+        m.order.is_empty() && m.invite.is_empty()
+}
+
+priv fn reset_reader(mut s: App, index: u64) {
+    // A reloaded body or the same message opened from another view needs
+    // its cached result reattached. Queue deduplication handles in-flight work.
+    s.ai.inspected = ""
+    let m = s.store.mail[index]
+    let local = active_engine(s.ai) == .Rules && !(s.ai.settings.provider == "automatic" && can_process(s) && probe_due(s))
+    s.reader = if local || s.sample || s.demo_only { reader_state(m) } else { reader_metadata(m) }
+}
+
+priv fn reader_state(m: Mail) -> Reader {
+    let reader = reader_metadata(m)
+    if local_brief_allowed(m) { local_brief(mut reader, m) }
+    move reader
+}
+
+priv fn local_brief(mut reader: Reader, m: Mail) {
+    let reply = reader.reply
+    if folded_reply(reply) {
+        if reply.end - reply.start >= 240 && !sensitive_excerpt(bounded(m.body, 2048)) {
+            reader.quotes = ranked_excerpts(m.body[0..reply.end], m.spans)
+            reader.quotes.retain { line => line.start >= reply.start }
+        }
+        return
+    }
+    let (summary, start) = notice_summary(m)
+    if !summary.is_empty() {
+        reader.preview = TextLine { start, end: if start > 0 { summary.len() } else { brief_lead(summary) } }
+        reader.summary = move summary
+        reader.author = "Boltmail"
+    } else if m.body.len() >= 240 && !sensitive_excerpt(bounded(m.body, 2048)) {
+        reader.quotes = ranked_excerpts(m.body, m.spans)
+    }
+}
+
+// Prefer a complete sentence for the one-line preview. The native text
+// renderer handles truncation when even the first sentence doesn't fit.
+priv fn brief_lead(text: str) -> u64 {
+    let i = 0u64
+    while i + 1 < text.len() {
+        let c = text.byte(i)
+        if i >= 16 && (c == 46 || c == 63 || c == 33) && text.byte(i + 1) == 32 { return i + 1 }
+        i += 1
+    }
+    text.len()
+}
+
+// Copy the same source the reader is showing. Lines used for wrapping
+// are deliberately ignored, including when a sentence spans several rows.
+priv fn brief_text(r: Reader, body: str) -> str {
+    if !r.summary.is_empty() { return r.summary.clone() }
+    let text = ""
+    for q in r.quotes {
+        if q.end > body.len() || q.end <= q.start { continue }
+        if !text.is_empty() { text.push("\n") }
+        text.push(body[q.start..q.end])
+    }
+    move text
+}
+
+priv fn copy_highlights(mut s: App) needs { Window } {
+    if s.page != .Reader || s.reader.collapsed || !has_highlights(s) || s.current >= s.store.mail.len() { return }
+    let text = brief_text(s.reader, s.form.fields[0])
+    if text.is_empty() { return }
+    Window.copy(text)
+    s.copied_id = "brief:${s.store.mail[s.current].id}"
+    s.copied_until = s.seconds + 2
+}
+
+priv fn jump_to_quote(mut s: App, index: u64, origin: i64, extent: i64) {
+    if s.page != .Reader || !s.reader.summary.is_empty() || s.form.fields.is_empty() || index >= s.reader.quotes.len() { return }
+    let span = s.reader.quotes[index]
+    if span.end > s.form.fields[0].len() { return }
+    s.form.focus = 0
+    s.form.anchor = span.start
+    s.form.pos = span.end
+    if thread_mode(s) && !selected_open(s.conversation) { focus_part(mut s) }
+    let row = line_at(s.form.lines, span.start)
+    let top = if row < s.reader.layout.rows.len() { s.reader.layout.rows[row].y } else { 0i64 }
+    if thread_mode(s) { release_position(mut s.conversation.flow) }
+    s.scroll = std.num.clamp(origin + top - 164, 0, extent)
+}

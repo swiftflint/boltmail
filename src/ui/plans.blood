@@ -1,0 +1,144 @@
+namespace boltmail
+
+priv fn plan_tabs(mut f: Frame, x: i64, end: i64, paid: bool) needs { Window } {
+    let p = f.p
+    let width = std.num.min(110, (end - x - 6) / 2)
+    let side = end - 2 * width - 6
+    if side - x >= 155 { label("Subscriptions", x, 81, side - x - 8, 20, 600, p.ink) }
+    box(side, 65, 2 * width + 6, 32, 10, if f.dark { p.hover } else { p.shade })
+    let left = if paid { side + 3 } else { side + width + 3 }
+    segment_selection(mut f, rect(left, 68, width, 26))
+    for enabled in [true, false] {
+        let action = Action.PlanView(enabled)
+        let at = if enabled { side + 3 } else { side + width + 3 }
+        let active = enabled == paid
+        let color = hover_color(p.secondary, p.action_ink, warmth(f, action))
+        segment_caption(f, rect(at, 68, width, 26), if enabled { "Paid plans" } else { "Mailing lists" },
+            13, if active { 560 } else { 460 }, color, .None)
+        hit(mut f, rect(at, 65, width, 32), action)
+    }
+}
+
+priv fn plan_stamp(day: i64) -> str {
+    "${date_short(day)}, ${std.time.civil_from_days(day).year}"
+}
+
+priv fn plan_status(plan: Plan, today: i64) -> str {
+    if plan.date >= today && plan.date != 0 {
+        let date = plan_stamp(plan.date)
+        if plan.kind == .Trial { return "Trial ends $date" }
+        if plan.kind == .Cancellation { return "Canceled  ·  Ends $date" }
+        if plan.kind == .Renewal || plan.kind == .Receipt { return "Renews $date" }
+    }
+    let kind = match plan.kind {
+        .Cancellation => "Canceled", .Expiry => "Expired", .Declined => "Payment failed",
+        .Trial => "Trial notice", .Receipt => "Receipt", .Renewal => "Renewal notice"
+    }
+    "$kind  ·  ${plan_stamp(day_of(plan.when))}"
+}
+
+// The pager stays in the header, never over a receipt or a list action.
+// Return the space available for the other controls on this line.
+priv fn subscription_pager(mut f: Frame, page: SubscriptionRange, end: i64, compact: bool) -> i64 needs { Window } {
+    if page.total <= page.capacity { return end }
+    let cy: i64 = 126
+    let at = end - 9
+    page_arrow(mut f, at - 31, cy, true, page.first > 0, .SubscriptionPage(false))
+    page_arrow(mut f, at, cy, false, page.past < page.total, .SubscriptionPage(true))
+    let caption = if compact { "${page.first / page.capacity + 1} / ${(page.total - 1) / page.capacity + 1}" }
+        else if page.first + 1 == page.past { "${page.past} of ${page.total}" }
+        else { "${page.first + 1}–${page.past} of ${page.total}" }
+    let width = Window.measure(caption, 12, 490) + 4
+    right(caption, at - width - 58, cy, width, 12, 490, f.p.secondary)
+    at - width - 74
+}
+
+priv fn plan_card(s: App, mut f: Frame, i: u64, r: Rect) needs { Window } {
+    let item = s.plans[i]
+    let p = f.p
+    let action = Action.ViewPlan(i)
+    let manage = Action.ManagePlan(i)
+    let heat = warmth(f, action)
+    let x = r.x + 19
+    let end = r.x + r.w - 19
+    let cy = r.y + 38
+    let foot = r.y + r.h - 26
+    let bg = if f.dark { p.raised } else { 0xfdfdfdu32 }
+    let edge = blend(p.paper, p.ink, if f.dark { 12 } else { 11 })
+    tint(rect(r.x, r.y + 2, r.w, r.h), 15, 0x000000, if f.dark { 22 } else { 8 })
+    fill(r, 15, hover_color(edge, blend(bg, p.accent, 36), heat))
+    fill(rect(r.x + 1, r.y + 1, r.w - 2, r.h - 2), 14, hover_color(bg, blend(bg, p.accent, 4), heat))
+    hit(mut f, r, action)
+    company_avatar(s, mut f, item.name, item.domain, true, x + 19, cy, tween(38, 36, pressure(f, action)))
+
+    let reserve: i64 = 0
+    if !item.price.is_empty() {
+        let amount = std.num.min(r.w * 2 / 5, Window.measure(item.price, 17, 610) + 3)
+        reserve = std.num.max(amount, if item.period.is_empty() { 0 } else { 61 }) + 13
+        right(item.price, end - amount, cy - (if item.period.is_empty() { 0 } else { 9 }), amount, 17, 610, p.ink)
+        right(item.period, end - 78, cy + 12, 78, 12, 440, p.secondary)
+    } else if !item.period.is_empty() {
+        let width = Window.measure(item.period, 12, 500) + 34
+        reserve = width + 10
+        tint(rect(end - width, cy - 12, width, 24), 8, p.accent, if f.dark { 23 } else { 18 })
+        glyph("repeat", end - width + 14, cy, 13, p.action_ink)
+        label(item.period, end - width + 25, cy, width - 30, 12, 500, p.action_ink)
+    }
+    let name = x + 51
+    label(item.name, name, cy - 10, end - name - reserve, 16, 600, p.ink)
+    let merchant = match item.store {
+        .Apple => "Billed by Apple", .Play => "Billed by Google Play", .Merchant => item.domain.clone()
+    }
+    label(merchant, name, cy + 12, end - name - reserve, 12, 420, p.muted)
+
+    let failed = item.kind == .Declined
+    let icon = match item.kind {
+        .Declined => "alert-circle", .Expiry | .Cancellation => "x-circle",
+        .Trial => "clock", .Receipt => "check-circle", .Renewal => "calendar-blank"
+    }
+    glyph(icon, x + 8, cy + 48, 16, if failed { p.red } else { p.icon })
+    label(plan_status(item, day_of(s.now)), x + 24, cy + 48, end - x - 24, 13, 460, if failed { p.red } else { p.secondary })
+    line(x, foot - 26, end - x, blend(bg, p.ink, 9))
+    let color = hover_color(p.action_ink, p.ink, heat)
+    glyph("envelope", x + 8, foot, 16, color)
+    label("View email", x + 24, foot, end - x - 124, 13, 520, color)
+    let url = plan_url(item)
+    if !url.is_empty() {
+        button(mut f, rect(end - 83, foot - 15, 85, 30), "Manage", manage)
+        if f.hover == manage {
+            let host = https_host(url) ?? ""
+            hint(mut f, "Manage on $host", end - 41, foot)
+        }
+    } else {
+        glyph("chevron-right", end - 7 + tween(0, 2, heat), foot, 14, hover_color(p.muted, p.action_ink, heat))
+    }
+    if f.hover == action && Window.measure(item.name, 16, 600) > end - name - reserve {
+        hint(mut f, item.name, name, cy)
+    }
+}
+
+priv fn draw_plans(s: App, mut f: Frame, x: i64, end: i64) needs { Window } {
+    let fetching = offline_enabled(s) && (s.list_scan.cursor < s.list_scan.priority.len() ||
+        s.sync.active is .Some(job) && job.aux == "plans")
+    let checking = s.list_scan.scanning || s.list_scan.pending || !s.list_scan.incoming.is_empty() || fetching
+    let page = subscription_range(s)
+    if page.total == 0 {
+        empty_state(f, "repeat", if checking { "Looking for paid plans…" } else { "No paid plans yet" },
+            if fetching { "Checking receipts as they arrive." } else if checking { "Checking saved receipts and renewals." } else { "Receipts and renewals from your mail will appear here." })
+        return
+    }
+    let paged = page.total > page.capacity
+    if paged { let _ = subscription_pager(mut f, page, end, false) }
+    if checking || paged {
+        label(if fetching { "Checking receipts…" } else if checking { "Checking saved mail…" } else { "Latest billing activity" }, x, 126, end - x - 202, 13, 480, f.p.secondary)
+    }
+    let top = if checking || paged { SUB_TOP } else { 119i64 }
+    let gap: i64 = 14
+    let width = (end - x + gap) / page.columns - gap
+    for i in page.first..page.past {
+        let n = (i - page.first).to_i64()
+        let left = x + n % page.columns * (width + gap)
+        let y = top + n / page.columns * SUB_PLAN_STEP
+        plan_card(s, mut f, i, rect(left, y, width, SUB_PLAN_STEP - gap))
+    }
+}

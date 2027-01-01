@@ -1,0 +1,163 @@
+namespace ruido
+
+/// A silent handle has id zero. Handles belong to the engine that returned them.
+@derive(Copy, Eq)
+pub struct Handle { priv id: u64 = 0 }
+
+priv struct Group { parts: Vec<PartVoice> = [], stages: Vec<Stage> }
+
+priv struct Voice {
+    handle: Handle, key: str
+    groups: Vec<Group> = [], stages: Vec<Stage>
+    start: f64, end: f64, linger: f64
+    gain: f64, position: Pan
+    fade_at: f64 = std.f64.INFINITY, fade_time: f64 = 0.02
+    cancelled: bool = false
+}
+
+priv struct Scratch {
+    layer: Vec<Stereo> = Vec.filled(BLOCK, Stereo {})
+    cue: Vec<Stereo> = Vec.filled(BLOCK, Stereo {})
+    levels: Vec<f64> = Vec.filled(BLOCK, 0.0)
+}
+
+priv struct Mixer {
+    rate: f64, seed: u32
+    frame: u64 = 0, serial: u64 = 0
+    voices: Vec<Voice> = []
+    sends: std.SlotMap<Send> = std.SlotMap.new()
+    bank: NoiseBank = NoiseBank {}
+    scratch: Scratch = Scratch {}
+    output: Output
+    block: Vec<Stereo> = Vec.filled(BLOCK, Stereo {})
+    cursor: u64 = BLOCK
+    pending: bool = false
+}
+
+priv fn mixer(rate: u32, seed: u32) -> Mixer {
+    let hz = rate.to_f64()
+    Mixer { rate: hz, seed, output: output_bus(hz) }
+}
+
+priv fn now(m: Mixer) -> f64 { m.frame.to_f64() / m.rate }
+
+priv fn fade(mut v: Voice, at: f64, duration: f64) {
+    if at + duration < v.fade_at + v.fade_time {
+        v.fade_at = at
+        v.fade_time = duration
+    }
+}
+
+priv fn limit_voices(mut voices: Vec<Voice>, key: str, retrigger: Retrigger, at: f64) {
+    let count: u64 = 0
+    let oldest: u64 = 0
+    for i in 0..voices.len() {
+        if voices[i].fade_at.is_finite() { continue }
+        if retrigger == .Replace && voices[i].key == key {
+            fade(mut voices[i], at, 0.05)
+            continue
+        }
+        if count == 0 { oldest = i }
+        count += 1
+    }
+    if count >= 32 { fade(mut voices[oldest], at, 0.02) }
+    // A burst before the next block can otherwise leave arbitrarily many
+    // pending fades. A voice that has never sounded needs no fade.
+    voices.retain { v => v.start < v.fade_at }
+}
+
+priv fn schedule(mut m: Mixer, key: str, cue: Cue, theme: Theme, p: Play, held: bool, lead: f64) -> Handle {
+    let start = now(m) + lead + finite(p.delay, 0.0).max(0.0)
+    if cue.length(p.emphasis, 1.0) <= 0.0 { return Handle {} }
+    limit_voices(mut m.voices, key, cue.retrigger, start)
+    let pitch = (finite(p.pitch, 0.0) / 12.0).exp2() * nudge(mut m.seed, cue.vary.pitch)
+    let force = nudge(mut m.seed, cue.vary.level).max(0.0)
+    let stretch = finite(p.stretch, 1.0).max(0.1) * nudge(mut m.seed, cue.vary.time).max(0.001)
+    let rc = RenderContext { rate: m.rate, pitch, force, stretch, held }
+    m.serial += 1
+    let v = Voice {
+        handle: Handle { id: m.serial }, key: key.clone(), start, end: start
+        stages: chain(cue.effects, mut m.sends, m.rate)
+        linger: tails_for(cue, theme, p.emphasis).linger
+        gain: cue.gain * theme.gain * emphasis_gain(p.emphasis) * unit(finite(p.volume, 1.0))
+        position: panner(p.pan)
+    }
+    if theme.space is .Some(space) && space.mix * theme.room * cue.room > 0.0 {
+        let send = stage(space, mut m.sends, m.rate)
+        send.mix *= theme.room * cue.room
+        v.stages.push(move send)
+    }
+    for layer in cue.layers {
+        if !active(layer, p.emphasis) { continue }
+        let group = Group { stages: chain(layer.effects, mut m.sends, m.rate) }
+        for part in layer.parts {
+            if !includes(p.emphasis, part.minimum) { continue }
+            let source = part_voice(part, rc, mut m.bank, mut m.seed)
+            v.end = v.end.max(start + source.end)
+            group.parts.push(move source)
+        }
+        v.groups.push(move group)
+    }
+    let handle = v.handle
+    m.voices.push(move v)
+    handle
+}
+
+priv fn mix_voice(mut v: Voice, start: f64, rate: f64, bank: NoiseBank, mut sends: std.SlotMap<Send>,
+    mut scratch: Scratch, mut output: Vec<Stereo>) {
+    for i in 0..BLOCK {
+        let at = start + i.to_f64() / rate
+        scratch.cue[i] = Stereo {}
+        scratch.levels[i] = if at < v.start || v.fade_at <= v.start { 0.0 }
+            else if at < v.fade_at { v.gain }
+            else if at >= v.fade_at + v.fade_time { 0.0 }
+            else { v.gain * (-4.0 * (at - v.fade_at) / v.fade_time).exp() }
+    }
+    for group in mut v.groups {
+        for sample in mut scratch.layer { sample = Stereo {} }
+        for part in mut group.parts {
+            for i in 0..BLOCK {
+                let elapsed = start - v.start + i.to_f64() / rate
+                add(mut scratch.layer[i], part_sample(mut part, elapsed, bank))
+            }
+        }
+        route(mut group.stages, mut scratch.layer, mut sends, rate, v.position, scratch.levels)
+        for i in 0..BLOCK { add(mut scratch.cue[i], scratch.layer[i]) }
+    }
+    for i in 0..BLOCK { scratch.cue[i] = scale(scratch.cue[i], scratch.levels[i]) }
+    let empty: [f64; 0] = []
+    route(mut v.stages, mut scratch.cue, mut sends, rate, v.position, empty)
+    for i in 0..BLOCK { add(mut output[i], pan(scratch.cue[i], v.position)) }
+}
+
+priv fn mix_block(mut m: Mixer) {
+    let start = now(m)
+    for x in mut m.block { x = Stereo {} }
+    for voice in mut m.voices {
+        mix_voice(mut voice, start, m.rate, m.bank, mut m.sends, mut m.scratch, mut m.block)
+    }
+    mix_sends(mut m.sends, mut m.block, m.rate)
+    m.pending = false
+    for x in mut m.block {
+        x = output_sample(mut m.output, x)
+        if x.left.abs() > 0.0000001 || x.right.abs() > 0.0000001 { m.pending = true }
+    }
+    m.frame += BLOCK
+    m.cursor = 0
+    let stop = now(m)
+    m.voices.retain { v => stop < v.end.min(v.fade_at + v.fade_time) + v.linger }
+}
+
+// Keep the unused suffix when the host requests a partial convolution block.
+priv fn read_samples(mut m: Mixer, mut samples: [f32]) {
+    let i: u64 = 0
+    while i + 1 < samples.len() {
+        if m.cursor == BLOCK { mix_block(mut m) }
+        let x = m.block[m.cursor]
+        samples[i] = x.left.to_f32()
+        samples[i + 1] = x.right.to_f32()
+        i += 2
+        m.cursor += 1
+    }
+    if i < samples.len() { samples[i] = 0.0 }
+}

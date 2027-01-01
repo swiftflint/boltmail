@@ -1,0 +1,257 @@
+namespace boltmail
+
+// Each connection is scoped to one worker. Buffer lines separately from
+// octet-counted payloads so binary MIME never passes through a text decoder.
+priv struct WireSocket {
+    handle: u64, buffer: Vec<u8> = [], at: u64 = 0, end: u64 = 0, timeout: i32 = 20
+}
+
+priv struct Endpoint { authority: str, host: str, port: i32, path: str = "" }
+
+priv fn wire_endpoint(authority: str, port: i32) -> Endpoint fails { WireError } {
+    if !server_field(authority) { fail WireError { code: 400 } }
+    let parts = authority.split(":")
+    let number = if parts.len() == 1 { port } else { (std.num.parse_u64(parts[1]) ?? 0).to_i32() }
+    Endpoint { authority: authority.clone(), host: parts[0].clone(), port: number }
+}
+
+priv fn secure_endpoint(url: str) -> Endpoint fails { WireError } {
+    if !url.starts_with("https://") || url.len() > 16384 || !safe_header(url) ||
+        url.contains(" ") || url.contains("\\") || url.contains("#") { fail WireError { code: 400 } }
+    let at = url.find_from("/", 8) ?? fail WireError { code: 400 }
+    let target = wire_endpoint(url[8..at].clone(), 443)?
+    target.path = url[at..].clone()
+    move target
+}
+
+priv fn dial(job: u64, target: Endpoint) -> WireSocket needs { WireIO } fails { WireError } {
+    let handle = WireIO.open(job, target.host, target.port)
+    if handle == 0 { fail WireError { code: -1 } }
+    WireSocket { handle, buffer: Vec.filled(16384, 0) }
+}
+
+priv fn secure_socket(s: WireSocket) needs { WireIO } fails { WireError } {
+    if s.at != s.end || WireIO.secure(s.handle) != 1 { fail WireError { code: -7 } }
+}
+
+priv fn wire_send(s: WireSocket, data: [u8]) needs { WireIO } fails { WireError } {
+    if !data.is_empty() && WireIO.send(s.handle, data) != data.len().to_i64() { fail WireError { code: -1 } }
+}
+
+priv fn refill(mut s: WireSocket) -> bool needs { WireIO } fails { WireError } {
+    if s.at < s.end { return true }
+    let n = WireIO.receive(s.handle, mut s.buffer, s.timeout)
+    if n < 0 { fail WireError { code: -1 } }
+    s.at = 0
+    s.end = n.to_u64()
+    n > 0
+}
+
+priv fn wire_line(mut s: WireSocket, limit: u64) -> str needs { WireIO } fails { WireError } {
+    let bytes = std.bytes.Bytes.new()
+    while refill(mut s)? {
+        let end = std.bytes.find_byte(s.buffer, s.at, s.end, 10)
+        if bytes.len() + end - s.at > limit { fail WireError { code: -3 } }
+        bytes.push_bytes(s.buffer[s.at..end])
+        s.at = end
+        if end == s.end { continue }
+        s.at += 1
+        let line = std.bytes.Bytes.into_str_lossy(move bytes)
+        if !line.ends_with("\r") { fail WireError { code: -1 } }
+        return line[0..line.len()-1].clone()
+    }
+    fail WireError { code: -1 }
+}
+
+priv fn wire_read(mut s: WireSocket, mut out: std.bytes.Bytes, size: u64) needs { WireIO } fails { WireError } {
+    let left = size
+    while left > 0 {
+        if !refill(mut s)? { fail WireError { code: -1 } }
+        let n = std.num.min(s.end - s.at, left)
+        out.push_bytes(s.buffer[s.at..s.at+n])
+        s.at += n
+        left -= n
+    }
+}
+
+priv fn internet_date(value: str) -> Option<i64> {
+    let parts = value.split_whitespace()
+    let i = if parts.len() >= 6 && parts[0].ends_with(",") { 1u64 } else { 0u64 }
+    if parts.len() < i+5 { return .None }
+    let day = std.num.parse_i64(parts[i]) ?? return .None
+    if day < 1 || day > 31 { return .None }
+    let month = notice_month(parts[i+1].ascii_lower_str())?
+    let zone = stated_offset(parts[i+4])?
+    let tm = parts[i+3].split(":")
+    if tm.len() != 2 && tm.len() != 3 { return .None }
+    let seconds = if tm.len() == 3 { std.num.parse_i64(tm[2]) ?? return .None } else { 0i64 }
+    if seconds < 0 || seconds > 60 { return .None }
+    let stamp = local_stamp("${parts[i+2]}-${two(month)}-${two(day)}", "${tm[0]}:${tm[1]}")?
+    .Some((stamp - zone) * 60 + seconds)
+}
+
+priv fn wire_retry(value: str, now: i64) -> i64 {
+    let n = std.num.parse_i64(value) ?? ((internet_date(value) ?? now) - now)
+    std.num.clamp(n, 0i64, 86400i64)
+}
+
+// Reuse a verified connection only inside one provider call. Changing
+// authority (notably a pre-authorized Graph attachment URL) closes it.
+priv struct HttpSession { authority: str = "", socket: Option<WireSocket> = .None }
+
+priv fn close_session(mut session: HttpSession) needs { WireIO } {
+    if std.mem.replace(mut session.socket,.None) is .Some(s) { WireIO.close(s.handle) }
+}
+
+priv struct HttpReply { status: i32, reusable: bool = false, etag: str = "", data: Vec<u8> = [] }
+priv struct WireHeaders {
+    auth: str = "", mime: str = "", prefer: str = "", etag: str = "",
+    create: bool = false, range: str = "", report: bool = false
+}
+
+priv fn http_refill(mut s: WireSocket, deadline: i64) -> bool needs { WireIO, Platform } fails { WireError } {
+    if s.at < s.end { return true }
+    let left = deadline - Platform.millis()
+    if left <= 0 { fail WireError { code: -1 } }
+    let wait = std.num.max(1, ((left + 999) / 1000).to_i32())
+    let n = WireIO.receive(s.handle, mut s.buffer, wait)
+    if n < 0 || Platform.millis() > deadline { fail WireError { code: -1 } }
+    s.at = 0
+    s.end = n.to_u64()
+    n > 0
+}
+
+priv fn http_line(mut s: WireSocket, limit: u64, deadline: i64) -> str needs { WireIO, Platform } fails { WireError } {
+    let bytes = std.bytes.Bytes.new()
+    while http_refill(mut s, deadline)? {
+        let end = std.bytes.find_byte(s.buffer, s.at, s.end, 10)
+        if bytes.len() + end - s.at > limit { fail WireError { code: -3 } }
+        bytes.push_bytes(s.buffer[s.at..end])
+        s.at = end
+        if end == s.end { continue }
+        s.at += 1
+        let line = std.bytes.Bytes.into_str_lossy(move bytes)
+        if !line.ends_with("\r") { fail WireError { code: -1 } }
+        return line[0..line.len()-1].clone()
+    }
+    fail WireError { code: -1 }
+}
+
+priv fn http_read(mut s: WireSocket, mut out: std.bytes.Bytes, size: u64, deadline: i64) needs { WireIO, Platform } fails { WireError } {
+    let left = size
+    while left > 0 {
+        if !http_refill(mut s, deadline)? { fail WireError { code: -1 } }
+        let take = std.num.min(left, s.end - s.at)
+        out.push_bytes(s.buffer[s.at..s.at+take])
+        s.at += take
+        left -= take
+    }
+}
+
+priv fn http_response(mut s: WireSocket, job: u64, cap: u64) -> HttpReply needs { WireIO, Platform } fails { WireError } {
+    let deadline = Platform.millis() + 30000
+    let line = http_line(mut s, 8192, deadline)?.split_whitespace()
+    if line.len() < 2 || !(line[0] is "HTTP/1.1" | "HTTP/1.0") || line[1].len() != 3 { fail WireError { code: -1 } }
+    let code = (std.num.parse_u64(line[1]) ?? 0).to_i32()
+    if code < 100 || code > 599 { fail WireError { code: -1 } }
+    let reply = HttpReply { status: code, reusable: line[0] == "HTTP/1.1" }
+    let length: Option<u64> = .None
+    let chunked = false
+    let bytes = 0u64
+    loop {
+        let header = http_line(mut s, 32768, deadline)?
+        if header.is_empty() { break }
+        bytes += header.len()
+        if bytes > 131072 { fail WireError { code: -3 } }
+        let parts = header.split_once(":") ?? fail WireError { code: -1 }
+        let value = parts.after.trim()
+        match parts.before.ascii_lower_str() {
+            "content-length" => {
+                if length.is_some() { fail WireError { code: -1 } }
+                length = .Some(std.num.parse_u64(value) ?? fail WireError { code: -1 })
+            },
+            "transfer-encoding" => {
+                if !value.eq_ignore_ascii_case("chunked") { fail WireError { code: -1 } }
+                chunked = true
+            },
+            "connection" => if value.ascii_lower_str().contains("close") { reply.reusable = false },
+            "etag" => reply.etag = move value,
+            "retry-after" => if code >= 300 { WireIO.retry(job, wire_retry(value, Platform.now())) },
+            _ => {}
+        }
+    }
+    if code < 200 || code >= 300 { fail WireError { code } }
+    if code == 204 { return reply }
+    let out = std.bytes.Bytes.new()
+    if chunked {
+        if length.is_some() { fail WireError { code: -1 } }
+        loop {
+            let raw = http_line(mut s, 1024, deadline)?
+            let size = std.num.parse_u64_radix(raw[0..raw.find(";") ?? raw.len()], 16) ?? fail WireError { code: -1 }
+            if size == 0 {
+                // Consume trailers before reusing a persistent connection.
+                loop {
+                    let trailer = http_line(mut s, 32768, deadline)?
+                    if trailer.is_empty() { break }
+                    bytes += trailer.len()
+                    if bytes > 131072 { fail WireError { code:-3 } }
+                }
+                break
+            }
+            if size > cap - out.len() { fail WireError { code: -3 } }
+            http_read(mut s, mut out, size, deadline)?
+            if !http_line(mut s, 1, deadline)?.is_empty() { fail WireError { code: -1 } }
+        }
+    } else if length is .Some(n) {
+        if n > cap { fail WireError { code: -3 } }
+        http_read(mut s, mut out, n, deadline)?
+    } else {
+        reply.reusable = false
+        while http_refill(mut s, deadline)? {
+            if s.end - s.at > cap - out.len() { fail WireError { code: -3 } }
+            out.push_bytes(s.buffer[s.at..s.end])
+            s.at = s.end
+        }
+    }
+    reply.data = std.bytes.Bytes.into_vec(move out)
+    move reply
+}
+
+// A destination is parsed once. There is deliberately no redirect path,
+// cookie jar, shared auth state, or fallback to an unencrypted connection.
+priv fn wire_http(mut session: HttpSession, job: u64, method: str, url: str, h: WireHeaders, body: [u8]) -> HttpReply needs { WireIO, Platform } fails { WireError } {
+    let endpoint = secure_endpoint(url)?
+    if !(method is "GET" | "POST" | "PUT" | "DELETE" | "PATCH" | "REPORT") { fail WireError { code: 400 } }
+    let req = "$method ${endpoint.path} HTTP/1.1\r\nHost: ${endpoint.authority}\r\nConnection: keep-alive\r\nAccept-Encoding: identity\r\n"
+    for (name, value) in [("Authorization", h.auth.clone()), ("Content-Type", h.mime.clone()), ("Prefer", h.prefer.clone()),
+        ("If-Match", h.etag.clone()), ("Content-Range", h.range.clone())] {
+        if !safe_header(value) { fail WireError { code: 400 } }
+        if !value.is_empty() { req.push("$name: $value\r\n") }
+    }
+    if h.create { req.push("If-None-Match: *\r\n") }
+    if h.report { req.push("Depth: 1\r\n") }
+    req.push("Content-Length: ${body.len()}\r\n\r\n")
+    if session.authority != endpoint.authority { close_session(mut session) }
+    let s = std.mem.replace(mut session.socket, .None) ?? {
+        let fresh = dial(job,endpoint)?
+        let handle = fresh.handle
+        errdefer { WireIO.close(handle) }
+        secure_socket(fresh)?
+        move fresh
+    }
+    let handle = s.handle
+    errdefer { WireIO.close(handle) }
+    wire_send(s, req)?
+    wire_send(s, body)?
+    let cap = if method == "GET" && h.auth.is_empty() { 262144u64 } else { WIRE_LIMIT }
+    let response = http_response(mut s, job, cap)?
+    if response.reusable && s.at == s.end {
+        session.authority = move endpoint.authority
+        session.socket = .Some(move s)
+    } else { WireIO.close(handle) }
+    move response
+}
+
+priv fn http_text(move reply: HttpReply) -> str fails { WireError } {
+    std.Vec.into_str(move reply.data) ?? fail WireError { code: 422 }
+}

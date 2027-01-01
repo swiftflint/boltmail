@@ -1,0 +1,14 @@
+Package {
+    name: "ruido_sdl"
+    version: "0.1.0"
+    toolchain: "0.0.30"
+    caps: []
+    ffi: Ffi {
+        symbols: [
+            "SDL_InitSubSystem", "SDL_QuitSubSystem", "SDL_OpenAudioDevice", "SDL_CloseAudioDevice"
+            "SDL_PauseAudioDevice", "SDL_GetQueuedAudioSize", "SDL_QueueAudio", "SDL_ClearQueuedAudio"
+        ]
+        common: Link { libs: ["SDL2"] }
+        macos: Link { ld_flags: ["-L/opt/homebrew/lib"] }
+    }
+}

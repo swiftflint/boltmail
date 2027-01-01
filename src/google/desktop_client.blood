@@ -1,0 +1,126 @@
+namespace boltmail
+
+// A downloaded desktop JSON file is data, never a source of endpoints,
+// redirect URIs or scopes. Boltmail supplies all three itself.
+priv const CLIENT_FILE_LIMIT: u64 = 32768
+priv const CLIENT_SUFFIX: str = ".apps.googleusercontent.com"
+
+priv fn desktop_id(id: str) -> bool {
+    if !id.ends_with(CLIENT_SUFFIX) || id.len() > 400 { return false }
+    let name = id[0..id.len() - CLIENT_SUFFIX.len()]
+    valid_id(name) && !name.starts_with("-") && !name.ends_with("-")
+}
+
+priv fn desktop_secret(value: str) -> bool {
+    if value.len() > 512 { return false }
+    for ch in value.chars() {
+        if ch > 127 || !(std.text.is_ascii_alnum(ch.to_u8()) || ch == 45 || ch == 46 || ch == 95) { return false }
+    }
+    true
+}
+
+priv fn desktop_json(raw: str) -> Option<Client> {
+    if raw.is_empty() || raw.len() > CLIENT_FILE_LIMIT || !valid_document(raw) { return .None }
+    let fields = std.json.Cursor.new(raw)
+    let installed = false
+    let id = ""
+    let secret = ""
+    while (fields.next_field() ?? return .None) is .Some(item) {
+        let key = item.key_str() ?? return .None
+        if key != "installed" || installed { return .None }
+        installed = true
+        let config = item.value
+        let seen: Set<str> = []
+        while (config.next_field() ?? return .None) is .Some(pair) {
+            let field_name = pair.key_str() ?? return .None
+            if seen.len() >= 64 || seen.contains(field_name) { return .None }
+            if field_name == "client_id" { id = pair.value.as_str() ?? return .None }
+            if field_name == "client_secret" { secret = pair.value.as_str() ?? return .None }
+            seen.insert(field_name.clone())
+        }
+    }
+    if !desktop_id(id) || !desktop_secret(secret) { return .None }
+    .Some(Client { id, secret, personal: true })
+}
+
+// Only the browser and its exchange see this candidate. In particular,
+// token refreshes and pending writes continue to use their original client.
+priv fn login_client(s: App) -> Client {
+    if s.sync.candidate is .Some(client) { return client.clone() }
+    s.sync.client.clone()
+}
+
+priv fn usable_client(client: Client) -> bool {
+    if !client.personal { return false }
+    if client.provider == "fastmail" {
+        return email_address(client.id) && client.secret.is_empty() &&
+            client.incoming == FASTMAIL_IMAP && client.outgoing == FASTMAIL_SMTP &&
+            client.username.is_empty() && client.smtp_user.is_empty() && client.smtp_secret.is_empty() &&
+            client.caldav.is_empty() && client.carddav.is_empty()
+    }
+    match client.provider {
+        "microsoft" => ms_client_id(client.id) && client.secret.is_empty(),
+        "imap" => email_address(client.id) && !client.incoming.is_empty() && !client.outgoing.is_empty(),
+        "" => desktop_id(client.id) && desktop_secret(client.secret),
+        _ => false
+    }
+}
+
+priv fn client_failure(s: App, job: Job, status: i32, data: str) -> str {
+    if !s.sync.validating || s.sync.candidate.is_none() && !s.sync.client.personal { return "" }
+    if external_client(login_client(s)) {
+        if job.task == .Exchange || job.task == .Profile {
+            return match status {
+                -7 => "TLS verification failed. Check the hostname and certificate.",
+                -8 => "Outgoing mail failed. Check the SMTP server and password.",
+                400 | 401 | 403 => "Check the account and permissions, then try again.",
+                _ => "Couldn’t reach the provider. Check the server and port."
+            }
+        }
+        return ""
+    }
+    if job.task == .Exchange && (status == 400 || status == 401 || status == 403) {
+        let error = field(std.json.Cursor.new(data), "error")
+        if (error is "invalid_client" | "unauthorized_client") || status == 401 ||
+            status == 400 && error == "invalid_request" && login_client(s).secret.is_empty() {
+            let client = login_client(s)
+            return if client.personal && client.secret.is_empty() { "Check the client ID or add its matching secret." }
+                else { "Check the desktop client ID and its matching secret." }
+        }
+        if error == "invalid_grant" { return "The sign-in code expired. Continue with Google again." }
+        if error == "access_denied" { return "Check your project’s test users and access settings." }
+    }
+    if job.task == .Profile && status == 403 && job.id == "connect" {
+        return "Enable Gmail in this project and allow mail access."
+    }
+    ""
+}
+
+// Changing clients also changes which refresh token is usable. Commit the
+// pair together, before replacing the verified session. The legacy renewal
+// slot can only extend an existing client and deliberately omits its secret.
+priv fn save_client_change(mut s: App, grant: Reauthorization) -> bool needs { Platform } {
+    let next = current_credential(s)
+    next.client = login_client(s)
+    next.refresh = grant.refresh.clone()
+    next.imap = !external_client(next.client)
+    next.can_imap = next.imap
+    next.photo_grants = grant.contacts
+    next.live_topic = if grant.push { s.sync.push.config.topic.clone() } else { "" }
+    if !s.accounts.key.is_empty() { return replace_login(mut s, move next) }
+    let session = read_slot(SESSION)
+    if session != "connected" && session != "renewed" { return false }
+    // A retired client is deliberately absent from the active session.
+    // The old vault entry is the only complete rollback record in that case.
+    let previous = if session == "renewed" { read_vault(0) } else { "" }
+    if session == "renewed" && previous.is_empty() { return false }
+    if !save_credential(std.json.encode(next)) { return false }
+    if session == "renewed" {
+        if !save_slot(SESSION, "connected") {
+            let _ = save_credential(previous)
+            return false
+        }
+        let _ = save_slot(RENEWAL, "")
+    }
+    true
+}

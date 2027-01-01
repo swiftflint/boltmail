@@ -1,0 +1,141 @@
+namespace boltmail
+
+@derive(Copy, Eq)
+priv enum NoticeKind { Unknown, Suggested, Confirmed, Moved, Cancelled }
+
+priv struct NoticeFields {
+    title: str = "", place: str = "", reference: str = "", date: str = "",
+    time: str = "", zone: str = "", when: str = ""
+}
+
+priv fn notice_kind(subject: str) -> NoticeKind {
+    if subject.is_empty() || subject.contains("?") || subject.starts_with("re:") ||
+        subject.starts_with("fw:") || subject.starts_with("fwd:") { return .Unknown }
+    for cue in ["appointment", "meeting", "interview", "reservation", "booking", "consultation", "event"] {
+        if !subject.contains(cue) { continue }
+        if subject.contains("cancelled") || subject.contains("canceled") || subject.contains("cancellation") { return .Cancelled }
+        if subject.contains("rescheduled") { return .Moved }
+        if subject.contains("$cue confirmed") || subject.contains("$cue is confirmed") ||
+            subject.contains("$cue scheduled") || subject.contains("$cue confirmation") ||
+            subject.contains("$cue has been scheduled") { return .Confirmed }
+    }
+    if subject.starts_with("confirmed:") { return .Confirmed }
+    if subject.starts_with("rescheduled:") { return .Moved }
+    if subject.starts_with("canceled:") || subject.starts_with("cancelled:") { return .Cancelled }
+    .Suggested
+}
+
+priv fn reference_code(text: str) -> bool {
+    if text.len() < 4 || text.len() > 80 { return false }
+    let digit = false
+    for cp in text.chars() {
+        if cp >= 48 && cp <= 57 { digit = true }
+        else if cp != 45 && cp != 95 && !(cp >= 65 && cp <= 90 || cp >= 97 && cp <= 122) { return false }
+    }
+    digit
+}
+
+priv fn notice_fields(m: Mail) -> Option<NoticeFields> {
+    let f = NoticeFields {}
+    let start = 0u64
+    let body = m.body
+    for _ in 0..96 {
+        if start >= body.len() || start >= 12288 { break }
+        let end = start
+        while end < body.len() && body.byte(end) != 10 && end - start <= 1024 { end += 1 }
+        if end - start > 1024 { return .None }
+        let line = body[start..end].trim()
+        start = end + 1
+        if line.starts_with(">") || line.starts_with("-----Original") || line.ends_with("wrote:") ||
+            line.contains("Forwarded message") { break }
+        let pair = line.split_once(":") ?? continue
+        if pair.before.len() > 36 { continue }
+        let content = clean_line(pair.after)
+        if content.is_empty() { continue }
+        let label = pair.before.trim().ascii_lower_str()
+        match label {
+            "when" | "date and time" | "date & time" | "appointment" | "event date and time" => {
+                if !f.when.is_empty() { return .None }
+                f.when = content
+            },
+            "date" | "appointment date" | "event date" | "meeting date" => {
+                if !f.date.is_empty() { return .None }
+                f.date = content
+            },
+            "time" | "start time" | "appointment time" | "meeting time" => {
+                if !f.time.is_empty() { return .None }
+                f.time = content
+            },
+            "time zone" | "timezone" => {
+                if !f.zone.is_empty() { return .None }
+                f.zone = content
+            },
+            "confirmation number" | "booking number" | "confirmation code" | "appointment id" |
+            "reservation number" | "booking id" | "confirmation #" => {
+                if !reference_code(content) || !f.reference.is_empty() { return .None }
+                f.reference = content
+            },
+            "event name" | "appointment type" | "meeting title" | "event" | "what" => {
+                if !f.title.is_empty() { return .None }
+                f.title = bounded(content, 240)
+            },
+            "where" | "location" | "venue" => {
+                if !f.place.is_empty() { return .None }
+                f.place = bounded(content, 240)
+            },
+            _ => {}
+        }
+    }
+    if !f.when.is_empty() && (!f.date.is_empty() || !f.time.is_empty()) { return .None }
+    if f.when.is_empty() && !f.date.is_empty() && !f.time.is_empty() { f.when = "${f.date} ${f.time}" }
+    if !f.when.is_empty() && !f.zone.is_empty() { f.when.push(" ${f.zone}") }
+    if f.title.is_empty() {
+        let pos = m.subject.find(":") ?? m.subject.len()
+        let title = if pos < m.subject.len() { m.subject[pos + 1..m.subject.len()].clone() } else { m.subject.clone() }
+        f.title = bounded(clean_line(title), 240)
+    }
+    if f.title.is_empty() { return .None }
+    .Some(move f)
+}
+
+priv fn looks_timed(m: Mail) -> bool {
+    if m.body.is_empty() || !m.order.is_empty() || !m.invite.is_empty() || m.bulk { return false }
+    let prefix = m.body[0..m.body.floor_char_boundary(std.num.min(12288u64, m.body.len()))]
+    text_match(prefix, "when:") || text_match(prefix, "date:") || text_match(prefix, "date and time:") ||
+        text_match(prefix, "date & time:") || text_match(prefix, "appointment:") ||
+        text_match(prefix, "booking number:") || text_match(prefix, "confirmation number:") ||
+        text_match(prefix, "appointment id:")
+}
+
+// A notice without an explicit time zone or a meeting proposal gets a review
+// action only. Keep the suggestion with the loaded body, outside the snapshot.
+priv fn appointment_notice(mut m: Mail, account: str, now: i64) -> Option<MailEvent> needs { Platform } {
+    let kind = notice_kind(m.subject.ascii_lower_str())
+    if kind == .Unknown { return .None }
+    let f = notice_fields(m)?
+    let cancel = kind == .Cancelled
+    let direct = !account.is_empty() && !m.recipient.contains(",") &&
+        parse_sender(m.recipient).1.eq_ignore_ascii_case(account)
+    let timed = notice_time(f.when, day_of(m.when))
+    let start = 0i64
+    let end = 0i64
+    let complete = false
+    if timed is .Some(slot) { start = slot.start; end = slot.end; complete = slot.complete }
+    if !cancel {
+        if start == 0 || end < now - DAY || start > now + 730 * DAY { return .None }
+        if !complete || !direct || kind == .Suggested || (kind == .Moved && f.reference.is_empty()) {
+            if end > now { m.suggested = start; m.suggested_end = end }
+            return .None
+        }
+    } else if !direct || f.reference.is_empty() && !complete { return .None }
+    let sender = m.address.ascii_lower_str()
+    let identity = if f.reference.is_empty() { "time\n${f.title}\n$start" } else { "ref\n${f.reference}" }
+    let key = pkce("$sender\n$identity")?
+    .Some(MailEvent { uid: "notice-$key@boltmail.local", source: m.id.clone(), sender,
+        title: f.title, place: f.place, start, end, sent: m.when, stamp: m.when * 60, ticket: true, cancelled: cancel })
+}
+
+priv fn has_suggestion(s: App, m: Mail) -> bool {
+    m.suggested > 0 && m.suggested_end > s.now && s.prefs.auto_events && m.verified &&
+        !m.flags.spam && !m.flags.trash && !m.auth_failed && !m.misleading_link
+}

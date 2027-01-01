@@ -1,0 +1,332 @@
+namespace boltmail
+
+// A reader owns just one conversation index. Fetching the index never places
+// the rest of the conversation in the inbox or makes it available via MCP.
+priv struct PartHeader {
+    // Keep file labels separate from the excerpt shared with Ask Boltmail.
+    file: str = "", tone_key: u64 = 0, id: str, thread: str = "", sender: str,
+    recipient: str = "", address: str = "", sent: bool = false, shareable: bool = false,
+    metadata_only: bool = false, preview: str, when: i64, millis: u16 = 0, unread: bool
+}
+
+priv struct Conversation {
+    flow: ThreadFlow = ThreadFlow {}, id: str = "", parts: Vec<PartHeader> = [], current: u64 = 0,
+    earlier_unread: u64 = 0, later_unread: u64 = 0,
+    headers: Vec<u64> = [], cursor: u64 = 0, indexed: bool = false, expanded: bool = false, pending: str = "", revision: u64 = 0
+}
+
+priv fn can_read_part(m: Mail) -> bool {
+    !m.flags.trash && !m.flags.spam && !m.flags.draft && !m.flags.scheduled
+}
+
+priv fn thread_part(m: Mail) -> PartHeader {
+    let identity = if m.verified && !m.auth_failed && !m.address.is_empty() { thread_peer(m.address) } else { m.sender.ascii_lower_str() }
+    let file = thread_file(m)
+    PartHeader { tone_key: thread_hash(identity), id: m.id.clone(), thread: m.thread.clone(), sent: m.flags.sent, shareable: !m.auth_failed && !m.misleading_link &&
+        !sensitive_excerpt(m.snippet) && !private_topic(m.snippet) && !sensitive_excerpt(m.subject) && !private_topic(m.subject),
+        address: if m.verified && !m.auth_failed { m.address.clone() } else { "" }, sender: if m.flags.sent { "Me" } else { m.sender.clone() },
+        recipient: bounded(m.recipient, 170), preview: thread_snippet(m, !file.is_empty()), file: move file,
+        when: m.when, millis: m.millis, unread: m.flags.unread }
+}
+
+priv fn locate_part(mut group: Conversation, id: str) -> bool {
+    for i in 0..group.parts.len() {
+        if group.parts[i].id == id {
+            group.flow.dirty = true
+            group.current = i
+            group.parts[i].unread = false
+            // Count unread messages once when the index or selection changes.
+            group.earlier_unread = 0
+            group.later_unread = 0
+            for j in 0..group.parts.len() {
+                if !group.parts[j].unread { continue }
+                if j < i { group.earlier_unread += 1 }
+                if j > i { group.later_unread += 1 }
+            }
+            return true
+        }
+    }
+    false
+}
+
+priv fn sort_parts(mut group: Conversation, id: str) {
+    group.flow.index.held = false
+    group.parts.sort_by { a, b => if a.when != b.when { a.when.cmp(b.when) }
+        else if a.millis != b.millis { a.millis.cmp(b.millis) } else { a.id.cmp(b.id) } }
+    let _ = locate_part(mut group, id)
+}
+
+priv fn thread_member(s: App, source: u64, i: u64) -> bool {
+    if source == i { return true }
+    let a = thread_position(s, source) ?? return false
+    let b = thread_position(s, i) ?? return false
+    s.library.threads.nodes[a].group == s.library.threads.nodes[b].group
+}
+
+priv fn selectable_part(s: App, id: str) -> bool {
+    if is_snoozed(s.prefs.later, id, s.seconds) { return false }
+    if (try s.library.lookup.get_str(id)) is .Ok(i) {
+        let row = s.library.entries[i]
+        if row.removed || !thread_eligible(row.flags, FOCUS[row.group.to_u64()]) { return false }
+    }
+    if find_mail(s.store.mail, id) is .Some(i) {
+        if i < s.insights.len() && !thread_eligible(s.store.mail[i].flags, s.insights[i].group) { return false }
+        return can_read_part(s.store.mail[i])
+    }
+    true
+}
+
+priv fn reading_source(s: App) -> Option<u64> {
+    if s.page == .Reader && s.current < s.store.mail.len() { return .Some(s.current) }
+    if s.page == .Compose && s.tab < s.tabs.len() && !s.tabs[s.tab].reply_for.is_empty() {
+        return find_mail(s.store.mail, s.tabs[s.tab].reply_for)
+    }
+    .None
+}
+
+priv fn thread_work(s: App) -> bool {
+    s.conversation.cursor < s.conversation.headers.len() && reading_source(s).is_some()
+}
+
+// Read only missing headers, with a small per-frame budget. They stay in
+// this reader and never promote messages into the resident working set.
+priv fn thread_headers(mut s: App) -> bool needs { Platform } {
+    if !thread_work(s) { return false }
+    let source = reading_source(s) ?? return false
+    let pos = thread_position(s, source) ?? { s.conversation.headers.clear(); return false }
+    let selected = s.store.mail[source]
+    if !local_mail(s) || selected.thread != s.conversation.id { s.conversation.headers.clear(); return false }
+    let start = Platform.millis()
+    let file = 0u32
+    let block = ""
+    let stop = std.num.min(s.conversation.headers.len(), s.conversation.cursor + 32)
+    let before = s.conversation.parts.len()
+    while s.conversation.cursor < stop {
+        let at = s.conversation.headers[s.conversation.cursor]
+        s.conversation.cursor += 1
+        if at >= s.library.entries.len() || at >= s.library.threads.nodes.len() ||
+            s.library.threads.nodes[pos].group != s.library.threads.nodes[at].group { continue }
+        let row = s.library.entries[at]
+        if row.file == 0 || row.removed || !thread_eligible(row.flags, FOCUS[row.group.to_u64()]) { continue }
+        let id = s.library.lookup.at(at)
+        if is_snoozed(s.prefs.later, id, s.seconds) { continue }
+        if file != row.file {
+            file = row.file
+            block = library_read(s.library, MAIL_HEADERS + file.to_i32())
+        }
+        let m = cached_header(block, expand_ref(s.library, at)) ?? continue
+        if !valid_id(m.thread) || !can_read_part(m) { continue }
+        let found = for other in s.conversation.parts { if other.id == id { break true } } else { false }
+        if !found { s.conversation.parts.push(thread_part(m)) }
+        if Platform.millis() >= start + 3 { break }
+    }
+    if before == s.conversation.parts.len() { return false }
+    sort_parts(mut s.conversation, selected.id)
+    true
+}
+
+priv fn start_conversation(mut s: App, navigating: bool) {
+    prepare_conversation(mut s, s.current, navigating)
+}
+
+priv fn prepare_conversation(mut s: App, source: u64, navigating: bool) {
+    if source >= s.store.mail.len() { return }
+    let m = s.store.mail[source]
+    let id = m.id.clone()
+    let thread = m.thread.clone()
+    let rev = s.conversation.revision + 1
+    s.conversation.pending = ""
+    if s.conversation.flow.target != id { cancel_followup(mut s.conversation.flow) }
+    s.conversation.revision = rev
+    if navigating && valid_id(thread) && locate_part(mut s.conversation, id) &&
+        s.conversation.parts[s.conversation.current].thread == thread && selectable_part(s, id) {
+        if thread == s.conversation.id { return }
+        // Crossing an alias boundary should not throw away previews that
+        // only existed in the first provider response.
+        s.conversation.id = thread.clone()
+        s.conversation.indexed = false
+        request_thread(mut s, thread)
+        return
+    }
+    s.conversation = Conversation { revision: rev }
+    s.sync.pending.retain { job => job.task != .Thread && job.task != .ThreadBody && !(job.intent is .Part(_)) }
+    if !valid_id(thread) || !can_read_part(m) || !selectable_part(s, id) { return }
+    s.conversation.id = thread.clone()
+    refresh_conversation(mut s)
+    request_thread(mut s, thread)
+}
+
+// Reconcile the reader with the same local component the inbox just used.
+// Never re-open a message or start a request when background mail arrives.
+// Selection and pending reads are keyed by ID, even if positions change.
+priv fn refresh_conversation(mut s: App) {
+    if s.conversation.id.is_empty() { return }
+    let source = reading_source(s) ?? return
+    let m = s.store.mail[source]
+    if m.thread != s.conversation.id { return }
+    let old = s.conversation.current
+    if old < s.conversation.parts.len() && s.conversation.parts[old].id != m.id { return }
+    if !selectable_part(s, m.id) {
+        s.conversation = Conversation { revision: s.conversation.revision + 1 }
+        s.sync.pending.retain { j => !(j.intent is .Part(_)) && j.task != .Thread && j.task != .ThreadBody }
+        return
+    }
+    let seen: Set<str> = []
+    let trusted: Set<str> = []
+    let parts: Vec<PartHeader> = []
+    for i in 0..s.store.mail.len() {
+        let part = s.store.mail[i]
+        if part.thread != m.thread && !thread_member(s, source, i) { continue }
+        if !selectable_part(s, part.id) { continue }
+        parts.push(thread_part(part))
+        seen.insert(part.id.clone())
+        trusted.insert(part.thread.clone())
+    }
+    let pos = thread_position(s, source)
+    let cached = std.mem.replace(mut s.conversation.parts, [])
+    // Carry forward decrypted previews only while still linked. Read and
+    // snooze changes can arrive without a change to the conversation size.
+    if local_mail(s) && pos is .Some(anchor) {
+        for part in cached {
+            if seen.contains(part.id) { continue }
+            let at = s.library.lookup.get_str(part.id) ?? continue
+            if at >= s.library.threads.nodes.len() ||
+                s.library.threads.nodes[anchor].group != s.library.threads.nodes[at].group ||
+                !selectable_part(s, part.id) { continue }
+            let copy = part.clone()
+            copy.unread = s.library.entries[at].flags.unread
+            parts.push(move copy)
+            seen.insert(part.id.clone())
+            trusted.insert(part.thread.clone())
+        }
+    }
+    for part in move cached {
+        if part.metadata_only && !seen.contains(part.id) && !s.library.lookup.contains_str(part.id) &&
+            trusted.contains(part.thread) && selectable_part(s, part.id) {
+            seen.insert(part.id.clone())
+            parts.push(move part)
+        }
+    }
+    s.conversation.parts = move parts
+    s.conversation.headers.clear()
+    s.conversation.cursor = 0
+    if local_mail(s) && pos is .Some(anchor) {
+        let at = s.library.threads.nodes[anchor].next.to_u64()
+        while at != anchor {
+            let id = s.library.lookup.at(at)
+            if !seen.contains(id) && !is_snoozed(s.prefs.later, id, s.seconds) { s.conversation.headers.push(at) }
+            at = s.library.threads.nodes[at].next.to_u64()
+        }
+    }
+    if !s.conversation.pending.is_empty() && !seen.contains(s.conversation.pending) {
+        s.conversation.pending = ""
+        s.conversation.revision += 1
+        s.sync.pending.retain { j => !(j.intent is .Part(_)) }
+    }
+    sort_parts(mut s.conversation, m.id)
+}
+
+priv fn request_thread(mut s: App, thread: str) {
+    s.sync.pending.retain { j => !(j.intent is .Part(_)) && (j.task != .Thread || j.id == thread) }
+    if s.sample || s.sync.paused || fetching(s.sync, .Thread, thread) { return }
+    let url = "$GMAIL/threads/${encode(thread)}?format=metadata&metadataHeaders=From&metadataHeaders=To&metadataHeaders=Subject"
+    enqueue(mut s, Job { task: .Thread, id: thread.clone(), request: Request { url } })
+}
+
+priv fn ingest_thread(mut s: App, job: Job, root: std.json.Cursor) {
+    // Reply can be opened while the metadata request is still in flight.
+    // Bind late metadata to its original message even if the inbox reordered.
+    if s.conversation.id != job.id || field(root, "id") != job.id { return }
+    let source = reading_source(s) ?? return
+    if source >= s.store.mail.len() || s.store.mail[source].thread != job.id { return }
+    let entries = sub(root, "messages")
+    let selected = s.store.mail[source].id.clone()
+    let seen: Map<str, bool> = []
+    let index = Conversation { id: job.id.clone(), indexed: true, revision: s.conversation.revision,
+        expanded: s.conversation.expanded, pending: s.conversation.pending.clone() }
+    while (entries.next_elem() ?? .None) is .Some(item) {
+        let result = parse_gmail(item, s.offset, false) ?? continue
+        let m = result.mail
+        if m.thread != job.id || !can_read_part(m) || !selectable_part(s, m.id) || seen.contains(m.id) { continue }
+        if index.parts.len() >= 256 { return }
+        if find_mail(s.store.mail, m.id) is .Some(i) {
+            if s.store.mail[i].thread != job.id { continue }
+            index.parts.push(thread_part(s.store.mail[i]))
+        } else {
+            let preview = thread_part(m)
+            preview.metadata_only = true
+            index.parts.push(move preview)
+        }
+        seen.put(m.id.clone(), true)
+    }
+    if !seen.contains(selected) { return }
+    // A provider response describes one Gmail thread. Keep local siblings
+    // from the other side of a relay link, including cold header work.
+    for part in s.conversation.parts {
+        if part.thread != job.id && !seen.contains(part.id) && selectable_part(s, part.id) { index.parts.push(part.clone()) }
+    }
+    index.headers = std.mem.replace(mut s.conversation.headers, [])
+    index.cursor = s.conversation.cursor
+    sort_parts(mut index, selected)
+    index.flow = std.mem.replace(mut s.conversation.flow, ThreadFlow {})
+    index.flow.dirty = true
+    s.conversation = move index
+}
+
+priv fn open_part(mut s: App, part: u64) {
+    if s.page != .Reader || part >= s.conversation.parts.len() { return }
+    let id = s.conversation.parts[part].id.clone()
+    s.conversation.pending = ""
+    s.conversation.revision += 1
+    if part == s.conversation.current { return }
+    if !selectable_part(s, id) { notice(mut s, "Message no longer available"); return }
+    if find_mail(s.store.mail, id) is .Some(i) {
+        if s.store.mail[i].thread == s.conversation.parts[part].thread &&
+            (s.store.mail[i].thread == s.conversation.id || thread_member(s, s.current, i)) {
+            read_message(mut s, i)
+        } else { notice(mut s, "Message no longer available") }
+        return
+    }
+    let cached = false
+    if local_mail(s) && (try s.library.lookup.get_str(id)) is .Ok(at) { cached = s.library.entries[at].body > 0 }
+    if s.sample || s.sync.paused && !cached { notice(mut s, "Connect to load this message"); return }
+    s.conversation.pending = id.clone()
+    let job = Job { task: .Message, id: id.clone(), intent: .Part(part), generation: s.conversation.revision,
+        page: s.accounts.serial, query: s.store.account.clone(), request: message_get(id, true) }
+    s.sync.pending.retain { j => !(j.intent is .Part(_)) }
+    enqueue(mut s, move job)
+}
+
+priv fn part_owner(s: App, job: Job) -> bool {
+    s.accounts.serial == job.page && s.store.account == job.query && !s.accounts.target.is_some() &&
+        job.generation == s.conversation.revision && s.conversation.pending == job.id
+}
+
+priv fn valid_part_response(s: App, job: Job, m: Mail) -> bool {
+    if !part_owner(s, job) ||
+        s.page != .Reader || s.current >= s.store.mail.len() || s.store.mail[s.current].thread != s.conversation.id ||
+        job.id != m.id ||
+        !can_read_part(m) || !selectable_part(s, m.id) { return false }
+    linked_part(s, m)
+}
+
+priv fn linked_part(s: App, m: Mail) -> bool {
+    for part in s.conversation.parts {
+        if part.id != m.id || part.thread != m.thread { continue }
+        if m.thread == s.conversation.id { return true }
+        // Metadata-only siblings of a known local member still belong to
+        // that provider thread. They have no local index row until opened.
+        if !s.library.lookup.contains_str(m.id) {
+            for i in 0..s.store.mail.len() {
+                if s.store.mail[i].thread == m.thread && thread_member(s, s.current, i) &&
+                    selectable_part(s, s.store.mail[i].id) { return true }
+            }
+            return false
+        }
+        let a = thread_position(s, s.current) ?? return false
+        let b = s.library.lookup.get_str(m.id) ?? return false
+        return s.library.threads.indexed && b < s.library.threads.nodes.len() &&
+            s.library.threads.nodes[a].group == s.library.threads.nodes[b].group
+    }
+    false
+}

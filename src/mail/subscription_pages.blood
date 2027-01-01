@@ -1,0 +1,38 @@
+namespace boltmail
+
+// Keep an item offset per tab. After a resize the page containing that
+// item stays visible even if the number of columns or rows changes.
+priv struct SubscriptionPages {
+    plans: u64 = 0, lists: u64 = 0, focus: str = ""
+}
+
+priv struct SubscriptionRange {
+    first: u64, past: u64, total: u64, capacity: u64, columns: i64
+}
+
+priv const SUB_LIST_STEP: i64 = 64
+priv const SUB_PLAN_STEP: i64 = 174
+priv const SUB_TOP: i64 = 152
+
+priv fn subscription_range(s: App) -> SubscriptionRange {
+    let count = if s.paid { s.plans.len() } else { s.lists.len() }
+    let anchor = if s.paid { s.sub_pages.plans } else { s.sub_pages.lists }
+    let columns = if s.paid && count > 1 && s.w - sidebar(s) >= 752 { 2i64 } else { 1i64 }
+    let height = std.num.max(0, s.h - SUB_TOP - 16)
+    let step = if s.paid { SUB_PLAN_STEP } else { SUB_LIST_STEP }
+    let rows = std.num.clamp(height / step, 1, if s.paid { 6 } else { 15 })
+    let capacity = (columns * rows).to_u64()
+    let last = if count > 0 { count - 1 } else { 0u64 }
+    let first = std.num.min(anchor, last) / capacity * capacity
+    SubscriptionRange { first, past: std.num.min(first + capacity, count), capacity, total: count, columns }
+}
+
+priv fn step_subscriptions(mut s: App, next: bool) {
+    if s.page != .Lists || s.popup != .None { return }
+    let page = subscription_range(s)
+    if next && page.past == page.total || !next && page.first == 0 { return }
+    let index = if next { page.past } else { page.first - page.capacity }
+    if s.paid { s.sub_pages.plans = index } else { s.sub_pages.lists = index }
+    s.sub_pages.focus = ""
+    s.scroll = 0
+}

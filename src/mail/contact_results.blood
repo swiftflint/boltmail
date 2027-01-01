@@ -1,0 +1,116 @@
+namespace boltmail
+
+// Keep just the ranked suggestions in the composer. Long result sets use
+// references into the active directory, without copying thousands of names.
+@derive(Copy)
+priv enum AddressHit { Directory(u64), History(u64) }
+
+priv fn address_total(s: App) -> u64 { s.aid.people.len() + s.aid.additional.len() }
+
+priv fn further_match(key: str, query: str, words: Vec<str>) -> bool {
+    if query.is_empty() || key.contains(query) { return true }
+    if words.len() < 2 { return false }
+    for word in words { if !key.contains(word) { return false } }
+    true
+}
+
+priv fn additional_contacts(s: App, query: str) -> Vec<AddressHit> {
+    let extra: Vec<AddressHit> = []
+    if s.aid.people.len() < CONTACT_MENU_LIMIT { return extra }
+    let excluded: Set<u64> = []
+    let history: Set<u64> = []
+    for c in s.aid.people {
+        let key = c.email.ascii_lower_str()
+        if directory_row(s.photos.directory, key) is .Some(i) { excluded.insert(i) }
+        if (try s.library.recipients.addresses.get_str(key)) is .Ok(i) { history.insert(i) }
+    }
+    for n in 0..3 {
+        if s.form.fields[n].is_empty() { continue }
+        for part in s.form.fields[n].split(",") {
+            let key = part.trim().ascii_lower_str()
+            if directory_row(s.photos.directory, key) is .Some(i) { excluded.insert(i) }
+            if (try s.library.recipients.addresses.get_str(key)) is .Ok(i) { history.insert(i) }
+        }
+    }
+    let words = query.split_whitespace()
+    if contacts_enabled(s) {
+        for i in 0..s.photos.directory.people.len() {
+            let p = s.photos.directory.people[i]
+            if !excluded.contains(i) && directory_visible(s, p.rank) && further_match(directory_search(p), query, words) {
+                extra.push(.Directory(i))
+            }
+        }
+    }
+    for i in 0..s.library.recipients.people.len() {
+        let p = s.library.recipients.people[i]
+        if history.contains(i) || p.row >= s.library.entries.len() ||
+            !sent_contact_row(s.library.entries[p.row]) || !further_match(p.search, query, words) { continue }
+        if contacts_enabled(s) && directory_row(s.photos.directory, p.email.ascii_lower_str()).is_some() { continue }
+        extra.push(.History(i))
+    }
+    move extra
+}
+
+priv fn address_at(s: App, i: u64) -> Option<Contact> {
+    if i < s.aid.people.len() { return .Some(s.aid.people[i].clone()) }
+    if i >= address_total(s) { return .None }
+    match s.aid.additional[i - s.aid.people.len()] {
+        .Directory(row) => {
+            if row >= s.photos.directory.people.len() || s.aid.contacts_version != s.photos.contacts.revision { return .None }
+            let p = s.photos.directory.people[row]
+            if !directory_visible(s, p.rank) { return .None }
+            let address = directory_email(p)
+            .Some(Contact { name: person_label(directory_label(p), address), email: address.to_owned(), when: 0, sent: false })
+        },
+        .History(row) => {
+            if row >= s.library.recipients.people.len() { return .None }
+            let p = s.library.recipients.people[row]
+            if p.row >= s.library.entries.len() || !sent_contact_row(s.library.entries[p.row]) { return .None }
+            .Some(Contact { name: p.name.clone(), email: p.email.clone(), when: p.when, sent: true })
+        }
+    }
+}
+
+priv fn highlight_address(mut s: App, i: u64) {
+    let row = address_at(s, i) ?? return
+    s.aid.choice = i.to_i64()
+    s.aid.highlighted = move row.email
+}
+
+priv fn restore_highlight(mut s: App, address: str) {
+    for i in 0..s.aid.people.len() {
+        if s.aid.people[i].email.eq_ignore_ascii_case(address) { highlight_address(mut s, i); return }
+    }
+    let key = address.ascii_lower_str()
+    let saved = directory_row(s.photos.directory, key) ?? s.photos.directory.people.len()
+    let sent = s.library.recipients.addresses.get_str(key) ?? s.library.recipients.people.len()
+    for i in 0..s.aid.additional.len() {
+        let same = match s.aid.additional[i] {
+            .Directory(row) => row == saved,
+            .History(row) => row == sent
+        }
+        if same { highlight_address(mut s, i + s.aid.people.len()); return }
+    }
+}
+
+priv fn recent_columns(width: i64) -> u64 { std.num.clamp((width + 8) / 106, 1, 5).to_u64() }
+
+priv fn contact_first(s: App, width: u64) -> u64 {
+    std.num.max(0, s.aid.choice).to_u64() / width * width
+}
+
+priv fn scroll_contacts(mut s: App, f: Frame, input: Input) -> bool {
+    if input.delta == 0 || !offer_contacts(s) || !(target(f, input.x, input.y) is .Recipient(_) | .RecipientPage(_)) { return false }
+    let first = address_total(s)
+    let stop = 0u64
+    for hit in f.hits {
+        if hit.action is .Recipient(i) {
+            first = std.num.min(first, i)
+            stop = std.num.max(stop, i + 1)
+        }
+    }
+    if stop == 0 { return false }
+    if input.delta > 0 && stop < address_total(s) { highlight_address(mut s, stop) }
+    else if input.delta < 0 && first > 0 { highlight_address(mut s, first - 1) }
+    true
+}

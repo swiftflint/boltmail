@@ -1,0 +1,120 @@
+namespace boltmail
+
+// Keep unacknowledged positions off disk and out of alarms. Rendering the
+// overlay also keeps an in-flight calendar refresh from snapping a card back.
+priv struct TimeUndo {
+    id: str = "", calendar: str = "", etag: str = "",
+    start: i64 = 0, end: i64 = 0, expected_start: i64 = 0, expected_end: i64 = 0
+}
+
+priv fn overlay_moves(mut s: App) {
+    if s.sync.shifted.is_empty() { return }
+    let (a, b) = bounds(s.day, s.period)
+    for moved in s.sync.shifted {
+        s.shown.retain { e => e.calendar != moved.calendar || e.id != moved.id }
+        if calendar_visible(s.store.calendars, moved.calendar) && overlaps(moved, a * DAY, b * DAY) {
+            s.shown.push(moved.clone())
+        }
+    }
+    s.shown.sort_by { x, y => x.start.cmp(y.start) }
+}
+
+priv fn shift_job(e: Event, zone: str) -> Job {
+    // A drag is a time-only edit. Keep guests, Meet, reminder overrides and
+    // recurrence intact. Only the explicit editor can send guest emails.
+    let url = "${event_path(e.calendar)}/${encode(e.id)}?sendUpdates=none"
+    let body = "{\"start\":${endpoint_time(e.start, false, zone)},\"end\":${endpoint_time(e.end, false, zone)}}"
+    Job { task: .MoveEvent, id: e.id.clone(), aux: e.calendar.clone(), first: e.start, last: e.end,
+        background: true, request: Request { url, body, method: "PATCH", etag: e.etag.clone() } }
+}
+
+priv fn queue_shift(mut s: App, move event: Event) {
+    let job = shift_job(event, s.zone)
+    if event_index(s.sync.shifted, event.calendar, event.id) is .Some(i) {
+        s.sync.shifted[i] = move event
+        // Coalesce a rapid second drag, or an Undo, before dispatch. If the
+        // first patch is already in transit, rebase once its new etag arrives.
+        for j in mut s.sync.pending {
+            if j.task == .MoveEvent && j.id == job.id && j.aux == job.aux {
+                if j.chat_turn != 0 { chat_move_replaced(mut s.chat, j.chat_turn) }
+                j = move job
+                break
+            }
+        }
+        return
+    }
+    s.sync.shifted.push(move event)
+    s.sync.pending.push(move job)
+}
+
+priv fn change_time(mut s: App, move event: Event, start: i64, end: i64, undoing: bool) {
+    if !draggable(event) || end <= start || event.calendar == MAIL_CAL { return }
+    if !s.sample && (s.sync.paused || event.etag.is_empty() || s.zone.is_empty()) {
+        notice(mut s, "Refresh Calendar before moving this event")
+        return
+    }
+    let undo = TimeUndo { id: event.id.clone(), calendar: event.calendar.clone(), etag: event.etag.clone(),
+        start: event.start, end: event.end, expected_start: start, expected_end: end }
+    let resized = event.end - event.start != end - start
+    event.start = start
+    event.end = end
+    event.utc_start = 0
+    if s.sample { put_event(mut s.store, move event) }
+    else { queue_shift(mut s, move event) }
+    rebuild_calendar(mut s)
+    if undoing { notice(mut s, "Original time restored"); return }
+    notice(mut s, if resized { "Duration changed" } else { "Event moved" })
+    s.time_undo = move undo
+    s.toast_end = s.seconds + 7
+}
+
+priv fn undo_time(mut s: App) {
+    if s.time_undo.id.is_empty() || s.toast_end <= s.seconds { return }
+    let u = std.mem.replace(mut s.time_undo, TimeUndo {})
+    let current = if event_index(s.sync.shifted, u.calendar, u.id) is .Some(i) { s.sync.shifted[i].clone() }
+        else if event_index(s.store.events, u.calendar, u.id) is .Some(i) { s.store.events[i].clone() }
+        else { return notice(mut s, "This event is no longer available") }
+    if current.start != u.expected_start || current.end != u.expected_end || current.etag != u.etag {
+        notice(mut s, "The event changed. Check its time in Calendar.")
+        return
+    }
+    change_time(mut s, move current, u.start, u.end, true)
+}
+
+priv fn reject_shift(mut s: App, j: Job, status: i32) {
+    let i = event_index(s.sync.shifted, j.aux, j.id) ?? return
+    let _ = s.sync.shifted.remove(i) ?? return
+    refresh_calendar_view(mut s)
+    if status == 412 || status == 404 {
+        notice(mut s, "The event changed in Google Calendar. Refreshing…")
+        request_events(mut s)
+    } else {
+        notice(mut s, "Couldn’t save the move. Original time restored.")
+        if status <= 0 || status >= 500 { s.sync.next_calendar = s.seconds + 10 }
+    }
+}
+
+priv fn shift_saved(mut s: App, j: Job, root: std.json.Cursor) needs { Platform } {
+    let i = event_index(s.sync.shifted, j.aux, j.id) ?? return
+    let latest = s.sync.shifted.remove(i) ?? return
+    let index = calendar_index(s.store.calendars, j.aux) ?? 0
+    let cal = if index < s.store.calendars.len() { s.store.calendars[index].clone() }
+        else { Calendar { id: j.aux.clone(), name: "", writable: true } }
+    let changed = latest.start != j.first || latest.end != j.last
+    let saved = display_event(root, cal, index, utc_view(s))
+    if saved is .Some(event) && event.id == j.id && !event.etag.is_empty() {
+        if s.time_undo.id == j.id && s.time_undo.calendar == j.aux { s.time_undo.etag = event.etag.clone() }
+        if changed && draggable(event) {
+            latest.etag = event.etag.clone()
+            queue_shift(mut s, move latest)
+        }
+        put_event(mut s.store, move event)
+        note_change(mut s)
+        // Discard any older partial pages from before the successful write.
+        if !s.sync.cal_events.is_empty() { request_events(mut s) }
+    } else {
+        notice(mut s, "Checking the saved time with Calendar…")
+        request_events(mut s)
+    }
+    refresh_calendar_view(mut s)
+}

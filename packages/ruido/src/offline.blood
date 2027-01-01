@@ -1,0 +1,27 @@
+namespace ruido
+
+@derive(Copy, Eq, Show)
+pub enum Error { UnknownCue, InvalidRate, TooLong }
+
+priv fn validate_rate(rate: u32) fails { Error } {
+    if rate < 1000 || rate > 192000 { fail .InvalidRate }
+}
+
+/// Render one cue to interleaved stereo PCM, using the same mixer as Engine.
+pub fn render_to_buffer(cue: Cue, theme: Theme, options: RenderOptions) -> audio.Buffer fails { Error } {
+    validate_rate(options.sample_rate)?
+    let seconds = duration(cue, theme, options)
+    let frames = (seconds * options.sample_rate.to_f64()).ceil()
+    if !frames.is_finite() || frames < 1.0 || frames > 28800000.0 { fail .TooLong }
+    let m = mixer(options.sample_rate, options.seed)
+    let _ = schedule(mut m, "", cue, theme, options.play, false, 0.0)
+    let buf = audio.Buffer.silent(options.sample_rate, frames.to_u64())
+    read_samples(mut m, mut buf.samples)
+    move buf
+}
+
+pub fn Registry.render(registry: Registry, name: str, options: RenderOptions) -> audio.Buffer fails { Error } {
+    let theme = registry.get_theme(options.play.theme)
+    let .Some(cue) = theme.cues.get_view(name) else { fail .UnknownCue }
+    render_to_buffer(cue, theme, options)?
+}

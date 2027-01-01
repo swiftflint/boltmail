@@ -1,0 +1,148 @@
+namespace boltmail
+
+test "compose refuses header injection, invalid recipients and empty sends" {
+    let draft = Draft { to: "team@example.com", subject: "Hello" }
+    assert compose_request(draft, "me@example.com", true).is_none()
+    assert compose_request(draft, "me@example.com", false).is_some()
+    draft.text = "ok"
+    draft.subject = "Hi\r\nCc: other@example.com"
+    assert compose_request(draft, "me@example.com", true).is_none()
+    draft.subject = "Test"
+    draft.to = "team@example.com\nBcc: stranger@example.com"
+    assert compose_request(draft, "me@example.com", true).is_none()
+    assert addresses("test+hello@example.com, a@b.com")
+    assert !addresses("name@local")
+    assert !addresses("@example.com")
+}
+
+test "Gmail send encodes UTF-8 MIME and preserves reply headers" {
+    let draft = Draft { to: "person@example.com", text: "Hello!\nWorld.", subject: "Re: café",
+        thread: "a1b2", in_reply_to: "<thread@example.com>" }
+    let request = compose_request(draft, "me@example.com", true) ?? return assert_failed()
+    assert request.method == "POST" && request.url.ends_with("/messages/send")
+    let root = std.json.Cursor.new(request.body)
+    assert field(root, "threadId") == "a1b2"
+    let bytes = std.enc.base64_decode_vec(field(root, "raw"), .UrlNoPad)?
+    let text = std.text.from_utf8(bytes)?
+    assert text.contains("Subject: =?UTF-8?B?")
+    assert text.contains("In-Reply-To: <thread@example.com>\r\n")
+    assert text.contains(std.enc.base64_str("Hello!\r\nWorld.", .Standard))
+}
+
+priv fn assert_failed() { assert false }
+
+test "inline calendar attachments remain attached when editing drafts" {
+    let parts = Content { draft: true }
+    read_payload(std.json.Cursor.new(r#"{"filename":"invite.ics","mimeType":"text/calendar","body":{"size":2,"data":"SGk="}}"#), mut parts, 0)
+    assert parts.attachments.len() == 1 && parts.attachments[0].data == "SGk=" && parts.invite.is_empty()
+}
+
+test "remote draft parts are checked and staged before opening the saved draft" {
+    provide { Platform } {
+        let s = App { sample: false, store: sample_account(30000000) }
+        s.sync.session_only = true
+        s.current = 0
+        s.store.mail[0].loaded = true
+        s.store.mail[0].flags.draft = true
+        s.store.mail[0].draft_id = "stable"
+        s.store.mail[0].attachments = [Attachment { id: "part", name: "file.txt", size: 2 }]
+        write_message(mut s, .EditDraft)
+        let job = s.sync.pending.remove(0)?
+        assert job.task == .DraftPart && job.request.url.contains("/attachments/part?")
+        let data = std.json.Cursor.new(r#"{"data":"SGk=","size":2}"#)
+        s.sync.draft_intent = ""
+        receive_draft_part(mut s, job, data)
+        assert s.staged.is_empty() && s.page != .Compose
+        write_message(mut s, .EditDraft)
+        let short = s.sync.pending.remove(0)?
+        receive_draft_part(mut s, short, std.json.Cursor.new(r#"{"data":"SA==","size":2}"#))
+        assert s.staged.is_empty() && s.sync.draft_intent.is_empty()
+        write_message(mut s, .EditDraft)
+        let retry = s.sync.pending.remove(0)?
+        receive_draft_part(mut s, retry, data)
+        assert s.page == .Compose && s.draft.draft_id == "stable"
+        assert s.draft.attachments.len() == 1 && s.staged.len() == 1
+        assert s.draft.attachments[0].staged == s.staged[0]
+        assert retire_parts(mut s, true)
+    }
+}
+
+test "only unambiguous HTTPS tracking links are interactive" {
+    assert https_host("https://www.ups.com/track?tracknum=1").is_some()
+    assert https_host("https://ups.com@evil.example/").is_none()
+    assert https_host("file:///etc/hosts").is_none()
+    assert https_host("https://example.com/\n").is_none()
+}
+
+test "staged mail uses the Gmail media endpoints for new, reply and saved draft writes" {
+    let part = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQ"
+    let d = Draft { to: "team@example.com", subject: "Proof", thread: "thread1", text: "Attached.",
+        attachments: [Attachment { id: "", name: "Sample résumé.pdf", staged: part.clone(), size: 131072 }] }
+    for saved in [false, true] {
+        d.draft_id = if saved { "d1" } else { "" }
+        for sending in [false, true] {
+            let req = compose_request(d, "me@example.com", sending) ?? return assert_failed()
+            let route = if saved { if sending { "drafts/send" } else { "drafts/d1" } }
+                else if sending { "messages/send" } else { "drafts" }
+            assert req.streaming && req.url == "$UPLOAD/$route?uploadType=multipart"
+            assert (req.method == "PUT") == (saved && !sending)
+            assert req.body.contains("\u{0}$part:131072\u{0}")
+            assert req.body.contains("\"threadId\":\"thread1\"") && req.body.contains("message/rfc822")
+            assert req.body.contains("filename*=UTF-8''Sample%20r%C3%A9sum%C3%A9.pdf")
+            assert req.body.contains("\"id\":\"d1\"") == (sending && saved)
+            assert req.body.len() < 1500
+        }
+    }
+    d.attachments[0].staged = "../private"
+    assert compose_request(d, "me@example.com", true).is_none()
+    d.attachments[0].staged = part
+    d.attachments[0].size = MAIL_FILE_BYTES
+    let limit = compose_request(d, "me@example.com", true) ?? return assert_failed()
+    assert limit.streaming && limit.body.len() < 1500
+    d.attachments[0].size += 1
+    assert compose_request(d, "me@example.com", true).is_none()
+    d.attachments[0].size = MAIL_FILE_BYTES - 2
+    d.attachments.push(Attachment { id: "", name: "hi.txt", size: 2, data: "SGk=" })
+    assert draft_error(d, true).is_empty()
+    d.attachments[0].size += 1
+    assert draft_error(d, true) == "Attachments exceed 25 MB."
+}
+
+test "attachment ownership follows parked tabs, the outbox and a recovered draft" {
+    let file = Attachment { id: "", name: "a.pdf", size: 53, staged: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQ" }
+    let s = App { store: sample_account(29001080) }
+    begin_compose(mut s, Draft { attachments: [file.clone()] }, "", 4)
+    s.form.dirty = true
+    park_compose(mut s)
+    assert active_parts(s) == [file.staged.clone()]
+    let saved = std.json.decode<Recovery>(recovery_record(mut s))?
+    let next = App { store: sample_account(29001080) }
+    restore_editors(mut next, move saved)
+    assert active_parts(next) == active_parts(s)
+    next.queue.push(Queued { id: "local", when: 200, draft: next.draft.clone() })
+    next.draft = Draft {}
+    assert active_parts(next) == [file.staged.clone()]
+}
+
+test "the preview deck skips unsupported files, preserves aspect and ignores a retired download" {
+    let a = Attachment { name: "photo.JPG", id: "image", size: 404 }
+    let b = Attachment { name: "archive.zip", id: "bin", size: 500 }
+    let c = Attachment { name: "Notes.md", id: "doc", size: 600 }
+    assert preview_kind(a) == .Picture && preview_kind(b) == .None && preview_kind(c) == .Text
+    assert preview_kind(Attachment { name: "big.png", id: "large", size: 6291457 }) == .None
+    assert file_fit(ImageSize { width: 900, height: 600 }, rect(10, 10, 60, 60)) == rect(10, 20, 60, 40)
+    let s = App { page: .Compose, w: 600, h: 420 }
+    s.draft.attachments = [a.clone(), b.clone(), c.clone()]
+    show_file(mut s, 0)
+    assert s.popup == .Preview && step_file(s, true) == .PreviewFile(2)
+    show_file(mut s, 2)
+    assert step_file(s, true) == .PreviewFile(0) && step_file(s, false) == .PreviewFile(0)
+    s.page = .Reader
+    s.store = sample_account(29001080)
+    s.store.mail[0].attachments = [a]
+    s.files.waiting = true
+    let j = Job { task: .FilePreview, id: s.store.mail[0].id.clone(), aux: "image", request: Request { url: "" } }
+    assert current_file(s, j)
+    s.files.generation += 1
+    assert !current_file(s, j)
+}

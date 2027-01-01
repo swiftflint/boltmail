@@ -1,0 +1,54 @@
+<div class="setup">
+  <h1>Setup <em>guide</em></h1>
+  <nav class="provider-nav" aria-label="Account guides">
+    <a href="/setup" aria-current="page"><img width="16" height="16" src="/icons/google.svg" alt="">Google</a><a href="/outlook"><img width="16" height="16" src="/icons/microsoft.svg" alt="">Microsoft</a><a href="/custom-mail"><img width="17" height="17" src="/icons/mailbox.svg" alt="">Other mailbox</a>
+  </nav>
+  <p class="lead">Connect Gmail and Google Calendar through your own Google Cloud project. Choose <strong>Google</strong> in the account picker.</p>
+
+  <ol class="steps">
+    <li>
+      <h2>Enable Google APIs</h2>
+      <p>Choose or create a project in Google Cloud. Use the same project for all four steps.</p>
+      <p><a href="https://console.cloud.google.com/flows/enableapi?apiid=gmail.googleapis.com,calendar-json.googleapis.com,people.googleapis.com" target="_blank" rel="noopener noreferrer">Enable Gmail, Calendar and People</a></p>
+      <p class="hint">Skipping Google Contacts? Turn it off in Boltmail and <a href="https://console.cloud.google.com/flows/enableapi?apiid=gmail.googleapis.com,calendar-json.googleapis.com" target="_blank" rel="noopener noreferrer">enable only Gmail and Calendar</a>.</p>
+    </li>
+    <li>
+      <h2>Set up the consent screen</h2>
+      <p>Open <a href="https://console.cloud.google.com/auth/overview" target="_blank" rel="noopener noreferrer">Google Auth Platform</a>. Choose <strong>Get started</strong> if prompted. Enter an app name, a support email and your contact address. For a personal Gmail account, choose <strong>External</strong>.</p>
+      <p>While your project is in <strong>Testing</strong>, open <a href="https://console.cloud.google.com/auth/audience" target="_blank" rel="noopener noreferrer">Audience</a>. Under <strong>Test users</strong>, add each account you plan to connect and save.</p>
+    </li>
+    <li>
+      <h2>Add permissions</h2>
+      <p>In Boltmail, select <strong>Copy scopes and open Data Access</strong>. In <a href="https://console.cloud.google.com/auth/scopes" target="_blank" rel="noopener noreferrer">Data Access</a>, choose <strong>Add or remove scopes</strong>. Paste the list into <strong>Manually add scopes</strong>, then select <strong>Add to table</strong>, <strong>Update</strong> and <strong>Save</strong>.</p>
+      <details>
+        <summary>View the default scopes</summary>
+        <p>These eight scopes include Google Contacts. Omit the last two if you turned Contacts off. Use the in-app list if you configured Pub/Sub.</p>
+        <pre tabindex="0" aria-label="Google OAuth scopes"><code>openid
+https://www.googleapis.com/auth/userinfo.email
+https://www.googleapis.com/auth/userinfo.profile
+https://mail.google.com/
+https://www.googleapis.com/auth/calendar.calendarlist.readonly
+https://www.googleapis.com/auth/calendar.events
+https://www.googleapis.com/auth/contacts.readonly
+https://www.googleapis.com/auth/contacts.other.readonly</code></pre>
+        <p>Gmail’s full mail scope allows permanent deletion. Boltmail needs this scope for IMAP indexing. Its indexer only reads mailbox information. <a href="/privacy">How Boltmail uses your data</a></p>
+      </details>
+    </li>
+    <li>
+      <h2>Create a Desktop app client</h2>
+      <p>In <a href="https://console.cloud.google.com/auth/clients" target="_blank" rel="noopener noreferrer">Clients</a>, choose <strong>Create client</strong>. Set the application type to <strong>Desktop app</strong>, name it Boltmail and click <strong>Create</strong>. Download the JSON file while the dialog is open.</p>
+      <p class="hint">Keep the file private. Import it only in the desktop app.</p>
+    </li>
+  </ol>
+
+  <section class="finish">
+    <h2>Back in Boltmail</h2>
+    <p>Click <strong>Choose JSON file</strong> or drop the file onto the setup window. Review the details, select <strong>Save client</strong>, then select <strong>Google</strong> or <strong>Continue with Google</strong>. Sign in with an account you added in step 2.</p>
+    <p class="hint">Google’s <a href="https://support.google.com/cloud/answer/15549945" target="_blank" rel="noopener noreferrer">testing authorizations</a> expire after seven days. When prompted, sign in again with your saved client.</p>
+  </section>
+  <section class="finish">
+    <h2>Switch accounts</h2>
+    <p>Click your avatar and choose <strong>Add account</strong>. Swipe left or right over the sidebar to change mailboxes. Each account keeps its own inbox, drafts and calendar.</p>
+  </section>
+  <footer><a href="/">Back to Boltmail</a></footer>
+</div>

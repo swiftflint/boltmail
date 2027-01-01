@@ -1,0 +1,157 @@
+namespace boltmail
+
+priv const SOURCE_ROW: i64 = 21
+priv const SOURCE_HEAD: i64 = 41
+priv const SOURCE_FOLD: i64 = 32
+
+priv fn diff_change(text: str) -> u8 {
+    if text.starts_with("@@") { return 3 }
+    if text.starts_with("+") && !text.starts_with("+++ ") { return 1 }
+    if text.starts_with("-") && !text.starts_with("--- ") { return 2 }
+    0
+}
+
+priv fn number_gutter(count: u64) -> i64 {
+    if count < 2 { 14 } else if count < 100 { 42 } else if count < 1000 { 50 } else { 64 }
+}
+
+// Measure only the visible portion of folded reviews. Ranges stay in the
+// original UTF-8 text, so wrapping and tab stops never change copied code.
+priv fn layout_source(mut form: Form, mut layout: ReadingLayout, m: Mail, input: CodeBlock, index: u64) needs { Window } {
+    let block = input
+    block.first = layout.rows.len()
+    let text = m.body
+    let at = block.range.start
+    let end = block.range.end
+    let left = number_gutter(block.lines)
+    let right = std.num.max(left + 16, layout.width - 13)
+    let n: u64 = 0
+    let open = layout.expanded.contains(at)
+    let pos = index
+    let tab = std.num.max(8, Window.measure("    ", 13, MONO))
+    while at < end {
+        let lf = text[at..end].find("\n") ?? end - at
+        let last = at + lf
+        let kind = if block.diff { diff_change(text[at..last]) } else { 0u8 }
+        n += 1
+        let number = n.to_u32()
+        loop {
+            let start = at
+            let first = layout.fragments.len()
+            let x = left
+            while at < last && x < right {
+                while pos < m.spans.len() && m.spans[pos].end <= at { pos += 1 }
+                let stop = text.floor_char_boundary(std.num.min(last, at + 256))
+                let link = 0u64
+                if pos < m.spans.len() {
+                    stop = std.num.min(stop, m.spans[pos].end)
+                    link = m.spans[pos].link
+                }
+                let take = at + 1
+                let advance = tab - (x - left) % tab
+                if text.byte(at) != 9 {
+                    stop = at + (text[at..stop].find("\t") ?? stop - at)
+                    take = fit_offset(text, TextLine { start: at, end: stop }, right - x, 13, MONO)
+                    if take == at {
+                        if at > start { break }
+                        take = std.num.min(stop, std.text.next_grapheme(text, at))
+                    }
+                    if take < stop && take > at + 10 {
+                        let space = take
+                        while space > at && text.byte(space - 1) != 32 { space -= 1 }
+                        if space > at + (take - at) / 2 { take = space }
+                    }
+                    advance = Window.measure(text[at..take], 13, MONO)
+                }
+                layout.fragments.push(Fragment { range: TextLine { start: at, end: take }, style: block.style, link, x, width: advance })
+                x += advance
+                at = take
+                if at < stop && text.byte(at - 1) != 9 { break }
+            }
+            let height = SOURCE_ROW + (if layout.rows.len() == block.first { SOURCE_HEAD } else { 0i64 })
+            form.lines.push(TextLine { start, end: at })
+            layout.rows.push(ReadingRow { y: layout.height, natural: layout.height, height, first, end: layout.fragments.len(),
+                quote: false, code: (layout.blocks.len() + 1).to_u32(), number, change: kind })
+            layout.height += height
+            number = 0
+            if !open && layout.rows.len() - block.first >= 9 && (at < last || last + 1 < end) { block.compact = true; break }
+            if at >= last { break }
+        }
+        if block.compact { break }
+        at = last + 1
+    }
+    block.end = layout.rows.len()
+    block.fold = block.compact || block.end - block.first > 9
+    let tail = if block.fold { SOURCE_FOLD + 7 } else { 10i64 }
+    layout.rows[block.end - 1].height += tail
+    layout.height += tail
+    layout.blocks.push(block)
+}
+
+priv fn source_card(s: App, mut f: Frame, index: u64, x: i64, y: i64, width: i64, view: Rect) needs { Window } {
+    let layout = s.reader.layout
+    let block = layout.blocks[index]
+    let top = y + layout.rows[block.first].y
+    let last = layout.rows[block.end - 1]
+    let bottom = y + last.y + last.height
+    let p = f.p
+    let surface = if f.dark { 0x202022u32 } else { 0xf8f8fau32 }
+    let rule = if f.dark { 0x333336u32 } else { 0xe9e9edu32 }
+    box(x, top, width, bottom - top, 11, rule)
+    box(x + 1, top + 1, width - 2, bottom - top - 2, 10, surface)
+    if top + SOURCE_HEAD >= view.y {
+        let name = language_name(block.style)
+        let cy = top + 17
+        label(name, x + 14, cy, width - 105, 12, 580, p.secondary)
+        if block.lines > 1 {
+            let offset = Window.measure(name, 12, 580) + 24
+            label("${block.lines} lines", x + offset, cy, width - offset - 88, 12, 430, p.muted)
+        }
+        let action = Action.CopyBlock(index)
+        let copied = s.copied_until > s.seconds && s.copied_id == "block:${s.store.mail[s.current].id}:${block.range.start}"
+        let area = rect(x + width - 78, top + 4, 72, 26)
+        if f.hover == action { fill(area, 7, p.shade) }
+        let ink = if copied { p.green } else if f.hover == action { p.ink } else { p.secondary }
+        glyph(if copied { "check" } else { "copy" }, area.x + 14, cy, 13, ink)
+        label(if copied { "Copied" } else { "Copy" }, area.x + 26, cy, 46, 12, 510, ink)
+        hit(mut f, area, action)
+        line(x + 1, top + 33, width - 2, rule)
+    }
+    if block.fold && bottom - SOURCE_FOLD <= view.y + view.h {
+        let action = Action.FoldBlock(index)
+        let more = if block.compact { "Show full block" } else { "Show less" }
+        let cy = bottom - SOURCE_FOLD / 2 - 1
+        let ink = if f.hover == action { p.ink } else { p.secondary }
+        line(x + 1, bottom - SOURCE_FOLD, width - 2, rule)
+        label(more, x + 15, cy, width - 30, 12, 520, ink)
+        hit(mut f, rect(x, bottom - SOURCE_FOLD, width, SOURCE_FOLD), action)
+    }
+}
+
+priv fn draw_source(s: App, mut f: Frame, i: u64, first: u64, x: i64, y: i64, width: i64, view: Rect, m: Mail) needs { Window } {
+    let layout = s.reader.layout
+    let row = layout.rows[i]
+    let index = row.code.to_u64() - 1
+    let block = layout.blocks[index]
+    if i == first || i == block.first { source_card(s, mut f, index, x, y, width, view) }
+    let top = y + row.y + (if i == block.first { SOURCE_HEAD } else { 0i64 })
+    let p = f.p
+    let ink = if f.dark { 0xe2e3e7u32 } else { 0x303139u32 }
+    if row.change > 0 {
+        let hue = if row.change == 1 { p.green } else if row.change == 2 { p.red } else { p.blue }
+        tint(rect(x + 1, top, width - 2, SOURCE_ROW), 0, hue, if f.dark { 31 } else { 21 })
+        ink = if row.change == 1 { if f.dark { 0x9fe5b4 } else { 0x176839 } }
+            else if row.change == 2 { if f.dark { 0xffaaa6 } else { 0xa82c35 } }
+            else if f.dark { 0xa1c7ff } else { 0x3c5a95 }
+    }
+    if block.lines > 1 && row.number > 0 {
+        right("${row.number}", x + 4, top + SOURCE_ROW / 2, number_gutter(block.lines) - 18, 11, MONO, f.p.muted)
+    }
+    for j in row.first..row.end {
+        let item = layout.fragments[j]
+        let r = rect(x + item.x, top, item.width + 1, SOURCE_ROW)
+        if m.body.byte(item.range.start) == 9 { continue }
+        colored_run(mut f, s.form, 0, item.range, r, view, 13, MONO, s.popup == .None, false, if item.link > 0 { p.blue } else { ink })
+        if item.link > 0 && !s.selecting { inline_link(mut f, m, item.link, r, view, true) }
+    }
+}

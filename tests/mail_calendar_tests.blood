@@ -1,0 +1,233 @@
+namespace boltmail
+
+priv fn invitation_state() -> App {
+    let now = local_stamp("2026-12-26", "11:00") ?? 0
+    let day = date_key("2027-07-10") ?? 0
+    let account = "alex@example.test"
+    let store = Store { account: account.clone(), mail: [invite_sample()],
+        calendars: [Calendar { id: account, name: "Me", writable: true, primary: true }] }
+    let s = App { store, now, day, sample: false, zone: "Etc/UTC" }
+    s.sync.verified = true
+    s.store.mail[0].invite = invite_ics()
+    s.store.mail[0].loaded = true
+    move s
+}
+
+priv fn google_invite(tag: str) -> str {
+    "{\"id\":\"cal23\",\"iCalUID\":\"id-123@example.test\",\"etag\":${quote(tag)},\"summary\":\"Planning, fall\",\"start\":{\"dateTime\":\"2027-07-10T13:30:00Z\"},\"end\":{\"dateTime\":\"2027-07-10T15:00:00Z\"},\"extendedProperties\":{\"private\":{\"boltmailCopy\":\"1\"}}}"
+}
+
+test "background mail adds a calendar entry without opening the message, duplicates or an RSVP" {
+    provide { Platform } {
+        let s = invitation_state()
+        scan_invitation(mut s, 0, [])
+        scan_invitation(mut s, 0, [])
+        rebuild_calendar(mut s)
+        assert s.store.mail[0].flags.unread && !s.store.mail[0].opened
+        assert s.shown.len() == 1 && s.shown[0].calendar == MAIL_CAL && !s.shown[0].editable
+        assert s.store.invitations.len() == 1 && s.sync.background.len() == 1
+        let job = s.sync.background.remove(0)?
+        assert job.task == .EventProbe && job.request.url.contains("iCalUID=id-123%40example.test")
+        receive_probe(mut s, job, std.json.Cursor.new(r#"{"items":[]}"#))
+        assert s.sync.background.is_empty() && s.sync.pending.is_empty()
+        let cached = cache_mailbox(s)
+        assert !cached.contains("BEGIN:VCALENDAR") && !cached.contains("boltmail:from-mail")
+        let restored = std.json.Cursor.new(cached).decode<Store>() ?? return assert_failed()
+        s.store = move restored
+        rebuild_calendar(mut s)
+        assert s.shown.len() == 1 && !s.store.mail[0].loaded
+        find_invitation(mut s)
+        assert s.popup == .Appointment && s.shown[s.event].title == "Planning, fall"
+        mail_event_action(mut s, .HideMailEvent)
+        assert s.shown.is_empty() && s.store.invitations[0].dismissed
+        scan_invitation(mut s, 0, [])
+        assert s.sync.pending.is_empty()
+        for request in s.sync.background { assert request.request.method == "GET" }
+    }
+}
+
+test "spam, unverified, muted, sent, trash and deliberately disabled scans never add a meeting" {
+    provide { Platform } {
+        for i in 0..8 {
+            let s = invitation_state()
+            match i {
+                0 => s.store.mail[0].verified = false,
+                1 => s.store.mail[0].flags.spam = true,
+                2 => s.store.mail[0].flags.sent = true,
+                3 => s.store.mail[0].flags.trash = true,
+                4 => s.store.mail[0].misleading_link = true,
+                5 => s.prefs.auto_events = false,
+                6 => s.prefs.rules.push(Preference { sender: "jules@example.test", mode: "quiet" }),
+                _ => s.store.mail[0].subject = "Claim your prize, verify your password"
+            }
+            scan_invitation(mut s, 0, [])
+            assert s.store.invitations.is_empty() && s.sync.background.is_empty()
+        }
+    }
+}
+
+test "newest signed revision wins, cancellation survives replay and another sender cannot override it" {
+    provide { Platform } {
+        let s = invitation_state()
+        scan_invitation(mut s, 0, [])
+        let first = s.store.invitations[0].clone()
+        let raw = invite_ics().replace("SEQUENCE:2", "SEQUENCE:3").replace("093000", "113000")
+        s.store.mail[0].id = "bb33"
+        s.store.mail[0].invite = raw.clone()
+        scan_invitation(mut s, 0, [])
+        rebuild_calendar(mut s)
+        assert s.shown.len() == 1 && s.shown[0].start == first.start + 120
+        let fake = first.clone()
+        fake.source = "attacker"
+        fake.sequence = 7
+        fake.sender = "intruder@example.test"
+        accept_invitations(mut s, [fake])
+        assert s.store.invitations[0].sequence == 3
+        s.store.mail[0].id = "cc34"
+        s.store.mail[0].invite = raw.replace("METHOD:REQUEST", "METHOD:CANCEL").replace("SEQUENCE:3", "SEQUENCE:4")
+        scan_invitation(mut s, 0, [])
+        accept_invitations(mut s, [first])
+        rebuild_calendar(mut s)
+        assert s.shown.is_empty() && s.store.invitations[0].cancelled
+        let obsolete = s.sync.background.remove(0)?
+        receive_probe(mut s, obsolete, std.json.Cursor.new("{\"items\":[${google_invite("old")}]}" ))
+        assert s.store.events.is_empty()
+    }
+}
+
+test "Google Calendar takes precedence, a declined invitation stays hidden, and no existing event is imported" {
+    provide { Platform } {
+        let s = invitation_state()
+        s.prefs.copy_events = true
+        scan_invitation(mut s, 0, [])
+        let job = s.sync.background.remove(0)?
+        let data = "{\"items\":[${google_invite("remote")}]}"
+        receive_probe(mut s, job, std.json.Cursor.new(data))
+        assert s.shown.len() == 1 && s.shown[0].id == "cal23"
+        assert s.store.invitations[0].remote == "cal23" && s.store.invitations[0].owned.is_empty()
+        assert s.sync.background.is_empty()
+        s.store.events[0].declined = true
+        rebuild_calendar(mut s)
+        assert s.shown.is_empty()
+        receive_probe(mut s, job, std.json.Cursor.new(r#"{"items":[]}"#))
+        assert s.store.invitations[0].dismissed && s.sync.background.is_empty()
+    }
+}
+
+test "private copy uses import without attendees and will only update or cancel its original ETag" {
+    provide { Platform } {
+        let s = invitation_state()
+        s.prefs.copy_events = true
+        scan_invitation(mut s, 0, [])
+        let check = s.sync.background.remove(0)?
+        receive_probe(mut s, check, std.json.Cursor.new(r#"{"items":[]}"#))
+        let copy = s.sync.background.remove(0)?
+        assert valid_calendar_copy(s, copy) && copy.task == .ImportEvent
+        assert copy.request.method == "POST" && copy.request.url.ends_with("/events/import")
+        assert !copy.request.body.contains("attendees") && !copy.request.body.contains("organizer")
+        assert field(std.json.Cursor.new(copy.request.body), "visibility") == "private"
+        s.prefs.copy_events = false
+        assert !valid_calendar_copy(s, copy)
+        s.prefs.copy_events = true
+        private_event_result(mut s, copy, std.json.Cursor.new(google_invite("server1")))
+        assert s.store.invitations[0].owned == "cal23" && s.shown.len() == 1
+        s.store.mail[0].id = "ab13"
+        s.store.mail[0].invite = invite_ics().replace("SEQUENCE:2", "SEQUENCE:3").replace("093000", "113000")
+        scan_invitation(mut s, 0, [])
+        let update = s.sync.background.remove(0)?
+        receive_probe(mut s, update, std.json.Cursor.new("{\"items\":[${google_invite("edited-by-user")}]}" ))
+        assert s.sync.background.is_empty()
+        let stored = "{\"items\":[${google_invite("server1")}]}"
+        receive_probe(mut s, update, std.json.Cursor.new(stored))
+        let change = s.sync.background.remove(0)?
+        assert valid_calendar_copy(s, change) && change.task == .ReviseEvent && change.request.etag == "server1"
+        assert change.request.method == "PATCH" && change.request.url.ends_with("/cal23?sendUpdates=none")
+        s.store.mail[0].id = "ab14"
+        s.store.mail[0].invite = invite_ics().replace("SEQUENCE:2", "SEQUENCE:4").replace("METHOD:REQUEST", "METHOD:CANCEL")
+        scan_invitation(mut s, 0, [])
+        assert !valid_calendar_copy(s, change)
+        let cancel = s.sync.background.remove(0)?
+        receive_probe(mut s, cancel, std.json.Cursor.new(stored))
+        let remove = s.sync.background.remove(0)?
+        assert valid_calendar_copy(s, remove) && remove.task == .RemoveCopy
+        assert remove.request.method == "DELETE" && remove.request.etag == "server1"
+        private_event_result(mut s, remove, std.json.Cursor.new(""))
+        assert s.shown.is_empty() && s.store.invitations[0].cancelled
+    }
+}
+
+test "attachment scans coalesce bursts without a perpetual timer and stop when disabled" {
+    provide { Platform } {
+        let s = invitation_state()
+        s.seconds = 300
+        s.store.mail[0].loaded = false
+        s.store.mail[0].invite = ""
+        s.store.mail[0].subject = "Workshop"
+        assert !likely_invitation(s.store.mail[0])
+        scan_new_attachments(mut s)
+        let first = s.sync.background.remove(0)?
+        assert first.query == "attachments" && first.request.url.contains("filename%3Aics")
+        ingest_listing(mut s, first, std.json.Cursor.new(r#"{"messages":[{"id":"ab12"},{"id":"unknown-id"}]}"#))
+        assert s.sync.background.len() == 1 && s.sync.background[0].task == .Message
+        assert invitation_scan(s.sync.background[0]) && !receipt_scan(s.sync.background[0])
+        scan_new_attachments(mut s)
+        assert s.sync.invite_due == 320 && s.sync.background.len() == 1
+        settings_action(mut s, .AutoEvents)
+        assert s.sync.invite_due == 0 && s.sync.background.is_empty()
+    }
+}
+
+test "moving the email to spam immediately hides an unconfirmed event and prevents copying" {
+    provide { Platform } {
+        let s = invitation_state()
+        s.prefs.copy_events = true
+        scan_invitation(mut s, 0, [])
+        rebuild_mail(mut s)
+        rebuild_calendar(mut s)
+        let job = s.sync.background.remove(0)?
+        receive_probe(mut s, job, std.json.Cursor.new(r#"{"items":[]}"#))
+        let copy = s.sync.background.remove(0)?
+        assert s.shown.len() == 1 && valid_calendar_copy(s, copy)
+        apply_change(mut s, 0, .Spam, true)
+        assert s.shown.is_empty() && !valid_calendar_copy(s, copy)
+        assert s.store.invitations[0].suppressed
+        refresh_calendar_view(mut s)
+        assert s.shown.is_empty()
+        undo_change(mut s)
+        assert s.shown.len() == 1
+    }
+}
+
+test "mail restores an explicitly hidden event without copying a cancellation or exposing a booking id to Google" {
+    provide { Platform } {
+        let s = notice_state()
+        scan_invitation(mut s, 0, [])
+        rebuild_calendar(mut s)
+        find_invitation(mut s)
+        assert s.popup == .Appointment
+        mail_event_action(mut s, .HideMailEvent)
+        assert s.store.invitations[0].hidden_by_user && s.shown.is_empty()
+        s.page = .Reader
+        restore_mail_event(mut s)
+        assert !s.store.invitations[0].dismissed && s.shown.len() == 1 && s.popup == .Appointment
+        dismiss(mut s)
+        s.page = .Reader
+        s.prefs.hidden.push(MAIL_CAL.clone())
+        rebuild_calendar(mut s)
+        find_invitation(mut s)
+        assert s.shown.is_empty() && s.sync.pending.is_empty()
+        for job in s.sync.background { assert !job.request.url.contains("notice-") }
+        restore_mail_event(mut s)
+        assert s.shown.len() == 1 && s.popup == .Appointment && !s.prefs.hidden.contains(MAIL_CAL)
+        dismiss(mut s)
+        s.page = .Reader
+        s.store.invitations[0].dismissed = true
+        rebuild_calendar(mut s)
+        restore_mail_event(mut s)
+        assert s.shown.is_empty() && s.popup == .None
+        s.store.invitations[0].hidden_by_user = true
+        s.store.invitations[0].cancelled = true
+        restore_mail_event(mut s)
+        assert s.shown.is_empty() && s.popup == .None
+    }
+}

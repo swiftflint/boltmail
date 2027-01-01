@@ -1,0 +1,116 @@
+namespace boltmail
+
+priv fn saved_example(id: str) -> Annotation {
+    Annotation { id: id.clone(), category: "personal", summary: "Bring print samples on Thursday afternoon.",
+        author: "OpenAI", detail: true, ready: true }
+}
+
+test "reader summaries stay retrievable after more than a full cache of arrival labels" {
+    let s = brief_fixture(.OpenAI)
+    let id = s.store.mail[0].id.clone()
+    let item = saved_example(id)
+    assert approved_brief(s, item)
+    let page = AnnotationCache {}
+    remember_brief(mut page, item)
+    record_annotation(mut s.ai, item.clone())
+    for i in 0..530 {
+        record_annotation(mut s.ai, Annotation { id: "p$i", category: "notification", author: "OpenAI", summary: "" })
+    }
+    assert !s.ai.lookup.contains_str(id) && s.ai.notes.items.len() == 512
+    let restored = stored_brief(move page, id, .OpenAI) ?? return assert_failed()
+    assert restored.id == id && restored.summary == item.summary
+    record_annotation(mut s.ai, move restored)
+    load_brief(mut s)
+    inspect_reader(mut s)
+    assert has_highlights(s) && s.ai.queue.is_empty() && s.reader.summary == item.summary
+}
+
+test "a saved summary is isolated by exact ID, mailbox, provider and model generation" {
+    let s = brief_fixture(.OpenAI)
+    let page = AnnotationCache { account: s.bound.clone(), version: CLASSIFIER_VERSION, provider: "openai" }
+    let i = brief_slot("m123")
+    assert encrypted_slot(i) && i >= BRIEF_PAGES && i < BRIEF_PAGES + BRIEF_PAGE_COUNT.to_i32()
+    let other = ""
+    for k in 0..4096 {
+        if brief_slot("other-$k") == i { other = "other-$k"; break }
+    }
+    assert !other.is_empty()
+    remember_brief(mut page, saved_example("m123"))
+    assert stored_brief(page.clone(), other, .OpenAI).is_none()
+    assert stored_brief(page.clone(), "m123", .Gemini).is_none()
+    remember_brief(mut page, saved_example(other))
+    let update = saved_example("m123")
+    update.summary = "The print review is now on Friday."
+    remember_brief(mut page, update)
+    let restored = std.json.decode<AnnotationCache>(std.json.encode(page)) ?? return assert_failed()
+    assert restored.items.len() == 2 && matching_notes(s, restored, false)
+    let note = stored_brief(move restored, "m123", .OpenAI) ?? return assert_failed()
+    assert note.summary == update.summary
+    page.items[1].ready = false
+    assert stored_brief(page.clone(), "m123", .OpenAI).is_none()
+    page.items[1].ready = true
+    page.items[1].detail = false
+    assert stored_brief(page.clone(), "m123", .OpenAI).is_none()
+    page.generation += 1
+    assert !matching_notes(s, page, false)
+    page.generation = 0
+    page.provider = "anthropic"
+    assert !matching_notes(s, page, false)
+    page.provider = ""
+    assert matching_notes(s, page, true) && !matching_notes(s, page, false)
+    page.account = "other@example.test"
+    assert !matching_notes(s, page, true)
+}
+
+test "an eligible cached summary paints immediately before reconnect or body loading" {
+    provide { Platform, std.sys.Host } {
+        let s = brief_fixture(.OpenAI)
+        s.foreground = true
+        s.store.account = s.bound.clone()
+        let id = s.store.mail[0].id.clone()
+        let example = saved_example(id)
+        record_annotation(mut s.ai, example.clone())
+        s.store.mail[0].loaded = false
+        s.sync.verified = false
+        read_message(mut s, 0)
+        assert restore_reader_brief(mut s)
+        assert !restore_reader_brief(mut s)
+        assert s.reader.saved_brief && s.reader.summary == example.summary && s.ai.queue.is_empty()
+        let motion = Motion { ready: true }
+        begin_motion(mut motion, s, .None, 42, false)
+        assert motion.highlights.value.x == 1000 && motion.brief_light == 1000 && motion.brief_at == -1
+        s.store.mail[0].flags.spam = true
+        read_message(mut s, 0)
+        assert !restore_reader_brief(mut s) && !has_highlights(s)
+        s.store.mail[0].flags.spam = false
+        s.store.mail[0].loaded = true
+        s.store.mail[0].auth_failed = true
+        assert !approved_brief(s, example)
+    }
+}
+
+test "cache upgrades validate the full body and respect the offline storage preference" {
+    provide { Platform, std.sys.Host } {
+        let s = brief_fixture(.OpenAI)
+        let old = saved_example(s.store.mail[0].id)
+        old.ready = false
+        record_annotation(mut s.ai, move old)
+        s.store.mail[0].loaded = false
+        assert !restore_reader_brief(mut s) && !has_highlights(s)
+        s.store.mail[0].loaded = true
+        read_message(mut s, 0)
+        assert restore_reader_brief(mut s) && s.ai.notes.items[0].ready
+        s.store.account = s.bound.clone()
+        assert !brief_storage(s)
+        s.sync.storage = "test-slot"
+        assert brief_storage(s)
+        s.sync.session_only = true
+        assert !brief_storage(s)
+        s.sync.session_only = false
+        s.prefs.keep_cache = false
+        assert !brief_storage(s)
+        s.prefs.keep_cache = true
+        s.store.account = "other@example.test"
+        assert !brief_storage(s)
+    }
+}

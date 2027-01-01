@@ -1,0 +1,99 @@
+namespace boltmail
+
+priv fn chat_outbox_result(mut c: Chat, id: str, result: str) {
+    if id.is_empty() { return }
+    for turn in mut c.turns {
+        if turn.outbox != id { continue }
+        turn.outbox = ""
+        match result {
+            "sent" => chat_receipt(mut turn, .Done, "Message sent"),
+            "simulated" => chat_receipt(mut turn, .Done, "Sent in the sample account"),
+            "cancelled" => chat_receipt(mut turn, .Rejected, "Send cancelled"),
+            _ => chat_receipt(mut turn, .Failed, "Send on hold. Check Sent before retrying.")
+        }
+        return
+    }
+}
+
+// A time-only patch can be superseded by dragging again or Undo before
+// it has even left the local queue. Its original receipt must settle too.
+priv fn chat_move_replaced(mut c: Chat, number: u64) {
+    for turn in mut c.turns {
+        if turn.number == number && turn.outcome == .Approved && turn.request == "reschedule" {
+            chat_receipt(mut turn, .Replaced, "Replaced by a newer time in Calendar")
+            return
+        }
+    }
+}
+
+// Outlook confirms individual batch members. An IMAP MOVE can also
+// assign a new UID, which must be tied to this exact source message.
+priv fn confirmed_provider_change(job: Job, data: str) -> bool {
+    let root = std.json.Cursor.new(data)
+    let ids = sub(root, "confirmed").decode<Vec<str>>() ?? return false
+    if ids.len() != 1 || ids[0] != job.id || job.id.is_empty() { return false }
+    let id = field(root, "id")
+    if id.is_empty() || id == job.id { return true }
+    let pairs = sub(root, "moved")
+    let first = (pairs.next_elem() ?? .None) ?? return false
+    valid_id(id) && field(first, "from") == job.id && field(first, "to") == id
+}
+
+priv fn verified_change(job: Job, kind: str, data: str) -> str {
+    let root = std.json.Cursor.new(data)
+    if (job.task is .Modify | .Label) && confirmed_provider_change(job, data) {
+        if kind == "move_folder" { return "Moved to folder" }
+        let action = proposed_change(kind) ?? return ""
+        return change_notice(action)
+    }
+    let id = field(root, "id")
+    if id.is_empty() || (!job.id.is_empty() && id != job.id) { return "" }
+    if job.task is .Modify | .Label {
+        let labels = sub(root, "labelIds").decode<Vec<str>>() ?? return ""
+        if job.task == .Label {
+            if kind == "move_folder" {
+                let added = sub(std.json.Cursor.new(job.request.body), "addLabelIds").decode<Vec<str>>() ?? return ""
+                if added.len() == 1 && labels.contains(added[0]) && !labels.contains("INBOX") { return "Moved to folder" }
+                return ""
+            }
+            if labels.contains(job.aux) == job.removing_label { return "" }
+            return if job.removing_label { "Label removed" } else { "Label added" }
+        }
+        let op = proposed_change(kind) ?? return ""
+        let flags = gmail_flags(labels)
+        if changed(flags, op) != flags { return "" }
+        return change_notice(op)
+    }
+    let event = parse_event(root, Calendar { id: job.aux.clone(), name: "" }, 0) ?? return ""
+    if job.task == .Respond {
+        let people = sub(std.json.Cursor.new(job.request.body), "attendees")
+        let me = (people.next_elem() ?? .None) ?? return ""
+        if event.response.is_empty() || event.response != field(me, "responseStatus") { return "" }
+        return "Response sent"
+    }
+    if job.task == .MoveEvent {
+        if event.etag.is_empty() || event.start != job.first || event.end != job.last { return "" }
+        return "Event moved"
+    }
+    if job.task == .SaveEvent {
+        if job.request.url.contains("conferenceDataVersion=1") && event.meet.is_empty() {
+            return if event.meet_pending { "Event created · Check Calendar for the Meet link" } else { "Event created without a Meet link" }
+        }
+        return "Event created"
+    }
+    ""
+}
+
+priv fn chat_job_result(mut c: Chat, job: Job, ok: bool, data: str) {
+    if job.chat_turn == 0 { return }
+    for turn in mut c.turns {
+        if turn.number != job.chat_turn || turn.outcome != .Approved { continue }
+        let text = if ok { verified_change(job, turn.request, data) } else { "" }
+        if text.is_empty() {
+            let failure = if job.task is .SaveEvent | .MoveEvent | .Respond { "Update unconfirmed. Check Calendar." }
+                else { "Your mail provider didn’t confirm the change." }
+            chat_receipt(mut turn, .Failed, failure)
+        } else { chat_receipt(mut turn, .Done, text) }
+        return
+    }
+}

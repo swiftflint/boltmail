@@ -1,0 +1,90 @@
+namespace boltmail
+
+// Each directory row owns one allocation. It contains the display name,
+// the folded "name\nemail" search key, and the original address only when
+// its spelling differs. Google names and addresses are limited to 160 and
+// 254 bytes, respectively. All offsets are measured at UTF-8 boundaries.
+priv struct DirectoryEntry {
+    text: str, rank: u8, name_len: u8, email_len: u8, search_end: u16
+}
+
+priv struct ContactDirectory {
+    people: Vec<DirectoryEntry> = [], slots: Vec<u32> = []
+}
+
+priv fn directory_label(p: DirectoryEntry) -> view str { p.text[0..p.name_len.to_u64()] }
+
+priv fn directory_email(p: DirectoryEntry) -> view str {
+    p.text[p.text.len() - p.email_len.to_u64()..p.text.len()]
+}
+
+priv fn directory_search(p: DirectoryEntry) -> view str {
+    p.text[p.name_len.to_u64()..p.search_end.to_u64()]
+}
+
+priv fn directory_key(p: DirectoryEntry) -> view str {
+    let end = p.search_end.to_u64()
+    p.text[end - p.email_len.to_u64()..end]
+}
+
+priv fn directory_entry(name: str, address: str, key: str, rank: u64) -> DirectoryEntry {
+    let text = "$name${name.lower()}\n$key"
+    let end = text.len()
+    if address != key { text.push(address) }
+    DirectoryEntry { text: move text, rank: rank.to_u8(), name_len: name.len().to_u8(),
+        email_len: address.len().to_u8(), search_end: end.to_u16() }
+}
+
+// The same open-addressed slots as the mailbox ID table. Callers already
+// have an ASCII-lowercase address. A collision still compares the full key.
+priv fn directory_row(book: ContactDirectory, key: str) -> Option<u64> {
+    if book.slots.is_empty() || key.is_empty() { return .None }
+    let mask = book.slots.len() - 1
+    let at = index_bucket(key) & mask
+    while book.slots[at] > 0 {
+        let i = book.slots[at].to_u64() - 1
+        if directory_key(book.people[i]) == key { return .Some(i) }
+        at = (at + 1) & mask
+    }
+    .None
+}
+
+priv fn rebuild_addresses(mut book: ContactDirectory) {
+    let n = 64u64
+    while (book.people.len() + 1) * 4 > 3*n { n *= 2 }
+    let slots: Vec<u32> = Vec.filled(n, 0)
+    for i in 0..book.people.len() { place_id(mut slots, index_bucket(directory_key(book.people[i])), i) }
+    book.slots = move slots
+}
+
+priv fn directory_address(mut book: ContactDirectory, name: str, address: str, rank: u64) {
+    if !email_address(address) { return }
+    merge_address(mut book, name, address, rank)
+}
+
+// The live response also uses this validated address for photos and disk.
+priv fn merge_address(mut book: ContactDirectory, name: str, address: str, rank: u64) {
+    if name.len() > 160 { return }
+    let key = address.ascii_lower_str()
+    if directory_row(book, key) is .Some(i) {
+        let row = book.people[i]
+        if rank > row.rank.to_u64() {
+            let label = if name.is_empty() { directory_label(row).to_owned() } else { name.clone() }
+            book.people[i] = directory_entry(label, address, key, rank)
+        } else if row.name_len == 0 && !name.is_empty() {
+            let enriched = directory_entry(name, directory_email(row), key, row.rank.to_u64())
+            book.people[i] = move enriched
+        }
+        return
+    }
+    let i = book.people.len()
+    if (i + 1) * 4 > book.slots.len() * 3 { rebuild_addresses(mut book) }
+    place_id(mut book.slots, index_bucket(key), i)
+    book.people.push(directory_entry(name, address, key, rank))
+}
+
+priv fn reset_contact_source(mut book: ContactDirectory, rank: u64) {
+    book.people.retain { row => row.rank.to_u64() != rank }
+    if book.people.is_empty() { book.slots = [] }
+    else { rebuild_addresses(mut book) }
+}

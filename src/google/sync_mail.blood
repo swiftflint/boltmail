@@ -1,0 +1,684 @@
+namespace boltmail
+
+priv const HEADER_LIMIT: u64 = 512
+priv const BODY_LIMIT: u64 = 524288
+
+priv fn active_folder(s: App) -> Folder {
+    if s.searching && !s.query.is_empty() { .Search } else { s.folder }
+}
+
+priv fn receipt_scan(job: Job) -> bool {
+    job.background && ((job.task == .Message && job.aux != "events" && job.aux != "report") || (job.id == "orders" && (job.task is .Folder | .Batch | .Metadata)))
+}
+
+priv fn supplemental_mail(mut s: App, orders: bool) {
+    if s.sample || (!orders && local_mail(s)) || (orders && !s.prefs.auto_orders) { return }
+    let purpose = if orders { "orders" } else { "subscriptions" }
+    if fetching(s.sync, .Folder, purpose) { return }
+    let folder: Folder = if orders { .Deliveries } else { .Search }
+    let query = if orders { "" } else { "newer_than:90d {category:promotions category:forums unsubscribe} -in:spam -in:trash" }
+    let job = Job { task: .Folder, background: true, id: purpose, folder, request: message_list(folder, query, "") }
+    enqueue(mut s, move job)
+}
+
+priv fn get_labels(mut s: App) {
+    enqueue(mut s, Job { task: .Labels, background: true, request: Request { url: "$GMAIL/labels" } })
+}
+
+priv fn ingest_labels(mut s: App, root: std.json.Cursor) {
+    let labels = sub(root, "labels")
+    if (labels.kind() ?? .Null) != .Array { return }
+    let next: Vec<Label> = []
+    let colors: Map<str, u64> = []
+    for label in s.store.labels {
+        if label.tone != 0 { colors.put(label.id.clone(), label.tone) }
+    }
+    while (labels.next_elem() ?? .None) is .Some(item) {
+        if field(item, "type") != "user" { continue }
+        let id = field(item, "id")
+        let name = clean_line(field(item, "name"))
+        if !valid_id(id) || name.is_empty() { continue }
+        let tone = label_color(item)
+        if tone == 0 { tone = colors.get_str(id) ?? 0 }
+        next.push(Label { id, name, tone })
+    }
+    next.sort_by { a, b => a.name.cmp(b.name) }
+    s.store.labels = move next
+    s.sync.colored.clear()
+    if s.page == .Reader { let index = s.current; message_tones(mut s, index) }
+    if !s.label_view.is_empty() {
+        if label_index(s.store.labels, s.label_view) is .Some(i) { s.label_title = s.store.labels[i].name.clone() }
+        else {
+            s.label_view = ""
+            s.label_title = ""
+            s.folder = .Inbox
+            reset_pages(mut s)
+            filter_mail(mut s)
+            request_folder(mut s)
+        }
+    }
+    note_change(mut s)
+}
+
+priv fn ingest_listing(mut s: App, job: Job, root: std.json.Cursor) {
+    if job.id == "draft-ids" { reconcile_drafts(mut s, job, root); return }
+    if !job.background && job.generation != s.sync.mailbox { return }
+    if !job.background && (root.kind() ?? .Null) != .Object {
+        page_failure(mut s, job)
+        notice(mut s, "Couldn’t load this page. Try again.")
+        return
+    }
+    let ids: Vec<str> = []
+    let drafts: Vec<Label> = []
+    let entries = sub(root, if job.folder == .Drafts { "drafts" } else { "messages" })
+    while (entries.next_elem() ?? .None) is .Some(item) {
+        let id = field(item, "id")
+        if job.folder == .Drafts {
+            let msg_id = field(sub(item, "message"), "id")
+            if !valid_id(msg_id) || !valid_id(id) { continue }
+            drafts.push(Label { id: msg_id.clone(), name: id })
+            id = msg_id
+        }
+        if valid_id(id) && !ids.contains(id) { ids.push(id) }
+        if ids.len() == MAIL_PAGE_SIZE || job.id == "latest" && ids.len() == INBOX_PREVIEW { break }
+    }
+    if job.id == "latest" {
+        ids.retain { id => !s.library.lookup.contains(id) && find_mail(s.store.mail, id).is_none() }
+    }
+    if job.background && job.id == "orders" {
+        delivery_hits(mut s, job, ids, field(root, "nextPageToken"))
+        return
+    }
+    if !job.background {
+        if !s.pager.load.busy || job.folder != active_folder(s) || (job.folder == .Search && job.query != s.query) ||
+            (job.folder == .Labelled && job.query != s.label_view) { return }
+        s.pager.load.next = field(root, "nextPageToken")
+        s.pager.load.target.ids = ids.clone()
+        if ids.is_empty() || (s.pager.load.live && job.folder != .Drafts && headers_cached(s.store.mail, ids)) {
+            let anchor = remember_rows(s)
+            commit_mail_page(mut s)
+            if s.insights.len() != s.store.mail.len() { rebuild_mail(mut s) } else { filter_mail(mut s) }
+            restore_rows(mut s, anchor)
+            return
+        }
+    }
+    if ids.is_empty() { return }
+    if job.background && job.id == "events" && job.query == "attachments" {
+        for id in ids {
+            let i = find_mail(s.store.mail, id) ?? continue
+            if !s.store.mail[i].loaded && mail_event_allowed(s.store.mail[i], s.prefs) { request_invite_mail(mut s, id) }
+        }
+        return
+    }
+    let batch = Job { task: .Batch, request: pending_batch(), ids, drafts, background: job.background,
+        folder: job.folder, id: job.id.clone(), generation: job.generation }
+    enqueue(mut s, move batch)
+}
+
+// A draft refresh and a history page can each remove many headers. Keep
+// the reader attached to its message and let the caller rebuild rows once.
+priv fn remove_headers(mut s: App, ids: Vec<str>) {
+    if ids.is_empty() { return }
+    for id in ids { forget_ref(mut s.library, id) }
+    forget_deliveries(mut s, ids)
+    let current = if s.current < s.store.mail.len() { s.store.mail[s.current].id.clone() } else { "" }
+    let count = s.store.mail.len()
+    s.store.mail.retain { m => !ids.contains(m.id) }
+    if count == s.store.mail.len() { return }
+    if find_mail(s.store.mail, current) is .Some(i) { s.current = i }
+    else {
+        s.current = 0
+        if s.page == .Reader { show_page(mut s, .Mail) }
+    }
+    note_change(mut s)
+}
+
+priv fn strip_body(mut m: Mail) {
+    m.loaded = false
+    m.body = ""
+    m.links.clear()
+    m.spans = []
+    m.paper = []
+    m.pictures = []
+    m.invite = ""
+    m.suggested = 0
+    m.suggested_end = 0
+    for item in mut m.attachments { item.data = "" }
+}
+
+priv fn forget_bodies(mut s: App) {
+    // Protect one live source even when its draft was opened from another tab.
+    let keep = visible_message(s) ?? s.current
+    let used: u64 = 0
+    for i in 0..s.store.mail.len() {
+        let m = s.store.mail[i]
+        if !m.loaded || m.flags.scheduled || i == keep { continue }
+        used += m.body.len() + m.invite.len()
+        used += m.spans.len() * 32 + m.paper.len() * 224
+        for url in m.links { used += url.len() }
+        for pic in m.pictures { used += pic.source.len() + pic.alt.len() }
+        for a in m.attachments { used += a.data.len() }
+        if used > BODY_LIMIT {
+            strip_body(mut s.store.mail[i])
+            if s.insights.len() == s.store.mail.len() { update_insight(mut s, i) }
+        }
+    }
+}
+
+// Make space for pending sends before the cache fills. Crossing 512
+// headers on Send would otherwise copy every header at once.
+priv fn reserve_headers(mut s: App, incoming: u64) {
+    let n = s.store.mail.len()
+    let limit = HEADER_LIMIT + OUTBOX_LIMIT
+    if n >= limit { return }
+    let count = if n + incoming > HEADER_LIMIT / 2 { limit - n } else { incoming }
+    s.store.mail.reserve(count)
+    if s.insights.len() == n { s.insights.reserve(count) }
+}
+
+priv fn eviction_score(m: Mail) -> i64 {
+    let importance = if m.flags.starred || m.flags.draft { 2000000i64 } else if m.flags.inbox { 100000 } else { 0 }
+    m.when + importance
+}
+
+// Reserve an entire page at once. In particular, an old backfilled message
+// must survive until its siblings and it have all reached the local index.
+priv fn reserve_mail_slots(mut s: App, incoming: u64, keep: Vec<str>) {
+    let size = s.store.mail.len() + incoming
+    let limit = HEADER_LIMIT + s.queue.len()
+    if size <= limit { return }
+    let candidates: Vec<u64> = []
+    let oldest = std.i64.MAX
+    let first: u64 = 0
+    for i in 0..s.store.mail.len() {
+        let m = s.store.mail[i]
+        if i == s.current || m.id == s.edit_source || tab_keeps(s, m.id) || m.id == s.undo_id { continue }
+        if m.flags.scheduled && (!local_mail(s) || m.id.starts_with("local-")) { continue }
+        if s.pager.current.ids.contains(m.id) || s.pager.load.target.ids.contains(m.id) || keep.contains(m.id) { continue }
+        if bulk_pending(s.sync, m.id) || fetching(s.sync, .Modify, m.id) || fetching(s.sync, .Label, m.id) { continue }
+        if size - limit == 1 {
+            let score = eviction_score(m)
+            if score < oldest { oldest = score; first = i }
+        } else { candidates.push(i) }
+    }
+    if size - limit == 1 {
+        if oldest == std.i64.MAX { return }
+        candidates.push(first)
+    } else {
+        candidates.sort_by { a, b =>
+            let left = eviction_score(s.store.mail[a])
+            let right = eviction_score(s.store.mail[b])
+            if left == right { a.cmp(b) } else { left.cmp(right) }
+        }
+        candidates.truncate(std.num.min(size - limit, candidates.len()))
+        candidates.sort_by { a, b => b.cmp(a) }
+    }
+    for i in candidates {
+        if s.current > i { s.current -= 1 }
+        if s.insights.len() == s.store.mail.len() { let _ = s.insights.remove(i) ?? return }
+        let _ = s.store.mail.remove(i) ?? return
+    }
+}
+
+priv fn can_parse_order(s: App, m: Mail) -> bool {
+    s.prefs.auto_orders && delivery_candidate(m) && !m.flags.trash && !m.flags.spam && !m.auth_failed
+}
+
+// Gmail can match text well beyond the subject and preview. Check those
+// hits against the local body store first, including pages after the first
+// 35 results. Never advance the user's current mail page for this scan.
+priv fn delivery_hits(mut s: App, job: Job, ids: Vec<str>, next: str) {
+    if !s.prefs.auto_orders || job.page >= DELIVERY_SOURCES || ids.is_empty() { return }
+    for i in 0..std.num.min(ids.len(), DELIVERY_SOURCES - job.page) {
+        let id = ids[i]
+        if parsed_receipt(s, id) || s.sync.checked_receipts.contains(id) { continue }
+        if (try s.library.lookup.get_str(id)) is .Ok(index) {
+            let ref = s.library.entries[index]
+            if ref.removed || ref.flags.trash || ref.flags.spam || ref.flags.draft || ref.flags.sent { continue }
+        }
+        maybe_fetch_receipt(mut s, id, false)
+    }
+    let count = job.page + ids.len()
+    if count < DELIVERY_SOURCES && !next.is_empty() && next.len() <= 4096 && next != job.query {
+        enqueue(mut s, Job { task: .Folder, folder: .Deliveries, id: "orders", background: true, page: count,
+            query: next.clone(), request: message_list(.Deliveries, "", next) })
+    }
+}
+
+priv fn maybe_fetch_receipt(mut s: App, id: str, loaded: bool) {
+    if loaded || s.sample || !s.prefs.auto_orders || !valid_id(id) || fetching(s.sync, .Message, id) { return }
+    let job = Job { task: .Message, request: message_get(id, true), id: id.clone(), background: true }
+    enqueue(mut s, move job)
+}
+
+priv fn parsed_receipt(s: App, id: str) -> bool {
+    for entry in s.store.order_mail { if entry.source == id { return entry.parsed && entry.parser == DELIVERY_PARSER } }
+    false
+}
+
+// Older builds retained one result per shop, sometimes from a truncated
+// header. Re-read just those source messages. The normal message job uses
+// the encrypted local body first and coalesces with any ongoing scan.
+priv fn repair_deliveries(mut s: App) {
+    if s.sample || !s.prefs.auto_orders { return }
+    let ids: Vec<str> = []
+    let notices = if s.store.order_mail.is_empty() { s.store.orders } else { s.store.order_mail }
+    for o in notices {
+        if o.parsed && o.parser == DELIVERY_PARSER || !valid_id(o.source) { continue }
+        if (try s.library.lookup.get_str(o.source)) is .Ok(i) {
+            let ref = s.library.entries[i]
+            if ref.removed || ref.flags.trash || ref.flags.spam || ref.flags.sent || ref.flags.draft { continue }
+        }
+        ids.push(o.source.clone())
+    }
+    for id in ids { maybe_fetch_receipt(mut s, id, false) }
+}
+
+priv fn upsert_mail(mut s: App, move m: Mail, job: Job, schema: Vec<str>) -> u64 {
+    upsert_received(mut s, move m, job, schema, "")
+}
+
+priv fn upsert_received(mut s: App, move m: Mail, job: Job, schema: Vec<str>, alternative: str) -> u64 {
+    observe_envelope(mut s, m, !job.bodies || (job.task == .Batch && s.library.transient))
+    let incoming_body = m.loaded
+    let inspect = job.task == .Message || job.id == "orders"
+    let id = m.id.clone()
+    let known = find_mail(s.store.mail, id)
+    if known is .Some(i) {
+        let old = s.store.mail[i]
+        m.calendar_hint = m.calendar_hint || old.calendar_hint
+        m.opened = old.opened && m.address == old.address && m.subject == old.subject
+        m.order = old.order.clone()
+        m.draft_id = old.draft_id.clone()
+        if bulk_pending(s.sync, id) || fetching(s.sync, .Modify, id) || fetching(s.sync, .Label, id) {
+            m.flags = old.flags
+            m.labels = old.labels.clone()
+        }
+        if !m.loaded && old.loaded && !m.flags.draft {
+            m.loaded = true
+            m.blocked = old.blocked
+            m.misleading_link = old.misleading_link
+            m.suggested = old.suggested
+            m.suggested_end = old.suggested_end
+            m.body = std.mem.replace(mut s.store.mail[i].body, "")
+            m.spans = std.mem.replace(mut s.store.mail[i].spans, [])
+            m.paper = std.mem.replace(mut s.store.mail[i].paper, [])
+            m.pictures = std.mem.replace(mut s.store.mail[i].pictures, [])
+            m.links = std.mem.replace(mut s.store.mail[i].links, [])
+            m.invite = std.mem.replace(mut s.store.mail[i].invite, "")
+            m.attachments = std.mem.replace(mut s.store.mail[i].attachments, [])
+        }
+    } else if (try s.library.lookup.get_str(id)) is .Ok(cold) {
+        // A label update for an evicted header is still the same message.
+        let prior = expand_ref(s.library, cold)
+        m.opened = prior.opened
+        m.order = prior.order.clone()
+        m.draft_id = prior.draft.clone()
+    } else if job.id == "history" || job.id == "latest" || (job.task == .Metadata && job.id.is_empty()) {
+        if !schedule_spam(mut s, m, false) {
+            m.needs_model = active_engine(s.ai) != .Rules && can_process(s)
+            queue_analysis(mut s, m, false)
+        }
+    }
+    // Leave header-only arrivals to the ordinary offline sweep. A preview
+    // itself never publishes a history cursor or a notification.
+    if fresh_mail_job(job) && !job.bodies && s.library.book.complete && !s.library.transient && s.prefs.keep_cache &&
+        !s.library.lookup.contains(id) && s.library.book.offline == 0 {
+        s.library.book.offline = s.library.entries.len() + 1
+    }
+    if job.id == "history" && s.sync.added.contains(id) && s.prefs.mail_alerts {
+        add_delta(mut s.arrivals.waiting, id)
+    }
+    // A calendar search can also match a receipt with a Meet link. Fetch
+    // the body, but reserve calendar_hint for MIME or parsed event evidence.
+    let calendar_match = job.id == "events" && (job.task is .Batch | .Metadata)
+    if !m.loaded && (calendar_match || likely_invitation(m)) && mail_event_allowed(m, s.prefs) {
+        request_invite_mail(mut s, m.id)
+    }
+    if m.flags.draft {
+        for entry in job.drafts { if entry.id == id { m.draft_id = entry.name.clone(); break } }
+        if local_mail(s) && m.draft_id.is_empty() { request_draft_ids(mut s, "") }
+    }
+    let safe_receipt = !m.flags.trash && !m.flags.spam && !m.auth_failed && !m.flags.sent && !m.flags.draft
+    if safe_receipt && (can_parse_order(s, m) || (s.prefs.auto_orders && inspect && (!schema.is_empty() || !alternative.is_empty()))) {
+        // A metadata refresh can borrow the displayed body, but it does
+        // not carry its original JSON-LD or MIME alternatives.
+        let parsed = parsed_receipt(s, id)
+        if parsed && m.order.is_empty() { m.order = "mail:$id" }
+        if m.loaded && (incoming_body || !parsed) {
+            if extract_parcel(m, schema, s.offset, alternative) is .Some(order) {
+                m.order = record_delivery(mut s, move order, m.order)
+            }
+        } else if !m.loaded && !parsed {
+            if m.order.is_empty() {
+                if extract_order(m, [], s.offset) is .Some(order) {
+                    m.order = record_delivery(mut s, move order, "")
+                }
+            }
+            if m.verified || inspect { maybe_fetch_receipt(mut s, id, false) }
+        }
+    }
+    if job.id == "history" || (job.task == .Metadata && job.id.is_empty()) { live_page_header(mut s, m, known) }
+    if local_mail(s) && (try s.library.lookup.get_str(id)) is .Ok(at) && !s.library.entries[at].removed {
+        let keys = thread_key(m)
+        if keys != thread_restore(s.library.thread_refs, s.library.entries[at].links) {
+            replace_thread_key(mut s.library, at, keys)
+            s.library.threads.invalid = true
+            index_changed(mut s.library, at)
+        }
+    }
+    if known is .Some(i) { s.store.mail[i] = move m; return i }
+    reserve_mail_slots(mut s, 1, [])
+    let index = s.store.mail.len()
+    s.store.mail.push(move m)
+    index
+}
+
+// Update classification and event suppression for just this header. A page
+// of history must not rebuild the calendar or classify 512 unrelated rows.
+priv fn update_insight(mut s: App, index: u64) {
+    let insight = mail_insight(s, s.store.mail[index])
+    if index == s.insights.len() { s.insights.push(move insight) }
+    else { s.insights[index] = move insight }
+    if !s.store.invitations.is_empty() { sync_invitation_visibility(mut s, index) }
+}
+
+priv fn refresh_rows(mut s: App, incremental: bool) {
+    if incremental && s.insights.len() == s.store.mail.len() { count_and_filter(mut s) }
+    else { rebuild_mail(mut s) }
+    if s.page == .Lists { refresh_lists(mut s) }
+    note_change(mut s)
+}
+
+priv fn history_finished(mut s: App) {
+    if s.sync.history_work == 0 { return }
+    s.sync.history_work -= 1
+    refresh_live_page(mut s)
+    if s.sync.history_work > 0 { return }
+    s.sync.added.clear()
+    if !s.sync.history_next.is_empty() {
+        let next = s.sync.history_next.clone()
+        request_history(mut s, next)
+    } else if !s.sync.history_id.is_empty() {
+        s.store.history = std.mem.replace(mut s.sync.history_id, "")
+        note_change(mut s)
+    }
+}
+
+priv fn fallback_metadata(mut s: App, job: Job, ids: Vec<str>) {
+    if page_job(job) { s.pager.load.waiting = ids.len() }
+    let bodies = job.bodies && !s.library.transient
+    for id in ids {
+        let request = message_get(id, bodies)
+        let next = Job { task: .Metadata, request, bodies, id: job.id.clone(), aux: id.clone(), drafts: job.drafts.clone(),
+            generation: job.generation, folder: job.folder, background: true }
+        if job.id == "history" { s.sync.history_work += 1 }
+        enqueue(mut s, move next)
+    }
+}
+
+priv fn ingest_batch(mut s: App, job: Job, data: str) {
+    if page_job(job) && job.generation != s.sync.mailbox { return }
+    let items = parse_batch(mut s, data, job.ids, batch_bodies(s, job))
+    let missing: Vec<str> = []
+    for id in job.ids { if find_mail(items, id).is_none() { missing.push(id.clone()) } }
+    if !missing.is_empty() { fallback_metadata(mut s, job, missing) }
+    let changing = page_job(job) && s.pager.current.index != s.pager.load.target.index
+    let anchor = if changing { RowAnchor {} } else { remember_rows(s) }
+    if page_job(job) && !items.is_empty() { commit_mail_page(mut s) }
+    reserve_headers(mut s, items.len())
+    if s.store.mail.len() + items.len() > HEADER_LIMIT + s.queue.len() {
+        let incoming: u64 = 0
+        for m in items { if find_mail(s.store.mail, m.id).is_none() { incoming += 1 } }
+        reserve_mail_slots(mut s, incoming, job.ids)
+    }
+    let incremental = s.insights.len() == s.store.mail.len()
+    let check_parts = false
+    for m in move items {
+        if job.id == "history" && !check_parts && s.prefs.auto_events && m.verified &&
+            find_mail(s.store.mail, m.id).is_none() && !likely_invitation(m) && mail_event_allowed(m, s.prefs) {
+            check_parts = true
+        }
+        let i = upsert_mail(mut s, move m, job, [])
+        if incremental { update_insight(mut s, i) }
+    }
+    if job.id == "history" { history_finished(mut s) }
+    if check_parts { scan_new_attachments(mut s) }
+    refresh_rows(mut s, incremental)
+    restore_rows(mut s, anchor)
+}
+
+priv fn ingest_message(mut s: App, job: Job, root: std.json.Cursor) needs { Platform } {
+    if page_job(job) && job.generation != s.sync.mailbox { return }
+    if job.intent is .Part(_) && !part_owner(s, job) { return }
+    let full = job.task == .Message
+    let result = parse_gmail(root, s.offset, full) ?? return invalid_message(mut s, job)
+    if full && local_mail(s) {
+        if (try s.library.lookup.get_str(result.mail.id)) is .Ok(i) {
+            // The body may predate a background label change or today's read.
+            if s.library.entries[i].body != 0 { overlay_ref(mut result.mail, expand_ref(s.library, i)) }
+        }
+    }
+    let expected = if full { job.id.clone() } else { job.aux.clone() }
+    if result.mail.id != expected { invalid_message(mut s, job); return }
+    if job.intent is .Part(_) && !valid_part_response(s, job, result.mail) { fail_section(mut s, job); return }
+    if result.mail.report && (full || job.bodies) { observe_report(mut s, result.mail, sub(root, "payload")) }
+    let changing = page_job(job) && s.pager.load.busy && s.pager.current.index != s.pager.load.target.index
+    let anchor = if changing { RowAnchor {} } else { remember_rows(s) }
+    if page_job(job) { commit_mail_page(mut s) }
+    let incremental = s.insights.len() == s.store.mail.len()
+    if !full && job.bodies { probe_delivery(mut s, result.mail, sub(root, "payload")) }
+    let index = upsert_received(mut s, move result.mail, job, result.schema, result.alternative)
+    if full && receipt_scan(job) && s.store.mail[index].order.is_empty() && !s.sync.checked_receipts.contains(job.id) {
+        if s.sync.checked_receipts.len() >= DELIVERY_SOURCES { let _ = s.sync.checked_receipts.remove(0) ?? "" }
+        s.sync.checked_receipts.push(job.id.clone())
+    }
+    if incremental { update_insight(mut s, index) }
+    if !full && job.id == "history" { history_finished(mut s) }
+    if full {
+        scan_invitation(mut s, index, result.schema)
+        forget_bodies(mut s)
+        if s.current == index && reader_visible(s) {
+            if s.sheet.open { s.sheet.form = message_form(s.store.mail[index]) }
+            else { s.form = message_form(s.store.mail[index]) }
+            let expanded = s.reader.receipts
+            let collapsed = s.reader.collapsed
+            let anchor = if s.scroll > 0 { brief_space(s) } else { -1 }
+            reset_reader(mut s, index)
+            s.reader.collapsed = collapsed
+            s.reader.brief_anchor = anchor
+            s.reader.receipts = expanded && s.store.mail[index].flags.sent
+        } else if s.page == .Compose && visible_message(s) == .Some(index) {
+            // A refreshed message can have a different run map and image list.
+            if s.sheet.open { s.sheet.prior_aid.ref_id = "" }
+            else { s.aid.ref_id = "" }
+            s.reader = Reader {}
+        }
+    }
+    refresh_rows(mut s, incremental)
+    restore_rows(mut s, anchor)
+    if job.intent == .Original || job.intent is .Part(_) {
+        if s.popup != .None { cancel_followup(mut s.conversation.flow) }
+        read_message(mut s, index)
+    } else if job.intent != .None && s.current == index && (s.page is .Mail | .Reader) {
+        write_message(mut s, job.intent)
+    }
+    if full { finish_section(mut s, job.id) }
+}
+
+priv fn invalid_message(mut s: App, job: Job) {
+    fail_section(mut s, job)
+    page_failure(mut s, job)
+    if job.id == "history" { history_failed(mut s) }
+    if !job.background { notice(mut s, "Couldn’t load the message") }
+}
+
+priv fn history_failed(mut s: App) {
+    // Retry from the last durable cursor. No later page may be published
+    // over a missing message, even if its sibling requests succeed.
+    s.sync.history_id = ""
+    s.sync.history_next = ""
+    history_finished(mut s)
+}
+
+priv fn request_history(mut s: App, page: str) {
+    if s.sample || s.store.history.is_empty() { return }
+    if page.is_empty() {
+        if s.sync.history_work > 0 || fetching(s.sync, .History, "") { return }
+        s.sync.clock.checked = s.seconds
+        s.sync.delta.clear()
+        s.sync.history_id = ""
+        s.sync.history_next = ""
+    }
+    let changes = "messagesAdded(message(id)),messagesDeleted(message(id)),labelsAdded(message(id)),labelsRemoved(message(id))"
+    let fields = encode("historyId,nextPageToken,history($changes)")
+    let url = "$GMAIL/history?maxResults=100&fields=$fields&startHistoryId=${encode(s.store.history)}"
+    if !page.is_empty() { url.push("&pageToken=${encode(page)}") }
+    enqueue(mut s, Job { task: .History, background: true, request: Request { url } })
+}
+
+priv fn add_delta(mut changed_ids: Vec<str>, id: str) {
+    if valid_id(id) && !changed_ids.contains(id) { changed_ids.push(id.clone()) }
+}
+
+priv fn remove_synced_mail(mut s: App, removed: Vec<str>) {
+    if removed.is_empty() { return }
+    let anchor = remember_rows(s)
+    remove_headers(mut s, removed)
+    for record in mut s.store.invitations {
+        if removed.contains(record.source) && !record.suppressed {
+            record.suppressed = true
+            s.sync.calendar_changed = true
+        }
+    }
+    rebuild_mail(mut s)
+    restore_rows(mut s, anchor)
+    s.sync.delta.retain { id => !removed.contains(id) }
+}
+
+priv fn ingest_history(mut s: App, root: std.json.Cursor) {
+    // Only messagesAdded represents a delivery. A label edit can also fetch
+    // a header that happens to be absent from the in-memory page.
+    s.sync.added.clear()
+    let records = sub(root, "history")
+    let removed: Vec<str> = []
+    while (records.next_elem() ?? .None) is .Some(record) {
+        for name in ["messagesAdded", "labelsAdded", "labelsRemoved", "messagesDeleted"] {
+            let changes = sub(record, name)
+            while (changes.next_elem() ?? .None) is .Some(change) {
+                let id = field(sub(change, "message"), "id")
+                if name == "messagesAdded" && s.prefs.mail_alerts { add_delta(mut s.sync.added, id) }
+                if name == "messagesDeleted" { add_delta(mut removed, id) }
+                else if name == "messagesAdded" || s.library.lookup.contains(id) || find_mail(s.store.mail, id).is_some() { add_delta(mut s.sync.delta, id) }
+            }
+        }
+    }
+    remove_synced_mail(mut s, removed)
+    let next = field(root, "nextPageToken")
+    // Resolve each history page before requesting its continuation. A long
+    // time offline must not force another whole-account download merely
+    // because more messages changed than fit in the hot header cache.
+    let cursor = number_or_text(root, "historyId")
+    if next.len() > 4096 || (!next.is_empty() && s.sync.history_next == next) ||
+        (next.is_empty() && cursor.is_empty()) {
+        s.sync.delta.clear()
+        s.sync.history_next = ""
+        slow_history(mut s, -1)
+        return
+    }
+    s.sync.history_next = next.clone()
+    if next.is_empty() { history_ok(mut s, !s.sync.delta.is_empty() || !removed.is_empty() || s.store.history != cursor) }
+    if s.sync.delta.is_empty() {
+        if !next.is_empty() { request_history(mut s, next) }
+        else if s.store.history != cursor { s.store.history = cursor; note_change(mut s) }
+        return
+    }
+    s.sync.history_id = if next.is_empty() { cursor } else { "" }
+    let changes = std.mem.replace(mut s.sync.delta, [])
+    reserve_headers(mut s, changes.len())
+    // Only fetch MIME for new arrivals. Label changes on known messages
+    // should stay as cheap as a metadata refresh, even after a long sleep.
+    let full = local_mail(s) && !s.library.transient && s.prefs.keep_cache
+    let arrivals: Vec<str> = []
+    let labels: Vec<str> = []
+    for id in move changes {
+        if full && !s.library.lookup.contains(id) { arrivals.push(move id) }
+        else { labels.push(move id) }
+    }
+    // A large or paginated delta can spend several minutes of Gmail quota
+    // on MIME alone. Prioritize headers, then fill bodies from the checkpoint.
+    let small = next.is_empty() && arrivals.len() <= RECENT_BODIES
+    history_batches(mut s, move arrivals, small)
+    history_batches(mut s, move labels, false)
+}
+
+priv fn history_batches(mut s: App, move changes: Vec<str>, bodies: bool) {
+    if changes.is_empty() { return }
+    let count = changes.len()
+    let ids = Vec.with_capacity<str>(std.num.min(35u64, count))
+    for id in move changes {
+        ids.push(move id)
+        count -= 1
+        if ids.len() < 35 && count > 0 { continue }
+        let group = std.mem.replace(mut ids, Vec.with_capacity<str>(std.num.min(35u64, count)))
+        s.sync.history_work += 1
+        enqueue(mut s, Job { task: .Batch, id: "history", request: pending_batch(), ids: group, bodies, background: true })
+    }
+}
+
+priv fn reset_history(mut s: App) {
+    s.store.history = ""
+    s.sync.delta.clear()
+    s.sync.history_id = ""
+    s.sync.history_next = ""
+    s.sync.added.clear()
+    s.sync.history_work = 0
+    enqueue(mut s, Job { task: .Profile, request: Request { url: "$GMAIL/profile" }, id: "resync" })
+}
+
+// Gmail replaces the message ID on every draft revision. History only
+// includes that new ID. Look up the stable draft ID once for all arrivals
+// so editing an external draft updates it instead of creating a duplicate.
+priv fn draft_ids_url(page: str) -> str {
+    let url = "$GMAIL/drafts?maxResults=500&fields=nextPageToken,drafts(id,message(id))"
+    if !page.is_empty() { url.push("&pageToken=${encode(page)}") }
+    url
+}
+
+priv fn request_draft_ids(mut s: App, page: str) {
+    if page.is_empty() && fetching(s.sync, .Folder, "draft-ids") { return }
+    enqueue(mut s, Job { task: .Folder, id: "draft-ids", folder: .Drafts, background: true, query: page.clone(),
+        request: Request { url: draft_ids_url(page) } })
+}
+
+priv fn reconcile_drafts(mut s: App, job: Job, root: std.json.Cursor) {
+    let items = sub(root, "drafts")
+    while (items.next_elem() ?? .None) is .Some(draft) {
+        let id = field(sub(draft, "message"), "id")
+        let key = field(draft, "id")
+        if !valid_id(id) || !valid_id(key) { continue }
+        if (try s.library.lookup.get_str(id)) is .Ok(i) {
+            let item = expand_ref(s.library, i)
+            if !item.removed && item.flags.draft && item.draft != key {
+                item.draft = key.clone()
+                store_ref(mut s.library, i, move item)
+                index_changed(mut s.library, i)
+                note_change(mut s)
+            }
+        }
+        let row = find_mail(s.store.mail, id) ?? continue
+        if !s.store.mail[row].flags.draft { continue }
+        s.store.mail[row].draft_id = key
+        if s.sync.draft_intent == id {
+            s.sync.draft_intent = ""
+            if s.current == row && s.popup == .None && (s.page is .Mail | .Reader) { write_message(mut s, .EditDraft) }
+        }
+    }
+    let next = field(root, "nextPageToken")
+    if !next.is_empty() && next != job.query && next.len() <= 4096 {
+        request_draft_ids(mut s, next)
+    } else if !s.sync.draft_intent.is_empty() {
+        s.sync.draft_intent = ""
+        notice(mut s, "This draft changed in Gmail. Refresh and try again.")
+    }
+}

@@ -1,0 +1,188 @@
+namespace ruido
+
+@derive(Copy, Eq)
+pub enum Wave { Sine, Triangle, Square, Sawtooth }
+
+@derive(Copy, Eq)
+pub enum Color { White, Pink, Brown }
+
+@derive(Copy, Eq)
+pub enum FilterType { Lowpass, Highpass, Bandpass, Notch, Allpass, Lowshelf, Highshelf, Peaking }
+
+@derive(Copy)
+pub struct Filter {
+    kind: FilterType = .Lowpass, frequency: f64 = 0.0, q: f64 = 1.0
+    glide_to: f64 = 0.0, glide_time: f64 = -1.0, track: bool = true
+}
+
+@derive(Copy)
+pub struct Modulation { rate: f64 = 0.0, depth: f64 = 0.0, delay: f64 = 0.0 }
+
+@derive(Copy)
+pub struct Fm {
+    ratio: f64 = 2.0, index: f64 = 2.0, index_to: f64 = std.f64.NAN
+    index_time: f64 = -1.0, waveform: Wave = .Sine
+}
+
+/// NaN leaves an envelope parameter at the helper's default. Zero is explicit.
+pub struct Options {
+    attack: f64 = std.f64.NAN, decay: f64 = std.f64.NAN, peak: f64 = std.f64.NAN
+    sustain: f64 = std.f64.NAN, release: f64 = std.f64.NAN, hold: f64 = std.f64.NAN
+    offset: f64 = 0.0, minimum: Emphasis = .Subtle, pan: f64 = 0.0
+    waveform: Wave = .Sine, detune: f64 = 0.0
+    glide_to: f64 = 0.0, glide_time: f64 = -1.0
+    filter: Filter = Filter {}
+    vibrato: Modulation = Modulation {}, tremolo: Modulation = Modulation {}
+    effects: Vec<Effect> = []
+}
+
+@derive(Copy)
+pub struct RenderContext {
+    rate: f64, pitch: f64, force: f64, stretch: f64, held: bool
+}
+
+pub struct Generator {
+    state: Vec<f64> = []
+    sample: fn(mut Vec<f64>, RenderContext, f64) -> f64
+}
+
+pub enum Source { Tone(f64), Fm(f64, Fm), Noise(Color), Custom(Generator) }
+
+pub struct Part {
+    source: Source, env: Envelope, offset: f64, minimum: Emphasis, pan: f64
+    waveform: Wave, detune: f64, glide_to: f64, glide_time: f64
+    filter: Filter, vibrato: Modulation, tremolo: Modulation
+}
+
+/// All parts produced by one call share a single effects chain.
+pub struct Layer { parts: Vec<Part>, effects: Vec<Effect> = [] }
+
+priv fn part_of(move source: Source, o: Options, defaults: Envelope) -> Part {
+    let env = Envelope {
+        attack: finite(o.attack, defaults.attack).max(0.0005)
+        decay: finite(o.decay, defaults.decay).max(0.001)
+        peak: finite(o.peak, defaults.peak).max(0.0)
+        sustain: unit(finite(o.sustain, defaults.sustain))
+        hold: finite(o.hold, defaults.hold).max(0.0)
+        release: finite(o.release, defaults.release).max(0.005)
+    }
+    Part {
+        source: move source, env, offset: o.offset.max(0.0), minimum: o.minimum, pan: o.pan.clamp(-1.0, 1.0)
+        waveform: o.waveform, detune: o.detune, glide_to: o.glide_to, glide_time: o.glide_time
+        filter: o.filter, vibrato: o.vibrato, tremolo: o.tremolo
+    }
+}
+
+pub fn define_layer(move source: Source, options: Options, defaults: Envelope) -> Layer {
+    Layer { parts: [part_of(move source, options, defaults)], effects: options.effects.clone() }
+}
+
+pub fn tone(hz: f64, options: Options) -> Layer {
+    define_layer(.Tone(hz), options, Envelope {})
+}
+
+pub fn fm(hz: f64, modulator: Fm, options: Options) -> Layer {
+    define_layer(.Fm(hz, modulator), options, Envelope {})
+}
+
+pub fn noise(color: Color, options: Options) -> Layer {
+    define_layer(.Noise(color), options, Envelope { decay: 0.02 })
+}
+
+@derive(Copy, Eq)
+pub enum Material { Glass, Marimba, Bell, Metal, Wood }
+
+pub fn materials(material: Material) -> Vec<(f64, f64)> {
+    match material {
+        .Glass => [(1.0, 1.0), (2.756, 0.3), (5.404, 0.1)]
+        .Marimba => [(1.0, 1.0), (3.99, 0.22), (9.85, 0.04)]
+        .Bell => [(0.5, 0.3), (1.0, 1.0), (1.19, 0.4), (1.5, 0.22), (2.0, 0.3), (2.51, 0.14), (3.01, 0.08)]
+        .Metal => [(1.0, 1.0), (1.594, 0.45), (2.136, 0.32), (2.296, 0.2), (2.653, 0.14)]
+        .Wood => [(1.0, 1.0), (2.57, 0.18), (4.2, 0.05)]
+    }
+}
+
+pub struct Strike {
+    material: Material = .Glass
+    modes: Vec<(f64, f64)> = []
+    hardness: f64 = 2500.0, contact: f64 = std.f64.NAN
+    damping: f64 = 0.75, ceiling: f64 = 6000.0, shimmer: f64 = 0.0
+}
+
+pub fn struck(hz: f64, strike: Strike, options: Options) -> Layer {
+    let modes = if strike.modes.is_empty() { materials(strike.material) } else { strike.modes.clone() }
+    let parts: Vec<Part> = []
+    let decay = finite(options.decay, 0.4)
+    let peak = finite(options.peak, 0.1)
+    let ornament = if options.minimum == .Strong { Emphasis.Strong } else { Emphasis.Normal }
+    let o = Options { offset: options.offset, pan: options.pan, attack: finite(options.attack, 0.0025) }
+    for mode in modes {
+        let ratio = mode.0
+        if hz * ratio > strike.ceiling { continue }
+        o.minimum = if mode.1 < 0.5 { ornament } else { options.minimum }
+        o.decay = (decay / ratio.max(1.0).pow(strike.damping)).max(0.03)
+        o.peak = peak * mode.1
+        parts.push(part_of(.Tone(hz * ratio), o, Envelope {}))
+    }
+    if strike.shimmer > 0.0 {
+        o.minimum = ornament
+        o.detune = strike.shimmer
+        o.decay = decay * 0.9
+        o.peak = peak * 0.5
+        parts.push(part_of(.Tone(hz), o, Envelope {}))
+    }
+    if strike.hardness > 0.0 {
+        let contact = Options {
+            offset: options.offset, pan: options.pan, minimum: options.minimum
+            filter: Filter { frequency: strike.hardness, q: 0.5, track: false }
+            attack: 0.0008, decay: 0.004, peak: finite(strike.contact, peak * 1.2)
+        }
+        parts.push(part_of(.Noise(.White), contact, Envelope {}))
+    }
+    Layer { parts: move parts, effects: options.effects.clone() }
+}
+
+pub fn knock(hz: f64, options: Options) -> Layer {
+    let o = options.clone()
+    o.glide_to = hz
+    o.glide_time = 0.018
+    define_layer(.Tone(hz * 1.6), o, Envelope { attack: 0.001, decay: 0.03 })
+}
+
+pub struct Kit {
+    color: Option<Color> = .None, q: f64 = std.f64.NAN
+    options: Options = Options {}
+}
+
+priv fn kit_part(kit: Kit, filter: Filter, color: Color, env: Envelope) -> Part {
+    let part = part_of(.Noise(kit.color ?? color), kit.options, env)
+    part.filter = filter
+    part.filter.q = finite(kit.q, filter.q)
+    move part
+}
+
+pub fn tick(hz: f64, kit: Kit) -> Layer {
+    let f = Filter { kind: .Bandpass, frequency: hz, q: 1.2 }
+    let env = Envelope { attack: 0.0008, decay: 0.005, peak: 0.25 }
+    Layer { parts: [kit_part(kit, f, .White, env)], effects: kit.options.effects.clone() }
+}
+
+pub fn click(hz: f64, kit: Kit) -> Layer {
+    let env = Envelope { attack: 0.0008, decay: 0.006, peak: 0.3 }
+    let a = kit_part(kit, Filter { kind: .Bandpass, frequency: hz, q: 8.0 }, .White, env)
+    let b = kit_part(kit, Filter { kind: .Bandpass, frequency: hz * 0.66, q: 2.0 }, .White, env)
+    b.env.peak *= 0.5
+    Layer { parts: [move a, move b], effects: kit.options.effects.clone() }
+}
+
+pub fn air(start: f64, end: f64, kit: Kit) -> Layer {
+    let f = Filter { kind: .Bandpass, frequency: start, glide_to: end, q: 1.4 }
+    let env = Envelope { attack: 0.012, decay: 0.2 }
+    Layer { parts: [kit_part(kit, f, .Pink, env)], effects: kit.options.effects.clone() }
+}
+
+pub fn thud(hz: f64, kit: Kit) -> Layer {
+    let f = Filter { frequency: hz, q: 0.7 }
+    let env = Envelope { attack: 0.001, decay: 0.05, peak: 0.3 }
+    Layer { parts: [kit_part(kit, f, .Brown, env)], effects: kit.options.effects.clone() }
+}

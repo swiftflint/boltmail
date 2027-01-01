@@ -1,0 +1,84 @@
+namespace boltmail
+
+// Prefer the digits immediately following an authentication cue. This avoids
+// choosing unrelated dates or ticket numbers earlier in the subject.
+priv fn code_candidate(text: str) -> str {
+    let i: u64 = 0
+    while i < text.len() {
+        if !std.text.is_ascii_digit(text.byte(i)) { i += 1; continue }
+        let start = i
+        while i < text.len() && std.text.is_ascii_digit(text.byte(i)) { i += 1 }
+        let digits = i - start
+        if start > 0 && std.text.is_ascii_alnum(text.byte(start - 1)) { continue }
+        if i < text.len() && std.text.is_ascii_alnum(text.byte(i)) { continue }
+        if (digits == 3 || digits == 4) && i + 1 + digits <= text.len() &&
+            (text.byte(i) == 32 || text.byte(i) == 45) {
+            let second = i + 1
+            let end = second + digits
+            let at = second
+            while at < end && std.text.is_ascii_digit(text.byte(at)) { at += 1 }
+            if at == end && (end == text.len() || !std.text.is_ascii_alnum(text.byte(end))) {
+                return "${text[start..i]}${text[second..end]}"
+            }
+        }
+        if digits >= 4 && digits <= 8 { return text[start..i].clone() }
+    }
+    ""
+}
+
+priv fn auth_hint(text: str) -> Option<u64> {
+    for cue in ["verification code", "login code", "one-time code", "one-time password", "security code",
+        "sign-in code", "2fa code", "authentication code", "passcode", "one time password", "login pin"] {
+        let i = text.find(cue) ?? continue
+        return .Some(i + cue.len())
+    }
+    .None
+}
+
+priv fn otp(text: str) -> str {
+    let at = auth_hint(text) ?? return ""
+    let stop = text.floor_char_boundary(std.num.min(text.len(), at + 72))
+    let after = code_candidate(text[at..stop])
+    if !after.is_empty() { return after }
+    let from = if at > 72 { text.floor_char_boundary(at - 72) } else { 0u64 }
+    code_candidate(text[from..at])
+}
+
+priv fn code_until(m: Mail) -> i64 {
+    let text = "${m.subject} ${m.snippet}".ascii_lower_str()
+    for phrase in ["expires in ", "valid for ", "expire in "] {
+        let start = (text.find(phrase) ?? continue) + phrase.len()
+        let end = start
+        while end < text.len() && std.text.is_ascii_digit(text.byte(end)) { end += 1 }
+        let tail = text[end..text.len()]
+        if !tail.starts_with(" min") && !tail.starts_with("m ") { continue }
+        let minutes = std.num.parse_i64(text[start..end]) ?? continue
+        if minutes > 0 { return m.when + std.num.min(minutes, 15) }
+    }
+    m.when + 15
+}
+
+priv fn code_ready(s: App, index: u64) -> bool {
+    if index >= s.store.mail.len() || index >= s.insights.len() || s.insights[index].code.is_empty() { return false }
+    let m = s.store.mail[index]
+    m.verified && !m.auth_failed && !m.misleading_link && m.flags.inbox && !m.flags.sent && !m.flags.trash &&
+        !m.flags.spam && !m.flags.draft && !m.flags.scheduled && m.when <= s.now + 1 && s.now < code_until(m)
+}
+
+priv fn next_code_change(mut s: App) {
+    s.code_due = 0
+    for i in 0..s.insights.len() {
+        if !code_ready(s, i) { continue }
+        let due = (code_until(s.store.mail[i]) - s.offset) * 60
+        if due > s.seconds && (s.code_due == 0 || due < s.code_due) { s.code_due = due }
+    }
+}
+
+priv fn copy_code(mut s: App, i: u64) needs { Window } {
+    if !code_ready(s, i) { return }
+    if Window.private_copy(s.insights[i].code) == 0 { notice(mut s, "Couldn’t copy the code"); return }
+    s.clear_copy = std.num.min(s.seconds + 60, (code_until(s.store.mail[i]) - s.offset) * 60)
+    s.copied_id = s.store.mail[i].id.clone()
+    s.copied_until = s.seconds + 3
+    if s.page == .Review { notice(mut s, "Code copied") }
+}

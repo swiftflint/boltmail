@@ -1,0 +1,236 @@
+namespace boltmail
+
+test "event card summarizes Calendar guests and files without rewriting attendee data on edit" {
+    let cal = Calendar { id: "me@example.test", name: "Me", writable: true, primary: true }
+    let raw = r#"{"id":"interview","etag":"abc","summary":"Interview with Ana","start":{"dateTime":"2027-01-06T13:00:00Z"},"end":{"dateTime":"2027-01-06T14:00:00Z"},"guestsCanModify":true,"organizer":{"email":"ana@example.test"},"location":"Room 2 · Second floor","attendees":[{"self":true,"email":"me@example.test","responseStatus":"accepted"},{"displayName":"Ana","email":"ana@example.test","responseStatus":"accepted"},{"email":"jay@example.test","responseStatus":"needsAction"},{"email":"mei@example.test","responseStatus":"accepted"},{"email":"cora@example.test","responseStatus":"accepted"},{"email":"room@example.test","resource":true,"responseStatus":"accepted"}],"attachments":[{"fileUrl":"https://drive.google.com/open?id=id1","title":"portfolio.pdf","mimeType":"application/pdf"},{"fileUrl":"https://drive.google.com/open?id=id1","title":"copy.pdf"},{"fileUrl":"javascript:alert(1)"},{"fileUrl":"http://example.test/unsecured"},{"fileUrl":"https://user@unsafe.example/"}],"reminders":{"useDefault":false,"overrides":[{"method":"popup","minutes":10}]}}"#
+    let event = parse_event(std.json.Cursor.new(raw), cal, 0) ?? return assert_failed()
+    assert event.editable && may_rsvp(event, cal.id, [cal.clone()])
+    let shared = Calendar { id: cal.id.clone(), name: "Shared", writable: false }
+    assert !may_rsvp(event, cal.id, [shared])
+    assert event.guest_info.len() == 5 && event.response == "accepted"
+    let card = AppointmentCard { guests_open: true }
+    appointment_people(mut card, event, cal.id, [cal.clone()])
+    assert card.rows.len() == 5 && card.rows[0].action == .EventGuests
+    assert card.rows[0].label == "4 guests" && card.rows[0].value == "3 going"
+    assert card.rows[1].label == "Ana" && card.rows[1].value == "Organizer"
+    assert card.rows[2].value == "Pending" && card.rows[3].value == "Going"
+    assert appointment_location(event.location) == ("Room 2", "Second floor")
+    assert appointment_reminder(event, []) == "10 min before"
+    assert event.files.len() == 1 && event_file_detail(event.files[0]) == "PDF"
+    let s = App { page: .Calendar, store: Store { account: cal.id.clone() }, shown: [event.clone()] }
+    open_appointment(mut s, 0, 500, 304)
+    change_appointment(mut s, .OpenEventFile(1))
+    assert s.popup == .Appointment && s.url.is_empty()
+    change_appointment(mut s, .OpenEventFile(0))
+    assert s.popup == .ConfirmLink && s.url == "https://drive.google.com/open?id=id1"
+    let saved = std.json.decode<Event>(std.json.encode(event)) ?? return assert_failed()
+    assert saved.guest_info[0].name == "Ana" && saved.files[0].title == "portfolio.pdf"
+    let patch = save_event(saved, .Some(event), "Etc/UTC") ?? return assert_failed()
+    assert !patch.body.contains("attendees") && !patch.body.contains("attachments")
+}
+
+test "event card uses a Cal.com meeting location once and keeps real notes and the source verbatim" {
+    let room = "https://app.cal.com/video/fD992"
+    let raw = "What: 15 Min Meeting with Ana\nWhere: $room\nOrganizer: ana@example.test\n\nBring the deck."
+    let event = Event { title: "15 Min Meeting with Ana", location: room.clone(), notes: raw.clone(),
+        organizer: "ana@example.test", guests: "ana@example.test", editable: false }
+    let details = event_description(event, "")
+    assert details.room == room && details.place.is_empty() && details.notes == "Bring the deck."
+    let card = AppointmentCard {}
+    appointment_people(mut card, event, "me@example.test", [])
+    assert card.rows.len() == 1 && card.rows[0].label == "ana@example.test" && card.rows[0].value == "Organizer"
+    assert event.notes == raw && event.location == room
+    let s = App { shown: [event] }
+    open_appointment(mut s, 0, 60, 130)
+    assert event_room(s) == room
+    let html = Event { title: "Review", location: "Room 2", notes: "<p>What: Review</p><a href=\"$room\">Join the call</a><br>Bring A &amp; B." }
+    let rich = event_description(html, "")
+    assert rich.room == room && rich.place == "Room 2" && rich.notes == "Bring A & B."
+    let other = event_description(Event { location: room.clone(), notes: "Other call: ${room}X" }, "")
+    assert other.notes == "Other call: ${room}X"
+}
+
+test "event card promotes only unambiguous calls, not provider pages, nested URLs or lookalikes" {
+    for link in ["https://cal.com/video/hello", "https://us02web.zoom.us/j/333?pwd=code",
+        "https://teams.microsoft.com/l/meetup-join/path", "https://meet.google.com/abc-defg-hij",
+        "https://company.webex.com/meet/ana"] {
+        let details = event_description(Event { notes: "Join: $link" }, "")
+        assert details.room == link && details.notes.is_empty()
+    }
+    for link in ["https://app.cal.com/video/", "https://cal.com/interview", "https://app.cal.com.evil.example/video/1",
+        "https://app.cal.com/video/../settings", "https://app.cal.com/video/%2e%2e/example",
+        "http://www.example.test/?url=https://app.cal.com/video/a", "https://evil.example/https://meet.google.com/abc-defg-hij",
+        "https://evilzoom.us/j/4", "https://zoom.us/profile", "prefixhttps://cal.com/video/to",
+        "https://cal.com/video/one https://cal.com/video/two", "https://meet.google.com/abc-defg-hij/redirect"] {
+        assert event_description(Event { notes: link.clone() }, "").room.is_empty()
+    }
+    let location = event_description(Event { location: "https://maps.google.com/place/1" }, "")
+    assert location.room.is_empty() && location.place == "https://maps.google.com/place/1"
+}
+
+
+test "event card respects exclusive all-day ends, overnight meetings, years and reminder overrides" {
+    let day = date_key("2027-01-06") ?? return assert_failed()
+    let event = Event { start: day * DAY + 780, end: day * DAY + 840 }
+    let defaults: Vec<Calendar> = [Calendar { id: "primary", name: "Me", reminders: [10, 60] }]
+    assert appointment_date(event, day) == ("Wed 6 January", "13:00 to 14:00")
+    assert appointment_date(event, day - 15) == ("Wed 6 January 2027", "13:00 to 14:00")
+    assert appointment_reminder(event, defaults) == "10 min before  +1"
+    assert appointment_reminder(event, []).is_empty()
+    event.reminder = -2
+    assert appointment_reminder(event, defaults).is_empty()
+    event.reminder = 0
+    assert appointment_reminder(event, defaults) == "At start"
+    event.start = day * DAY + 1380
+    event.end = (day + 1) * DAY + 90
+    assert appointment_date(event, day) == ("6 – 7 Jan", "23:00 to 01:30")
+    event.start = day * DAY
+    event.end = (day + 1) * DAY
+    event.all_day = true
+    assert appointment_date(event, day) == ("Wed 6 January", "All day")
+    event.end += DAY
+    assert appointment_date(event, day) == ("6 – 7 Jan", "All day")
+    event.start = (day - 6) * DAY
+    assert appointment_date(event, day) == ("31 Dec ’26 – 7 Jan ’27", "All day")
+}
+
+test "event card tolerates older cached events, duplicate addresses and incomplete replies" {
+    let old = std.json.decode<Event>(r#"{"id":"old","guests":"user@example.test,USER@example.test,me@example.test,lee@example.test"}"#) ?? return assert_failed()
+    assert old.files.is_empty() && old.guest_info.is_empty()
+    let card = AppointmentCard { guests_open: true }
+    appointment_people(mut card, old, "me@example.test", [])
+    assert card.rows.len() == 3 && card.rows[0].label == "2 guests" && card.rows[0].value.is_empty()
+    old.guests_omitted = true
+    card = AppointmentCard {}
+    appointment_people(mut card, old, "me@example.test", [])
+    assert card.rows.len() == 1 && card.rows[0].label == "Guests" && card.rows[0].value == "Partial list"
+    assert !may_rsvp(old, "me@example.test", [])
+    old.response = "accepted"
+    old.organizer = "Me@example.test"
+    assert !may_rsvp(old, "me@example.test", [])
+    old.calendar = MAIL_CAL.clone()
+    assert !may_rsvp(old, "someone@example.test", [])
+}
+
+test "event card can show sizes for verified invitation files and does not fetch files on open" {
+    let m = invite_sample()
+    m.invite = invite_ics()
+    m.loaded = true
+    m.attachments = [
+        Attachment { id: "1", name: "invite.ics", mime: "text/calendar" },
+        Attachment { id: "2", name: "portfolio.pdf", mime: "application/pdf", size: 2202010 },
+        Attachment { id: "3", name: "brief.txt", mime: "text/plain", size: 54 },
+        Attachment { id: "4", name: "logo.png", mime: "image/png", size: 495, cid: "logo" }
+    ]
+    m.pictures = [MailPicture { at: 0, part: 4, source: "cid:logo" }]
+    let e = Event { uid: "id-123@example.test", files: [EventFile { title: "brief.txt", url: "https://example.test/one" }] }
+    let record = MailEvent { uid: e.uid.clone(), source: m.id.clone() }
+    let s = App { store: Store { account: "alex@example.test", mail: [m], invitations: [record] } }
+    let source = invitation_source(s, e, s.store.invitations[0]) ?? return assert_failed()
+    let card = AppointmentCard {}
+    invitation_files(mut card, e, s.store.mail[source])
+    assert card.rows.len() == 1 && card.rows[0].label == "portfolio.pdf"
+    assert card.rows[0].value == "2.1 MB" && card.rows[0].action == .InvitationFile(1)
+    assert s.sync.pending.is_empty() && s.sync.background.is_empty()
+    s.store.mail[0].flags.spam = true
+    assert invitation_source(s, e, s.store.invitations[0]).is_none()
+    s.store.mail[0].flags.spam = false
+    s.store.invitations[0].uid = ""
+    assert invitation_source(s, e, s.store.invitations[0]).is_none()
+    assert email_event_index(s, Event { title: "Another event", start: DAY }).is_none()
+}
+
+test "event card keeps a fixed reply row, a bounded menu and a single explicit response" {
+    let e = Event { id: "abc", title: "Plan", calendar: "me@example.test", response: "needsAction",
+        organizer: "ana@example.test", etag: "etag", editable: false }
+    let s = App { sample: false, page: .Calendar, store: Store { account: "me@example.test" }, shown: [e] }
+    open_appointment(mut s, 0, 316, 200)
+    s.appointment.invited = true
+    appointment_size(mut s.appointment, 420)
+    let height = s.appointment.height
+    calendar_action(mut s, .EditEvent, Input {})
+    calendar_action(mut s, .DeleteEvent, Input {})
+    assert s.page == .Calendar && s.popup == .Appointment
+    let open = appointment_key(mut s.appointment, 13)
+    assert open == .EventReplies
+    change_appointment(mut s, open)
+    assert s.appointment.answering && appointment_key(mut s.appointment, 13) == .None
+    appointment_size(mut s.appointment, 420)
+    assert s.appointment.height == height
+    let dismiss_menu = appointment_key(mut s.appointment, 27)
+    change_appointment(mut s, dismiss_menu)
+    assert !s.appointment.answering && s.popup == .Appointment && s.sync.pending.is_empty()
+    change_appointment(mut s, .EventReplies)
+    assert appointment_key(mut s.appointment, UP) == .None && s.appointment.reply == 2
+    assert appointment_key(mut s.appointment, DOWN) == .None && s.appointment.reply == 0
+    assert appointment_key(mut s.appointment, DOWN) == .None && s.appointment.reply == 1
+    let respond = appointment_key(mut s.appointment, 13)
+    assert respond == .Rsvp(1)
+    calendar_action(mut s, respond, Input {})
+    // A duplicated or stale action cannot send a second response.
+    calendar_action(mut s, respond, Input {})
+    assert s.popup == .None && s.sync.pending.len() == 1 && s.sync.pending[0].task == .Respond
+    assert s.sync.pending[0].request.body.contains("tentative") && s.sync.pending[0].request.etag == "etag"
+    for r in [rect(24, 62, 316, 148), rect(37, 254, 316, 148), rect(52, 52, 316, 352)] {
+        let menu = appointment_menu(r, 420)
+        let cy = r.y + r.h - APPT_REPLY / 2
+        assert menu.y >= 0 && menu.y + menu.h <= 420
+        assert menu.x > r.x && menu.x + menu.w < r.x + r.w
+        assert cy < menu.y || cy >= menu.y + menu.h
+    }
+}
+
+test "event card fits both sides, a narrow workspace, and long scrolling content" {
+    let s = App { w: 1150, h: 700, event: 3, menu_x: 505, menu_y: 120 }
+    let f = Frame { p: palette(false), dark: false, w: s.w, h: s.h, side: 210 }
+    hit(mut f, rect(488, 100, 107, 48), .Event(3))
+    let a = appointment_anchor(s, f, 316, 361)
+    assert a.side == 1 && a.box.x == 605 && a.box.y == 52 && a.box.y + a.point == 124
+    s.menu_x = 1070
+    s.menu_y = 625
+    hit(mut f, rect(1000, 600, 108, 52), .Event(3))
+    let b = appointment_anchor(s, f, 316, 361)
+    assert b.side == -1 && b.box.x + 316 == 990 && b.box.y + 361 == s.h - 14
+    s.w = 440
+    s.h = 420
+    s.menu_x = 200
+    let c = appointment_anchor(s, f, 316, 352)
+    assert c.side == 0 && c.box.x == 62 && c.box.y >= 52 && c.box.y + c.box.h <= s.h - 14
+    hit(mut f, rect(12, 66, 79, 44), .Event(3))
+    let moved = appointment_anchor(s, f, 316, 352)
+    assert moved.side == 1 && moved.box.x == 101 && moved.box.y + moved.point == 88
+    let card = AppointmentCard { invited: true }
+    for _ in 0..103 { card.rows.push(AppointmentRow { mark: "user", label: "Guest" }) }
+    appointment_size(mut card, s.h)
+    assert card.extent > 0 && card.height == 352
+    assert scroll_appointment(mut card, 10000) && card.scroll == card.extent
+    assert !scroll_appointment(mut card, 1)
+    assert appointment_key(mut card, HOME) == .None && card.scroll == 0
+    assert appointment_key(mut card, END) == .None && card.scroll == card.extent
+    card.rows.clear()
+    appointment_size(mut card, s.h)
+    assert card.extent == 0 && card.scroll == 0
+}
+
+
+test "event card editing shows the organizer once and removes the intended guest" {
+    let owner = "ana@example.test"
+    let original = "jay@example.test, ANA@example.test, mei@example.test, cam@example.test"
+    let event = Event { id: "host", start: DAY + 780, end: DAY + 840, title: "Test", organizer: owner.clone(),
+        guests: original.clone(), guest_info: [EventGuest { name: "Jay" }] }
+    let s = App { page: .Calendar, w: 1180, h: 800, shown: [event] }
+    open_appointment(mut s, 0, 250, 101)
+    calendar_action(mut s, .EditEvent, Input {})
+    let layout = event_layout(s)
+    assert layout.guest_count == 3 && layout.lines == 4
+    assert layout.guest_slots[0] == 0 && layout.guest_slots[1] == 2 && layout.guest_slots[2] == 3
+    assert s.form.fields[6] == original
+    remove_guest(mut s, layout.guest_slots[1])
+    assert s.form.fields[6] == "jay@example.test, ANA@example.test, cam@example.test"
+    let edited = parse_edit(s) ?? return assert_failed()
+    assert edited.guest_info.is_empty()
+    s.form.fields[6] = owner
+    s.form.focus = 0
+    let only = event_layout(s)
+    assert only.guest_count == 0 && only.lines == 1
+}

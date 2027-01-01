@@ -1,0 +1,243 @@
+namespace boltmail
+
+priv fn code_after(text: str, marker: str) -> str {
+    let base = 0u64
+    for _ in 0..6 {
+        let pos = base + (text[base..text.len()].find(marker) ?? return "")
+        base = pos + marker.len()
+        if pos > 0 && std.text.is_ascii_alnum(text.byte(pos - 1)) { continue }
+        let i = base
+        while i < text.len() && (text.byte(i) == 32 || text.byte(i) == 35 || text.byte(i) == 58 ||
+            text.byte(i) == 46 || text.byte(i) == 45) { i += 1 }
+        let start = i
+        let digit = false
+        while i < text.len() && (std.text.is_ascii_alnum(text.byte(i)) || text.byte(i) == 45 || text.byte(i) == 95) {
+            if std.text.is_ascii_digit(text.byte(i)) { digit = true }
+            i += 1
+        }
+        if i >= start + 4 && i <= start + 80 && digit { return text[start..i].clone().ascii_upper_str() }
+    }
+    ""
+}
+
+priv fn amazon_number(text: str) -> str {
+    if text.len() < 19 { return "" }
+    for i in 0..text.len() - 18 {
+        if text.byte(i + 3) != 45 || text.byte(i + 11) != 45 { continue }
+        let ok = true
+        for j in 0..19 {
+            if j != 3 && j != 11 && !std.text.is_ascii_digit(text.byte(i + j)) { ok = false; break }
+        }
+        if ok { return text[i..i + 19].clone() }
+    }
+    ""
+}
+
+priv fn delivery_candidate(m: Mail) -> bool {
+    if m.flags.trash || m.flags.spam || m.flags.sent || m.flags.draft || m.auth_failed { return false }
+    let lower = m.subject.ascii_lower_str()
+    for word in ["order", "receipt", "delivery", "arriving", "package", "parcel", "shipment", "dispatched",
+        "shipped", "delivered", "tracking", "bestelling", "bezorgd", "verzonden"] {
+        if lower.contains(word) { return true }
+    }
+    if m.verified && (digital_item(lower) && voucher_ready(lower) ||
+        sender_domain(m.address) == "bitrefill.com" && digital_item(lower)) { return true }
+    // Generic subjects such as “An update for you” are common with
+    // couriers. Avoid downloading bodies just because a preview says
+    // “order” in a promotion.
+    let lead = if m.loaded && !m.body.is_empty() { bounded(m.body, 24576) } else { m.snippet.clone() }
+    delivery_text(lead.ascii_lower_str())
+}
+
+priv fn delivery_text(text: str) -> bool {
+    if text.contains("tracking number") || text.contains("awb no") || text.contains("order id") ||
+        text.contains("order number") || text.contains("order #") || text.contains("tracking id") { return true }
+    for phrase in ["order has been", "out for delivery", "order confirmation", "your parcel", "your package",
+        "estimated delivery", "expected delivery", "order confirmed", "items in your order", "items in this shipment",
+        "is undelivered", "your shipment", "item shipped", "your order for ", "delivery by",
+        "delivery rescheduled", "delivery cancelled", "delivery canceled", "your delivery has been",
+        "your delivery was", "returned to sender", "order cancelled", "order canceled"] {
+        if text.contains(phrase) { return true }
+    }
+    false
+}
+
+priv fn extract_order(m: Mail, schema: Vec<str>, offset: i64) -> Option<Order> {
+    extract_parcel(m, schema, offset, "")
+}
+
+// The plain and HTML alternatives may contain different fields. Inspect
+// both without changing the displayed body, offsets or links.
+priv fn extract_parcel(m: Mail, schema: Vec<str>, offset: i64, alternative: str) -> Option<Order> {
+    if m.flags.spam || m.flags.trash || m.flags.sent || m.flags.draft || m.auth_failed { return .None }
+    let domain = sender_domain(m.address)
+    if domain.is_empty() { return .None }
+    let o = Order { source: m.id.clone(), vendor: m.sender.clone(), domain: domain.clone(),
+        updated: m.when, verified: m.verified, parsed: m.loaded, parser: DELIVERY_PARSER, stage: order_status(m.subject) }
+    let structured = false
+    for data in schema {
+        if json_order(std.json.Cursor.new(data), mut o, offset, 0) { structured = true; break }
+    }
+    if !structured && !delivery_candidate(m) && !delivery_text(alternative.ascii_lower_str()) { return .None }
+    if structured {
+        o.number = o.number.trim().trim_matches("#").trim()
+        o.tracking = o.tracking.trim().trim_matches("#").trim()
+    }
+    let body = bounded(m.body, 24576)
+    if !alternative.is_empty() && alternative != body { body.push("\n"); body.push(alternative) }
+    let text = clean_line("${m.subject} $body").ascii_lower_str()
+    let found = apply_estimate(mut o, text, day_of(m.when))
+    if !m.snippet.is_empty() {
+        let snippet = clean_line(m.snippet).ascii_lower_str()
+        if !found { let _ = apply_estimate(mut o, snippet, day_of(m.when)) }
+        text.push(" ")
+        text.push(snippet)
+    }
+    if o.number.is_empty() && amazon_market(domain) { o.number = amazon_number(text) }
+    if o.number.is_empty() {
+        for marker in ["order number", "order confirmation #", "order no.", "order no:", "order no ", "order ref", "order id", "order #", "order:", "bestelnummer"] {
+            o.number = code_after(text, marker)
+            if !o.number.is_empty() { break }
+        }
+    }
+    if o.tracking.is_empty() {
+        for marker in ["tracking number", "tracking id", "tracking #", "tracking:", "tracking no", "track and trace:",
+            "awb number", "awb no", "awb id", "awb:", "awb #", "awb ", "air waybill", "waybill number"] {
+            o.tracking = code_after(text, marker)
+            if o.tracking.len() >= 6 { break }
+            o.tracking = ""
+        }
+    }
+    if o.carrier.is_empty() {
+        if o.tracking.starts_with("1Z") { o.carrier = "ups" }
+        else if o.tracking.starts_with("TBA") { o.carrier = "amazon" }
+        else {
+            for name in ["usps", "fedex", "dhl express", "postnl", "ups", "royal mail", "canada post"] {
+                if text.contains(" $name ") || domain == "$name.com" { o.carrier = carrier_code(name); break }
+            }
+        }
+    }
+    if o.link.is_empty() {
+        for link in m.links {
+            let host = https_host(link) ?? continue
+            if (host == domain || host.ends_with(".$domain")) && (link.contains("track") || link.contains("order")) {
+                o.link = link.clone()
+                break
+            }
+        }
+    }
+    shipment_status(mut o, m, body)
+    // “Not delivered on Tuesday” dates an attempt. A later replacement
+    // window in the same email is still useful.
+    if o.note == "Delivery attempted" && o.start != 0 && o.start <= m.when {
+        o.start = 0
+        o.end = 0
+        o.all_day = false
+    }
+    if o.rescheduled_at != 0 {
+        o.rescheduled_after = std.num.min(o.stage, SHIPPED)
+    }
+    if o.start != 0 || o.rescheduled_at != 0 { o.estimate_at = m.when }
+    if o.items.is_empty() {
+        let name = infer_item(m, body)
+        if !name.is_empty() { o.items.push(Item { name }) }
+    }
+    for item in mut o.items { separate_quantity(mut item) }
+    o.merchant = merchant_hint(text)
+    for label in ["order placed on", "ordered on", "order date:", "order date :"] {
+        let pos = (text.find(label) ?? continue) + label.len()
+        let end = text.floor_char_boundary(std.num.min(text.len(), pos + 100))
+        if estimate_date(text[pos..end], day_of(m.when), true) is .Some(date) { o.placed = date; break }
+    }
+    classify_voucher(mut o, m, body, text)
+    let number = if o.number.is_empty() { o.tracking.clone() } else { o.number.clone() }
+    if number.is_empty() {
+        // A tracking email can carry an item and no shared provider ID.
+        // Never manufacture orders for product promotions or vague receipts.
+        if !o.verified || m.id.is_empty() || o.items.is_empty() || !o.digital && !distinctive_product(product_key(o.items[0].name)) ||
+            (o.stage == ORDERED && o.rescheduled_at == 0 && !closed_shipment(o) &&
+            !text.contains("order confirmed") && !text.contains("order confirmation") &&
+            !text.contains("confirmed your order") && !text.contains("thank you for your order") &&
+            !text.contains("order has been placed")) { return .None }
+        number = "mail-${m.id}"
+    }
+    o.key = "$domain:$number"
+    .Some(move o)
+}
+
+// This API is opt-in. The request contains only the carrier and tracking
+// number. Amazon Logistics uses the merchant's authenticated order page.
+priv fn carrier_request(o: Order) -> Option<Request> {
+    if o.digital || !o.verified || !valid_id(o.tracking) || o.tracking.len() < 6 { return .None }
+    match o.carrier {
+        "usps" | "ups" | "fedex" | "dhl_express" | "dhl_ecommerce" | "postnl" | "canada_post" | "royal_mail" =>
+            .Some(Request { url: "$SHIPPO/${o.carrier}/${o.tracking}" }),
+        _ => .None
+    }
+}
+
+// An invitation to choose a slot is different from confirmation of one.
+// Preserve unclassified carrier details for the expanded tracking card.
+priv fn carrier_note(code: str, subcode: str, details: str) -> str {
+    if code == "RETURNED" { return "Returned" }
+    if code == "DELIVERED" { return "" }
+    let text = details.ascii_lower_str().replace("’", "'")
+    if cancelled_notice(text, true) { return "Cancelled" }
+    if returned_shipment(text) { return "Returned" }
+    match subcode {
+        "reschedule_delivery" => "Reschedule needed",
+        "delivery_rescheduled" => "",
+        "delivery_attempted" | "notice_left" => "Delivery attempted",
+        "out_for_delivery" => "Out for delivery",
+        "delayed" => "Delayed",
+        _ => if failed_drop(text) { "Delivery attempted" }
+            else if code == "FAILURE" { "Delivery issue" }
+            else if text.contains("out for delivery") && !waiting_for_shipment(text) { "Out for delivery" }
+            else { details.clone() }
+    }
+}
+
+priv fn update_carrier(mut order: Order, data: str, offset: i64, now: i64) -> bool {
+    if !pending_delivery(order) || order.tracking.is_empty() { return false }
+    let root = std.json.Cursor.new(data)
+    if field(root, "tracking_number") != order.tracking { return false }
+    let status = sub(root, "tracking_status")
+    let code = field(status, "status")
+    let next = match code {
+        // A label alone does not establish packing or dispatch.
+        "PRE_TRANSIT" => ORDERED, "TRANSIT" => SHIPPED, "DELIVERED" => DELIVERED,
+        "RETURNED" | "FAILURE" => order.stage, _ => return false
+    }
+    let when = std.num.min(now, delivery_time(field(status, "status_date"), offset) ?? now)
+    if when < order.updated || when < order.carrier_at { return false }
+    let subcode = field(sub(status, "substatus"), "code")
+    let details = bounded(clean_line(field(status, "status_details")), 120)
+    let scan = Order { updated: when, stage: std.num.max(order.stage, next), note: carrier_note(code, subcode, details) }
+    if pending_delivery(scan) {
+        let needed = scan.note == "Reschedule needed"
+        let revised = !needed && (subcode == "delivery_rescheduled" || schedule_notice(details.ascii_lower_str(), true))
+        if !needed { delivery_window(mut scan, "", field(root, "eta"), offset) }
+        if revised {
+            // Polling the same scan must not invent a fresh date change.
+            let repeat = active_reschedule(order) && (scan.start == order.start || scan.start == 0)
+            scan.rescheduled_at = if repeat { order.rescheduled_at } else { when }
+            scan.rescheduled_after = scan.stage
+            scan.note = ""
+        }
+        let missed = scan.note == "Delivery attempted" || scan.note == "Delivery issue"
+        if missed && scan.start <= when { scan.start = 0; scan.end = 0; scan.all_day = false }
+        if scan.start != 0 || revised || needed || missed && order.start <= when {
+            scan.estimate_at = when
+            let previous = order.rescheduled_at
+            merge_schedule(mut order, scan)
+            if order.rescheduled_at > previous { order.carrier_revision = true }
+            if order.estimate_at == when { order.carrier_estimate = true }
+        }
+    }
+    if code == "TRANSIT" && order.in_transit_at == 0 { order.in_transit_at = when }
+    order.stage = scan.stage
+    order.note = move scan.note
+    order.updated = when
+    order.carrier_at = when
+    true
+}

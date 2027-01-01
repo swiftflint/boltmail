@@ -1,0 +1,87 @@
+namespace boltmail
+
+priv fn waited(s: App, m: Mail) -> str {
+    let days = day_of(s.now) - day_of(m.when)
+    if days == 1 { "1 day" } else { "$days days" }
+}
+
+priv fn followup_face(s: App, mut f: Frame, title: str, detail: str, seed: str, address: str, x: i64, y: i64, end: i64, click: Action) needs { Window } {
+    let p = f.p
+    let r = rect(x - 11, y, end - x + 24, 60)
+    if f.hover == click { fill(r, 10, p.hover) }
+    hit(mut f, r, click)
+    person_avatar(s, mut f, seed, address, false, x + 14, y + 30, 28)
+    let w = end - x - 43 - 212
+    label(title, x + 43, y + 20, w, 14, 550, p.ink)
+    label(detail, x + 43, y + 41, w, 13, 420, p.secondary)
+}
+
+priv fn draw_waiting(s: App, mut f: Frame, x: i64, top: i64, end: i64) -> i64 needs { Window } {
+    let p = f.p
+    let y = top
+    label("No reply for at least", x, y + 22, 150, 13, 470, p.secondary)
+    for i in 0..WAIT_DAYS.len() {
+        let days = WAIT_DAYS[i]
+        choice_button(mut f, rect(x + 146 + i.to_i64() * 69, y + 7, 63, 30), if days == 1 { "1 day" } else { "$days days" },
+            .WaitDays(i), waiting_days(s) == days, 12)
+    }
+    y += 50
+    if s.waiting.rows.is_empty() {
+        if !s.waiting.ready { empty_state(f, "clock", "Checking your sent mail", "This runs on your device.") }
+        else if s.waiting.incomplete { empty_state(f, "clock", "Still indexing your mail", "People you’re waiting on will appear here.") }
+        else { empty_state(f, "check-circle", "Nobody is keeping you waiting", "Sent mail without a reply will appear here.") }
+        return y
+    }
+    for i in 0..s.waiting.rows.len() {
+        if y + 60 >= 119 && y < s.h {
+            let m = s.waiting.rows[i]
+            followup_face(s, mut f, "To ${m.recipient}", "${waited(s, m)}  ·  ${m.subject}", m.recipient, recipient_addresses(m.recipient, s.store.account, ""), x, y, end, .OpenWaiting(i))
+            choice_button(mut f, rect(end - 191, y + 15, 93, 30), "Dismiss", .DismissWaiting(i), false, 13)
+            button(mut f, rect(end - 88, y + 15, 93, 30), "Follow up", .FollowUp(i))
+        }
+        y += 61
+    }
+    if s.waiting.incomplete { label("Some older mail is still being indexed.", x, y + 20, end - x, 12, 430, p.muted); y += 36 }
+    y
+}
+
+priv fn replies_status(s: App) -> str {
+    let b = s.replies
+    if b.active {
+        if b.scan.active { return "Finding your most important emails…" }
+        return "Writing reply ${std.num.min(b.total, b.done + b.failed + 1)} of ${b.total}…"
+    }
+    if !b.issue.is_empty() { return b.issue.clone() }
+    if s.demo_only { return "Shows example replies for the sample mailbox." }
+    if !assistant_ready(s) { return "Connect a model to write replies in your style." }
+    "Shares the emails it answers with ${assistant_name(active_engine(s.ai))}."
+}
+
+priv fn draw_replies(s: App, mut f: Frame, x: i64, top: i64, end: i64) -> i64 needs { Window } {
+    let p = f.p
+    let y = top
+    let ready = s.demo_only || assistant_ready(s)
+    let w: i64 = 158
+    label("Replies to your 10 most important emails", x, y + 15, end - x - w - 12, 14, 560, p.ink)
+    label("${replies_status(s)} You press Send on each one.", x, y + 35, end - x - w - 12, 12, 420, p.secondary)
+    let r = rect(end - w + 5, y + 9, w, 32)
+    if s.replies.active { choice_button(mut f, r, "Stop", .StopReplies, false, 13) }
+    else if ready { button(mut f, r, "Draft 10 replies", .DraftReplies) }
+    else { button(mut f, r, "Choose model", .ChatSettings) }
+    y += 60
+    if s.prefs.replies.is_empty() {
+        empty_state(f, "pencil-square", if s.replies.active { "Writing your replies" } else { "No replies waiting" },
+            "Drafts stay on this device until you open and send them.")
+        return y
+    }
+    for i in 0..s.prefs.replies.len() {
+        if y + 60 >= 119 && y < s.h {
+            let item = s.prefs.replies[i]
+            followup_face(s, mut f, "${item.sender}  ·  ${item.subject}", clean_line(item.text), item.sender, "", x, y, end, .OpenReply(i))
+            choice_button(mut f, rect(end - 191, y + 15, 93, 30), "Discard", .DropReply(i), false, 13)
+            button(mut f, rect(end - 88, y + 15, 93, 30), "Review", .OpenReply(i))
+        }
+        y += 61
+    }
+    y
+}

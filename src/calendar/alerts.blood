@@ -1,0 +1,103 @@
+namespace boltmail
+
+// Trigger only from Calendar's popup reminders. A mail-provided VALARM must
+// never create a notification. Keep no meeting text in the timer queue.
+@derive(Eq)
+priv struct EventAlert {
+    calendar: str, id: str, start: i64, at: i64
+}
+
+priv struct AlertState {
+    refresh: bool = true, next: i64 = 0, expires: i64 = 0,
+    ready: Vec<EventAlert> = [], seen: Vec<EventAlert> = [], deferred: Vec<EventAlert> = [],
+    notify: bool = false
+}
+
+priv fn can_alert(e: Event, calendars: Vec<Calendar>, now: i64) -> bool {
+    !e.declined && e.end > now && !e.id.is_empty() && e.source_order.is_empty() && e.calendar != MAIL_CAL &&
+        e.response != "needsAction" && e.reminder != -2 && calendar_visible(calendars, e.calendar)
+}
+
+priv fn alert_index(store: Store, item: EventAlert, now: i64) -> Option<u64> {
+    let i = event_index(store.events, item.calendar, item.id)?
+    let e = store.events[i]
+    if e.start != item.start || !can_alert(e, store.calendars, now) { return .None }
+    .Some(i)
+}
+
+priv fn alert_deadline(mut state: AlertState, at: i64) {
+    if state.next == 0 || state.next > at { state.next = at }
+}
+
+priv fn schedule_popup(mut state: AlertState, e: Event, before: i64, seconds: i64, offset: i64) {
+    if before < 0 || before > 40320 { return }
+    let start = if e.utc_start != 0 { e.utc_start } else { e.start - offset }
+    let at = (start - before) * 60
+    if at > seconds { alert_deadline(mut state, at); return }
+    if at < seconds - 90 || state.ready.len() >= 12 || state.seen.len() >= 64 { return }
+    let alert = EventAlert { calendar: e.calendar.clone(), id: e.id.clone(), start: e.start, at }
+    if state.seen.contains(alert) { return }
+    state.seen.push(alert.clone())
+    state.ready.push(move alert)
+}
+
+priv fn wake_alerts(mut s: App) -> bool {
+    if !s.alerts.refresh && (s.alerts.next == 0 || s.alerts.next > s.seconds) { return false }
+    if !s.prefs.event_alerts {
+        let changed = !s.alerts.ready.is_empty()
+        s.alerts = AlertState { refresh: false }
+        return changed
+    }
+    let a = std.mem.replace(mut s.alerts, AlertState {})
+    let old_len = a.ready.len()
+    a.refresh = false
+    a.next = 0
+    a.seen.retain { v => v.at >= s.seconds - 90 }
+    if a.expires > 0 && a.expires <= s.seconds {
+        let _ = try a.ready.remove(0)
+        a.expires = 0
+    }
+    let reset = false
+    if !a.ready.is_empty() && alert_index(s.store, a.ready[0], s.now).is_none() { reset = true }
+    a.ready.retain { v => alert_index(s.store, v, s.now).is_some() }
+    if reset || a.ready.is_empty() { a.expires = 0 }
+    let later = std.mem.replace(mut a.deferred, [])
+    for entry in move later {
+        if alert_index(s.store, entry, s.now).is_none() { continue }
+        if entry.at > s.seconds { alert_deadline(mut a, entry.at); a.deferred.push(move entry) }
+        else if entry.at >= s.seconds - 90 && a.ready.len() < 12 { a.ready.push(move entry) }
+    }
+    for e in s.store.events {
+        if !can_alert(e, s.store.calendars, s.now) { continue }
+        if e.reminder == -1 {
+            let i = calendar_index(s.store.calendars, e.calendar) ?? continue
+            for before in s.store.calendars[i].reminders { schedule_popup(mut a, e, before, s.seconds, s.offset) }
+        } else {
+            schedule_popup(mut a, e, e.reminder, s.seconds, s.offset)
+            for before in e.additional_alerts { schedule_popup(mut a, e, before, s.seconds, s.offset) }
+        }
+    }
+    let show = !a.ready.is_empty() && a.expires == 0
+    if show {
+        a.expires = s.seconds + 90
+        a.notify = !s.sample && !s.foreground && s.prefs.desktop_alerts
+    }
+    if a.expires > 0 { alert_deadline(mut a, a.expires) }
+    s.alerts = move a
+    show || old_len != s.alerts.ready.len() || reset
+}
+
+priv fn take_alert(mut s: App, action: Action) {
+    let item = s.alerts.ready.remove(0) ?? return
+    s.alerts.refresh = true
+    s.alerts.expires = 0
+    s.alerts.notify = false
+    let index = alert_index(s.store, item, s.now) ?? return
+    if action == .ViewAlert {
+        show_appointment(mut s, item.calendar, item.id)
+        if !s.sample { ensure_events(mut s) }
+    } else if action == .DeferAlert && s.store.events[index].end > s.now + 5 && s.alerts.deferred.len() < 32 {
+        item.at = s.seconds + 300
+        s.alerts.deferred.push(move item)
+    }
+}

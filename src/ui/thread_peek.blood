@@ -1,0 +1,107 @@
+namespace boltmail
+
+// The marks use the same sender colors as the time margin. Their positions
+// are fixed while they rise under the pointer, so a drag never chases them.
+priv const MARK_STEP: i64 = 14
+
+// The header and the small mark above it are two ways to find one email.
+// Share the hover transition, without moving focus or creating new targets.
+priv fn letter_control(a: Action, i: u64) -> bool {
+    match a {
+        .PeekPart(j) | .FoldPart(j) | .SelectPart(j) | .ReplyPart(j) |
+        .PartHistory(j) | .PartStatus(j) | .PartDetails(j) => i == j,
+        _ => false
+    }
+}
+
+priv fn letter_heat(f: Frame, i: u64) -> i64 {
+    let up = if letter_control(f.hover, i) { f.motion.hover_in } else { 0i64 }
+    let down = if letter_control(f.motion.cool, i) { f.motion.hover_out } else { 0i64 }
+    std.num.min(1000, up + down)
+}
+
+priv fn index_width(count: u64, w: i64) -> i64 {
+    if w < 500 || count < 2 { return 0 }
+    let edges = if count > INDEX_LIMIT { 44i64 } else { 0i64 }
+    std.num.min(INDEX_LIMIT, count).to_i64() * MARK_STEP + edges + 14
+}
+
+priv fn index_edge(mut f: Frame, x: i64, y: i64, newer: bool, enabled: bool) needs { Window } {
+    let a = Action.IndexPage(newer)
+    let color = if enabled { hover_color(f.p.icon, f.p.ink, warmth(f, a)) } else { f.p.line }
+    glyph(if newer { "chevron-right" } else { "chevron-left" }, x + 11, y + 14, 11, color)
+    if enabled { hit(mut f, rect(x, y, 22, 28), a) }
+}
+
+priv fn marks(s: App, mut f: Frame, x: i64, y: i64) needs { Window } {
+    let c = s.conversation
+    let count = c.parts.len()
+    let start = index_start(c)
+    let end = std.num.min(count, start + INDEX_LIMIT)
+    let left = x
+    if count > INDEX_LIMIT { index_edge(mut f, left, y, false, start > 0); left += 22 }
+    for i in start..end {
+        let a = Action.PeekPart(i)
+        let part = c.parts[i]
+        let heat = letter_heat(f, i)
+        let active = c.current == i
+        let strength = if active || part.unread { 94u32 } else { if f.dark { 59u32 } else { 56u32 } }
+        let base = letter_tone(f, part)
+        let color = hover_color(blend(f.p.paper, base, strength), base, heat)
+        let center_x = left + MARK_STEP / 2
+        let reach = if active { tween(22, 17, f.motion.letter) } else if part.sent { 9 } else { 13 }
+        let height = tween(reach, 22, heat)
+        let width = tween(if active { 7 } else { 5 }, 9, heat)
+        box(center_x - width / 2, y + 14 - height / 2, width, height, 3, color)
+        if active || part.unread { circle(center_x, y + 27, if active { 3 } else { 4 }, if part.unread { f.p.blue } else { f.p.action_ink }) }
+        hit(mut f, rect(left, y, MARK_STEP, 30), a)
+        left += MARK_STEP
+    }
+    if count > INDEX_LIMIT { index_edge(mut f, left, y, true, end < count) }
+}
+
+// A preview is painted from the in-memory envelope only. Do not fetch
+// photos, load remote content or call the assistant for a passing glance.
+priv fn draw_peek(s: App, mut f: Frame, end: i64, y: i64, w: i64) needs { Window } {
+    if s.popup != .None || s.sheet.open || index_width(s.conversation.parts.len(), w) == 0 { return }
+    let i = match f.hover { .PeekPart(j) => j, _ => return }
+    let start = index_start(s.conversation)
+    let n = s.conversation.parts.len()
+    if i < start || i >= n || i >= start + INDEX_LIMIT { return }
+    let p = f.p
+    let message = s.conversation.parts[i]
+    let detail = "${i + 1} of $n"
+    let date = if day_of(message.when) == day_of(s.now) { clock_text(message.when) }
+        else { "${date_short(day_of(message.when))} · ${clock_text(message.when)}" }
+    let width = 324i64
+    let inset = end - width - 18
+    let excerpt = message.preview
+    let run = fit_offset(excerpt, TextLine { start: 0, end: excerpt.len() }, width - 36, 14, 430)
+    if run < excerpt.len() {
+        let split = run
+        while split > 0 && excerpt.byte(split - 1) != 32 { split -= 1 }
+        if split > 0 { run = split }
+    }
+    let distance = if f.motion.cool is .PeekPart(_) { 0i64 } else { tween(5, 0, warmth(f, f.hover)) }
+    let top = y + 37 - distance
+    let lines = if run < excerpt.len() { 2i64 } else if excerpt.is_empty() { 0i64 } else { 1i64 }
+    let file = !message.file.is_empty()
+    let height = 68 + 20 * lines + (if file { 24i64 } else { 0i64 })
+    let panel = rect(inset, top, width, height)
+    panel_shadow(panel, 15, 3, 2, f.dark)
+    box(panel.x - 1, panel.y - 1, width + 2, panel.h + 2, 16, blend(p.raised, p.ink, 13))
+    fill(panel, 15, p.raised)
+    letter_initials(s, f, message, inset + 29, top + 26, 28)
+    label(message.sender, inset + 52, top + 26, width - 126, 14, 600, p.ink)
+    right(detail, inset + width - 85, top + 26, 70, 12, 470, p.secondary)
+    let name_len = Window.measure(message.sender, 14, 600)
+    if name_len + Window.measure(date, 12, 450) < width - 143 {
+        label(date, inset + 61 + name_len, top + 26, width - 140 - name_len, 12, 450, p.muted)
+    }
+    if lines > 0 { Window.text(excerpt[0..run], inset + 17, top + 59, width - 34, 14, 430, p.ink, 0) }
+    if lines == 2 { Window.text(excerpt[run..].trim(), inset + 17, top + 80, width - 34, 14, 430, p.ink, 0) }
+    if file {
+        glyph("paperclip", inset + 23, top + height - 27, 14, p.secondary)
+        label(message.file, inset + 37, top + height - 27, width - 54, 13, 490, p.secondary)
+    }
+}

@@ -1,0 +1,358 @@
+namespace boltmail
+
+priv struct MenuItem {
+    title: str, action: Action, mark: str = "",
+    divider: bool = false, danger: bool = false, checked: bool = false, tone: u64 = 0
+}
+
+priv fn is_menu(popup: Popup) -> bool {
+    popup is .Snippets | .Remind | .SelectSet | .SelectTags | .TimeChoices | .TabList | .Actions | .Later | .Move | .Labels | .ManageTags | .Account | .Focus | .View | .Calendars | .CalendarViews | .CalendarOptions | .RepeatOptions | .ReminderOptions
+}
+
+priv fn actions_menu(s: App) -> Vec<MenuItem> {
+    let list: Vec<MenuItem> = []
+    if s.current >= s.store.mail.len() { return list }
+    let m = s.store.mail[s.current]
+    if m.flags.draft {
+        list.push(MenuItem { title: "Continue writing", mark: "pencil-square", action: .EditDraft })
+        list.push(MenuItem { title: "Delete draft…", mark: "trash", action: .DraftDelete, danger: true })
+        if !s.sample && !external_client(s.sync.client) { list.push(MenuItem { title: "Open in Gmail", mark: "globe", action: .WebMail }) }
+        return list
+    }
+    if m.flags.scheduled {
+        list.push(MenuItem { title: "View message", mark: "envelope", action: .Open(s.current) })
+        if queue_index(s.queue, m.id) is .Some(i) {
+            if !sending_now(s, m.id) {
+                list.push(MenuItem { title: if s.queue[i].held { "Review send" } else { "Cancel send" }, mark: "undo", action: .Unqueue(i) })
+            }
+        } else if !s.sample && !external_client(s.sync.client) { list.push(MenuItem { title: "Open in Gmail", mark: "globe", action: .WebMail }) }
+        return list
+    }
+    list.push(MenuItem { title: "Reply", mark: "reply", action: .Reply })
+    if !m.cc.is_empty() || m.recipient.contains(",") {
+        list.push(MenuItem { title: "Reply all", mark: "reply-all", action: .ReplyAll })
+    }
+    list.push(MenuItem { title: "Forward", mark: "forward", action: .Forward })
+    if thread_mode(s) && !s.sample && !external_client(s.sync.client) {
+        list.push(MenuItem { title: "Open in Gmail", mark: "globe", action: .WebMail })
+    }
+    if s.page == .Reader && !m.paper.is_empty() && !m.flags.spam && !m.auth_failed && !m.misleading_link {
+        let title = if folded_reply(s.reader.reply) {
+            if s.reader.simplified { "Show original layout" } else { "Show conversation layout" }
+        } else if s.reader.simplified { "Show newsletter layout" } else { "Simplify layout" }
+        list.push(MenuItem { title, mark: "file", action: .ToggleLayout })
+    }
+    list.push(MenuItem { title: if m.flags.unread { "Mark as read" } else { "Mark as unread" },
+        action: .Change(unread_op(m)), divider: true })
+    list.push(MenuItem { title: if m.flags.starred { "Remove star" } else { "Add star" }, action: .Change(star_op(m)) })
+    if !m.flags.trash {
+        list.push(MenuItem { title: "Move to folder", mark: "folder", action: .Move })
+        if !m.flags.spam && !external_client(s.sync.client) { list.push(MenuItem { title: "Add or remove labels", mark: "tag", action: .Tags }) }
+        if m.flags.inbox { list.push(MenuItem { title: "Snooze", mark: "clock", action: .Snooze }) }
+        list.push(MenuItem { title: "Create event", mark: "calendar", action: .FromMail })
+    }
+    if !m.flags.sent && !m.flags.trash && email_address(m.address) {
+        let mode = sender_mode(s.prefs.rules, m.address)
+        list.push(MenuItem { title: if mode == "priority" { "Clear priority" } else { "Prioritize sender" },
+            mark: "chevrons-right", action: .Prioritize, divider: true })
+        list.push(MenuItem { title: if mode == "quiet" { "Unmute sender" } else { "Mute sender" }, mark: "bell", action: .Mute })
+    }
+    if m.flags.trash {
+        list.push(MenuItem { title: "Restore to Inbox", mark: "tray", action: .Change(.Restore), divider: true })
+        return list
+    }
+    if m.flags.inbox {
+        list.push(MenuItem { title: "Archive", mark: "archive", action: .Change(.Archive), divider: true })
+    } else {
+        list.push(MenuItem { title: if m.flags.spam { "Not spam" } else { "Move to Inbox" }, mark: "tray", action: .Change(.Inbox), divider: true })
+    }
+    if !m.flags.spam && !m.flags.sent { list.push(MenuItem { title: "Mark as spam", mark: "shield-alert", action: .Change(.Spam) }) }
+    list.push(MenuItem { title: "Move to trash", mark: "trash", action: .Change(.Trash), danger: true })
+    move list
+}
+
+priv fn menu_entries(s: App) -> Vec<MenuItem> {
+    let list: Vec<MenuItem> = []
+    match s.popup {
+        .Actions => return actions_menu(s),
+        .SelectSet => {
+            list.push(MenuItem { title: "All shown messages", action: .ChooseMail(.All), mark: "checkbox-checked" })
+            list.push(MenuItem { title: "Unread", action: .ChooseMail(.Unread), mark: "envelope" })
+            list.push(MenuItem { title: "Read", action: .ChooseMail(.Read), mark: "envelope-open" })
+            list.push(MenuItem { title: "None", action: .ChooseMail(.None), mark: "checkbox", divider: true })
+        },
+        .Labels | .ManageTags | .SelectTags => return tag_items(s),
+        .TimeChoices => {
+            for at in s.aid.slots {
+                let name = "${day_title(day_of(at), day_of(s.now))}    ${clock_text(at)}–${clock_text(at + 30)}"
+                list.push(MenuItem { title: name, mark: "clock", action: .InsertTime(at) })
+            }
+            list.push(MenuItem { title: if s.aid.slots.is_empty() { "Check dates in Calendar" } else { "Open Calendar" },
+                action: .Calendar, mark: "calendar-blank", divider: !list.is_empty() })
+        },
+        .Snippets => {
+            for i in 0..s.prefs.snippets.len() { list.push(MenuItem { title: s.prefs.snippets[i].name.clone(), mark: "quote", action: .UseSnippet(i) }) }
+            list.push(MenuItem { title: "Save as a snippet", mark: "plus", action: .KeepSnippet, divider: !list.is_empty() })
+            list.push(MenuItem { title: "Edit snippets", mark: "pencil", action: .Preference(.Snippets) })
+        },
+        .Remind => {
+            for i in 0..REMIND_DAYS.len() {
+                list.push(MenuItem { title: remind_title(REMIND_DAYS[i]), mark: if i == 0 { "bell-off" } else { "bell" }, action: .RemindIn(i), checked: s.draft.remind == REMIND_DAYS[i] })
+            }
+        },
+        .TabList => {
+            for i in 0..visible_drafts(s) {
+                list.push(MenuItem { title: tab_title(s, i), action: .Resume(i), mark: "pencil-square", checked: s.page == .Compose && s.tab == i })
+            }
+            list.push(MenuItem { title: "New email", action: .New, mark: "plus", divider: true })
+        },
+        .Later => {
+            list.push(MenuItem { title: "In 1 hour", mark: "clock", action: .SnoozeUntil(0) })
+            list.push(MenuItem { title: "In 3 hours", action: .SnoozeUntil(1) })
+            list.push(MenuItem { title: "Tomorrow at 09:00", mark: "sun", action: .SnoozeUntil(2), divider: true })
+            list.push(MenuItem { title: "Next Monday at 09:00", mark: "calendar", action: .SnoozeUntil(3) })
+        },
+        .Move => {
+            if s.current >= s.store.mail.len() { return list }
+            let m = s.store.mail[s.current]
+            if !m.flags.inbox { list.push(MenuItem { title: "Inbox", mark: "tray", action: .Change(.Inbox) }) }
+            else { list.push(MenuItem { title: "Archive", mark: "archive", action: .Change(.Archive) }) }
+            let op: Change = if m.flags.important { .Unflag } else { .Flag }
+            list.push(MenuItem { title: if m.flags.important { "Remove importance" } else { "Mark important" },
+                mark: "chevrons-right", action: .Change(op) })
+            if m.flags.spam { return list }
+            for i in 0..s.store.labels.len() {
+                let item = s.store.labels[i]
+                list.push(MenuItem { title: item.name.clone(), action: .Label(i), mark: "tag", divider: i == 0,
+                    checked: m.labels.contains(item.id) })
+            }
+        },
+        .Account => return account_commands(s),
+        .Focus => {
+            let icons: [str; 9] = ["tray", "star", "reply", "package", "bell", "list", "shield-alert", "envelope", "user"]
+            for i in [0u64, 1, 2, 8, 3, 4, 5, 6, 7] {
+                let focus = FOCUS[i]
+                list.push(MenuItem { title: focus_name(focus), action: .Focus(focus), mark: icons[i].clone(),
+                    divider: i == 1 || i == 6, checked: s.focus == focus })
+            }
+        },
+        .View => {
+            if !s.mail_tab { list.push(MenuItem { title: "Open mail", action: .Inbox, mark: "tray" }) }
+            if !s.calendar_tab { list.push(MenuItem { title: "Open Calendar", action: .Calendar, mark: "calendar-blank" }) }
+            if s.page == .Calendar {
+                for period in PERIODS {
+                    list.push(MenuItem { title: period_name(period), action: .Period(period), mark: "calendar", checked: s.period == period })
+                }
+            } else if s.page == .Mail {
+                list.push(MenuItem { title: if s.prefs.detailed { "Compact rows" } else { "Detailed rows" }, mark: "rows-3", action: .Density })
+                list.push(MenuItem { title: "Unread only", mark: "filter-lines", checked: s.unread, action: .ToggleUnread })
+            }
+            list.push(MenuItem { title: if is_dark(s) { "Light appearance" } else { "Dark appearance" },
+                action: .Theme, mark: if is_dark(s) { "sun" } else { "moon" }, divider: !list.is_empty() })
+            list.push(MenuItem { title: "Follow system", action: .RestoreTheme, mark: "monitor", checked: s.prefs.appearance == "system" })
+            list.push(MenuItem { title: "Toggle sidebar", action: .Collapse, mark: "sidebar" })
+            list.push(MenuItem { title: "Refresh", action: .Refresh, mark: "refresh", divider: true })
+            list.push(MenuItem { title: "Search mail", action: .Search, mark: "magnifier" })
+            list.push(MenuItem { title: "Settings", action: .Settings, mark: "gear" })
+            if sidebar(s) < 50 { list.push(MenuItem { title: "Account", action: .Account, mark: "user" }) }
+        },
+        .RepeatOptions => {
+            for i in 0..REPEATS.len() {
+                list.push(MenuItem { title: repeat_title(REPEATS[i]), action: .SetRepeat(i), checked: REPEATS[i] == s.editing.repeat })
+            }
+        },
+        .ReminderOptions => {
+            for i in 0..ALERTS.len() {
+                list.push(MenuItem { title: alert_title(ALERTS[i]), action: .SetReminder(i), checked: ALERTS[i] == s.editing.reminder })
+            }
+        },
+        .CalendarOptions => {
+            for i in 0..s.store.calendars.len() {
+                let cal = s.store.calendars[i]
+                if !cal.writable { continue }
+                list.push(MenuItem { title: cal.name.clone(), action: .SetCalendar(i), mark: "calendar-blank", checked: cal.id == s.editing.calendar })
+            }
+        },
+        .CalendarViews => {
+            let icons = ["calendar-day", "calendar-week", "calendar-month", "calendar-agenda"]
+            for i in 0..PERIODS.len() {
+                let mode = PERIODS[i]
+                list.push(MenuItem { title: period_name(mode), mark: icons[i].clone(),
+                    action: .Period(mode), checked: s.period == mode })
+            }
+        },
+        .Calendars => {
+            if !s.sample && !external_client(s.sync.client) && !s.store.account.is_empty() {
+                list.push(MenuItem { title: "Add calendar in Google", mark: "plus", action: .AddCalendar })
+            }
+            for i in 0..s.store.calendars.len() {
+                let cal = s.store.calendars[i]
+                list.push(MenuItem { title: calendar_label(cal), mark: calendar_symbol(cal), action: .ToggleCal(i), checked: cal.visible, divider: i == 0 && !s.sample && !s.store.account.is_empty() })
+            }
+            list.push(MenuItem { title: "Deliveries", mark: "package", action: .ToggleCal(s.store.calendars.len()),
+                checked: !s.prefs.hidden.contains("local_deliveries"), divider: !list.is_empty() })
+            if s.prefs.auto_events {
+                list.push(MenuItem { title: "From mail", mark: "envelope", action: .ToggleCal(s.store.calendars.len() + 1),
+                    checked: !s.prefs.hidden.contains(MAIL_CAL) })
+            }
+        },
+        _ => {}
+    }
+    move list
+}
+
+priv fn menu_max(s: App) -> i64 { std.num.max(4, (s.h - 108) / 30) }
+
+priv fn menu_keys(mut s: App, key: i64) -> Action {
+    if s.popup == .Account { return account_keys(mut s, key) }
+    let items = menu_entries(s)
+    let count = items.len().to_i64()
+    if count == 0 { return .Dismiss }
+    if key == DOWN || key == UP {
+        let next = if key == DOWN { s.menu_choice + 1 } else if s.menu_choice == -1 { count - 1 } else { s.menu_choice - 1 }
+        s.menu_choice = (next + count) % count
+        let visible = menu_max(s)
+        if s.menu_choice < s.menu_scroll { s.menu_scroll = s.menu_choice }
+        if s.menu_choice >= s.menu_scroll + visible { s.menu_scroll = s.menu_choice - visible + 1 }
+    } else if key == LEFT && (s.popup is .Move | .Later | .ManageTags) {
+        s.popup = .Actions
+        s.menu_scroll = 0
+        s.menu_choice = -1
+    } else if s.menu_choice >= 0 && s.menu_choice < count {
+        let action = items[s.menu_choice.to_u64()].action
+        if key == 13 || key == RIGHT && (action is .Move | .Snooze | .Tags) { return action }
+    }
+    .None
+}
+
+priv fn draw_menu(s: App, mut f: Frame) needs { Window } {
+    if s.popup == .Account { draw_account_picker(s, mut f); return }
+    let p = f.p
+    let items = menu_entries(s)
+    let wide = s.popup is .Snippets | .Remind | .TimeChoices | .TabList | .Actions | .Later | .Move | .Labels | .ManageTags | .Calendars
+    let w = if s.popup == .CalendarViews { 168i64 } else if s.popup == .TimeChoices { 280i64 } else if wide { 256i64 } else { 216i64 }
+    let top = std.num.min(s.menu_scroll.to_u64(), items.len())
+    let end = std.num.min(items.len(), top + menu_max(s).to_u64())
+    let header = if tag_filter(s.popup) { 40i64 } else { 0i64 }
+    let h = 12 + header + (end - top).to_i64() * 30
+    for i in top..end { if items[i].divider { h += 9 } }
+    let edge = if s.popup == .View { window_width(s) } else { s.w }
+    let x = std.num.clamp(s.menu_x - 8, 10, edge - w - 12)
+    let y = std.num.clamp(s.menu_y + (if s.menu_y < 60 { 19 } else { 0 }), 9, s.h - h - 10)
+    y += if s.menu_y > y + h / 2 { f.motion.rise } else { -f.motion.rise }
+    let r = rect(x, y, w, h)
+    overlay(mut f, r)
+    let native = floating(mut f, r, 13, true)
+    y += 6
+    if tag_filter(s.popup) { tag_search(s, mut f, x, y, w); y += header }
+    for i in top..end {
+        let item = items[i]
+        if item.divider { line(x + 9, y + 4, w - 18, p.line); y += 9 }
+        let row = rect(x + 5, y, w - 10, 30)
+        let selected = if s.menu_choice >= 0 { s.menu_choice == i.to_i64() } else { f.hover == item.action }
+        if item.action is .ToggleCal(index) {
+            calendar_row(mut f, row, r, index, item.title, item.mark, item.checked, selected)
+            y += 30
+            continue
+        }
+        let ink = if item.danger { p.red } else if selected || item.checked { p.action_ink } else { p.ink }
+        let heat = if s.menu_choice >= 0 { if selected { 1000i64 } else { 0 } } else { warmth(f, item.action) }
+        if heat > 0 { tint(row, 7, ink, tween(0, if f.dark { 22 } else { 16 }, heat)) }
+        if !item.mark.is_empty() {
+            let color = if item.tone > 0 { chip_tone(f.dark, item.tone - 1).1 } else { ink }
+            glyph(item.mark, x + 21, y + 15, 15, color)
+        }
+        let keys = if !item.checked && (s.popup is .Actions | .View | .CalendarViews | .TabList) {
+            chord_name(action_chord(s, item.action, BROWSING))
+        } else { "" }
+        let width = if keys.is_empty() { 0i64 } else { Window.measure(keys, 12, 470) + 3 }
+        let show = width > 0 && width + Window.measure(item.title, 14, 470) < w - 62
+        let extra = if item.checked && item.action is .Resume(_) { 22i64 }
+            else if show { std.num.max(0, width - 12) } else { 0i64 }
+        label(item.title, x + 36, y + 15, w - 73 - extra, 14, 470, ink)
+        if item.action is .Move | .Snooze | .Tags { glyph("chevron-right", x + w - 22, y + 15, 12, p.secondary) }
+        else if item.action is .Resume(tab) {
+            if item.checked { glyph("check", x + w - 47, y + 15, 13, p.accent) }
+            tab_cross(mut f, x + w - 21, y + 15, .CloseDraft(tab), "Close draft")
+        }
+        else if item.checked { glyph("check", x + w - 22, y + 15, 14, p.accent) }
+        else if show { right(keys, x + w - width - 15, y + 15, width, 12, 470, p.muted) }
+        if item.action is .Resume(_) { row.w -= 29 }
+        hit(mut f, row, item.action)
+        y += 30
+    }
+    if end < items.len() || top > 0 {
+        let length = r.h - 25
+        let thumb = std.num.max(16, length * (end - top).to_i64() / items.len().to_i64())
+        let dy = (length - thumb) * top.to_i64() / (items.len() - end + top).to_i64()
+        tint(rect(x + w - 5, r.y + 12 + dy, 3, thumb), 2, p.ink, 64)
+    }
+    finish_glass(native)
+}
+
+priv fn menu_open(mut s: App, action: Action, input: Input) {
+    if action == .BrowseLabels { s.tags = TagPicker {} }
+    s.menu_choice = -1
+    s.menu_scroll = 0
+    s.menu_x = input.x
+    s.menu_y = input.y
+    if action == .CalendarViews {
+        let r = period_button(calendar_width(s))
+        s.menu_x = r.x + r.w - 160
+        s.menu_y = r.y + r.h + 5
+    }
+    if action == .Calendars && calendar_side(s) > 8 && input.x <= calendar_side(s) {
+        s.menu_x = calendar_side(s) + 10
+        s.menu_y = input.y - 18
+    }
+    if action == .Account {
+        open_account_picker(mut s)
+        s.account_menu.titlebar = input.y > 0 && input.y <= 48
+    }
+    s.popup = match action {
+        .ShowTabs => Popup.TabList, .Filters => Popup.Focus, .Account => .Account, .BrowseLabels => .Labels,
+        .Calendars => .Calendars, .CalendarViews => .CalendarViews, .View => .View, _ => .None
+    }
+}
+
+// A brief pass across the toolbar shouldn't pop a label. Once a label
+// has been read, keep the short delay through the gaps between buttons.
+priv fn clear_tip(mut s: App, moved_at: i64) {
+    if moved_at == 0 { s.tip_warm_until = 0 }
+    else if s.tip_display { s.tip_warm_until = moved_at + 340 }
+    s.tip_at = 0
+    s.tip_display = false
+}
+
+priv fn arm_tip(mut s: App, now: i64) {
+    if s.tip_at > 0 || s.tip_display { return }
+    s.tip_at = now + (if now < s.tip_warm_until { 55i64 } else { 230i64 })
+}
+
+priv fn reveal_tip(mut s: App, now: i64) -> bool {
+    if s.tip_at == 0 || s.tip_display || now < s.tip_at { return false }
+    s.tip_display = true
+    true
+}
+
+priv fn tip_bounds(f: Frame, width: i64, phase: i64) -> Rect {
+    let w = std.num.min(width, std.num.min(335, f.w - 16))
+    let x = std.num.clamp(f.tip_x - w / 2, 8, f.w - w - 8)
+    let gap = tween(18, 22, phase)
+    let y = if f.tip_y + 54 >= f.h { f.tip_y - gap - 26 } else { f.tip_y + gap }
+    rect(x, std.num.clamp(y, 6, f.h - 32), w, 26)
+}
+
+priv fn tooltip(s: App, mut f: Frame) needs { Window } {
+    if f.tooltip.is_empty() { return }
+    let text = if f.tooltip.contains("  ·  ") { f.tooltip.clone() } else { action_hint(s, f.hover, f.tooltip) }
+    let phase = motion_progress(mut f.motion.clock, s.tip_at, 124)
+    let r = tip_bounds(f, Window.measure(text, 12, 450) + 20, phase)
+    let color = if f.dark { 0x373737u32 } else { 0x292929u32 }
+    rounded_shadow(r, 8, 2, 2, tween(0, if f.dark { 10 } else { 5 }, phase))
+    tint(rect(r.x - 1, r.y - 1, r.w + 2, r.h + 2), 9, if f.dark { 0x555555 } else { 0x1d1d1d }, tween(0, 245, phase))
+    tint(r, 8, color, tween(50, 255, phase))
+    if phase > 0 {
+        center(text, r.x + 6, r.y + 13, r.w - 12, 12, 450, hover_color(color, 0xffffff, phase))
+    }
+}

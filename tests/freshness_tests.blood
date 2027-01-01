@@ -1,0 +1,250 @@
+namespace boltmail
+
+priv fn synced_inbox() -> App {
+    let s = App { sample: false, seconds: 1000, store: Store { account: "me@example.com", history: "102" } }
+    s.sync.verified = true
+    s.sync.token = "synthetic"
+    s.sync.expires = 5000
+    history_ok(mut s, true)
+    s
+}
+
+test "active inbox steps down when quiet and checks once on return from the background" {
+    let s = synced_inbox()
+    assert s.sync.next_sync == 1008
+    for i in 0..8 {
+        s.seconds = s.sync.next_sync
+        refresh_account(mut s, false)
+        let job = s.sync.background.remove(0)?
+        assert job.task == .History && job.background
+        ingest_history(mut s, std.json.Cursor.new(r#"{"historyId":"102"}"#))
+        if i == 1 { assert s.sync.next_sync == s.seconds + 15 }
+        if i == 3 { assert s.sync.next_sync == s.seconds + 30 }
+    }
+    assert s.sync.next_sync == s.seconds + 30 && !s.sync.dirty
+    set_foreground(mut s, false)
+    assert s.sync.next_sync == s.seconds + 30
+    s.prefs.mail_alerts = false
+    assert history_delay(s) == 180
+    s.prefs.mail_alerts = true
+    s.seconds += 50
+    set_foreground(mut s, true)
+    assert s.sync.next_sync == s.seconds
+    refresh_account(mut s, false)
+    set_foreground(mut s, false)
+    set_foreground(mut s, true)
+    assert s.sync.next_sync == s.seconds + 8
+    refresh_account(mut s, false)
+    assert s.sync.background.len() == 1 && s.sync.pending.is_empty()
+    let _ = s.sync.background.remove(0)?
+    ingest_history(mut s, std.json.Cursor.new(r#"{"historyId":"103"}"#))
+    assert s.store.history == "103" && s.sync.dirty && s.sync.clock.quiet == 0
+}
+
+test "quota errors debounce focus and manual refresh without skipping the saved cursor" {
+    provide { Network, Platform, std.sys.Host } {
+        let s = synced_inbox()
+        request_history(mut s, "")
+        let job = s.sync.background.remove(0)?
+        finish_request(mut s, move job, Reply { status: 429, data: "" })
+        assert s.sync.next_sync == 1120 && s.sync.clock.failures == 1
+        set_foreground(mut s, false)
+        s.seconds = 1010
+        set_foreground(mut s, true)
+        refresh_account(mut s, true)
+        assert s.sync.next_sync == 1120 && s.sync.pending.is_empty() && s.sync.background.is_empty()
+        s.seconds = 1120
+        refresh_account(mut s, false)
+        let retry = s.sync.background.remove(0)?
+        assert retry.request.url.ends_with("startHistoryId=102")
+        finish_request(mut s, move retry, Reply { status: 200, data: "{\"historyId\":\"103\"}" })
+        assert s.sync.clock.failures == 0 && s.sync.next_sync == 1128
+    }
+}
+
+test "a throttled reader retries quietly without blocking Calendar or losing the message" {
+    provide { Network, Platform, std.sys.Host } {
+        let s = synced_inbox()
+        let j = Job { task: .Message, id: "a", request: message_get("a", true) }
+        finish_request(mut s, move j, Reply { status: 429, data: "", retry_after: 87 })
+        assert s.toast.is_empty() && fetching(s.sync, .Message, "a")
+        request_calendars(mut s)
+        let calendar = next_request(mut s) ?? return assert_failed()
+        assert calendar.task == .Calendars && next_request(mut s).is_none()
+        assert s.sync.request_wake == 1087
+        s.seconds = 1087
+        let retry = next_request(mut s) ?? return assert_failed()
+        assert retry.id == "a" && retry.throttles == 1 && next_request(mut s).is_none()
+    }
+}
+
+test "after indexing, background reads still reserve quota for the reader" {
+    let s = synced_inbox()
+    let j = Job { task: .Message, id: "a", request: message_get("a", true), background: true }
+    for _ in 0..90 { spend_mail(mut s, j) }
+    enqueue(mut s, j.clone())
+    assert next_request(mut s).is_none() && s.sync.request_wake == 1060
+    j.background = false
+    assert import_due(s, j) == s.seconds
+}
+
+test "scattered focus changes keep a paused account paused and the demo offline" {
+    let s = synced_inbox()
+    s.sync.paused = true
+    s.sync.next_sync = 2000
+    set_foreground(mut s, false)
+    set_foreground(mut s, true)
+    assert s.sync.next_sync == 2000 && s.sync.paused
+    let sample = App {}
+    set_foreground(mut sample, false)
+    set_foreground(mut sample, true)
+    assert sample.sync.next_sync == 0 && sample.sync.background.is_empty()
+}
+
+test "the Inbox listener yields to sync, explicit PubSub, privacy and account changes" {
+    let s = synced_inbox()
+    assert !listen_allowed(s)
+    s.sync.imap = true
+    assert listen_allowed(s)
+    s.sync.listener.live = true
+    assert live_inbox(s) && history_delay(s) == 30
+    s.seed.bulk.phase = .Fetch
+    assert !listen_allowed(s) && !live_inbox(s)
+    s.seed.bulk.phase = .Idle
+    s.sync.push = Push { granted: true, config: PushConfig { topic: "projects/a/topics/inbox" } }
+    assert !listen_allowed(s)
+    s.sync.push.granted = false
+    s.sync.paused = true
+    assert !listen_allowed(s)
+    s.sync.paused = false
+    s.prefs.mail_alerts = false
+    assert !listen_allowed(s)
+    s.prefs.mail_alerts = true
+    s.sync.validating = true
+    assert !listen_allowed(s)
+    s.sync.validating = false
+    s.sample = true
+    assert !listen_allowed(s)
+}
+
+test "Inbox hints use one history request at the committed cursor and respect quota backoff" {
+    let s = synced_inbox()
+    s.sync.imap = true
+    s.sync.listener = InboxListener { active: true, live: true, pending: true }
+    s.sync.stream.active = true
+    s.sync.clock.blocked_until = 1010
+    listener_history(mut s)
+    assert s.sync.background.is_empty() && s.sync.listener.pending && listener_deadline(s, 1500) == 1010
+    s.seconds = 1010
+    listener_history(mut s)
+    assert !s.sync.listener.pending && s.sync.background.len() == 1
+    s.sync.listener.pending = true
+    listener_history(mut s)
+    assert s.sync.listener.pending && s.sync.background.len() == 1
+    let j = s.sync.background.remove(0)?
+    assert j.task == .History && j.request.url.ends_with("startHistoryId=102")
+    ingest_history(mut s, std.json.Cursor.new(r#"{"historyId":"103"}"#))
+    listener_history(mut s)
+    assert s.sync.background.len() == 1 && s.sync.background[0].request.url.ends_with("startHistoryId=103")
+}
+
+test "lost IDLE falls back to history and retries without a busy loop" {
+    let s = synced_inbox()
+    s.sync.imap = true
+    s.sync.listener = InboxListener { active: true, live: true, connected: 900 }
+    retry_listener(mut s, -1)
+    assert !live_inbox(s) && s.sync.listener.pending && s.sync.next_sync == 1008
+    listener_history(mut s)
+    assert listener_deadline(s, 1500) == 1010
+    s.seconds = 1010
+    retry_listener(mut s, -1)
+    assert s.sync.listener.retry == 1040
+    retry_listener(mut s, 403)
+    assert s.sync.listener.retry == 1910 && !s.sync.listener.pending
+    assert !s.sync.paused && s.store.history == "102"
+}
+
+test "the newest headers precede history, receipts and indexing without moving the cursor" {
+    for name in ["", "microsoft", "imap"] {
+        let s = synced_inbox()
+        s.bound = s.store.account.clone()
+        s.sync.client.provider = name.clone()
+        s.library.book.complete = true
+        request_calendars(mut s)
+        enqueue(mut s, Job { task: .Message, id: "receipt", background: true, request: message_get("receipt", true) })
+        request_history(mut s, "")
+        check_latest(mut s)
+        check_latest(mut s)
+        let list = next_request(mut s) ?? return assert_failed()
+        assert list.id == "latest" && list.request.url.contains("q=in%3Ainbox") && list.request.url.contains("maxResults=10")
+        ingest_listing(mut s, list, std.json.Cursor.new(r#"{"messages":[{"id":"new"},{"id":"new"},{"id":"bad/target"}]}"#))
+        let batch = next_request(mut s) ?? return assert_failed()
+        assert batch.id == "latest" && batch.ids == ["new"] && batch_body_count(s, batch) == 0
+        ingest_batch(mut s, batch, multipart_message(server_message("new", "New mail")))
+        assert s.library.lookup.contains("new") && !s.rows.is_empty() && s.store.history == "102"
+        assert s.sync.history_work == 0 && s.arrivals.waiting.is_empty() && s.library.book.offline == 1
+        let delta = next_request(mut s) ?? return assert_failed()
+        assert delta.task == .History && delta.request.url.ends_with("startHistoryId=102")
+        check_latest(mut s)
+        let again = next_request(mut s) ?? return assert_failed()
+        ingest_listing(mut s, again, std.json.Cursor.new(r#"{"messages":[{"id":"new"}]}"#))
+        assert !fetching(s.sync, .Batch, "latest")
+    }
+}
+
+test "inbox preview shares the read reserve but never bypasses a server throttle or foreground read" {
+    let s = synced_inbox()
+    s.library.book.complete = true
+    s.library.book.budget.recent.push(MailSpend { at: s.seconds, units: SYNC_ALLOWANCE })
+    request_history(mut s, "")
+    check_latest(mut s)
+    enqueue(mut s, Job { task: .Message, id: "open", request: message_get("open", true) })
+    let open = next_request(mut s) ?? return assert_failed()
+    assert open.id == "open"
+    let preview = next_request(mut s) ?? return assert_failed()
+    assert preview.id == "latest"
+    delay_import(mut s, 91)
+    check_latest(mut s)
+    assert next_request(mut s).is_none() && s.sync.request_wake == s.seconds + 91
+    s.seconds += 91
+    let retry = next_request(mut s) ?? return assert_failed()
+    assert retry.id == "latest"
+}
+
+test "long history pages fetch headers first, retain the cursor and schedule offline bodies" {
+    let s = synced_inbox()
+    s.library.book.complete = true
+    s.sync.delta = ["h1", "h2", "h3", "h4", "h5", "h6"]
+    ingest_history(mut s, std.json.Cursor.new(r#"{"historyId":"103"}"#))
+    let batch = next_request(mut s) ?? return assert_failed()
+    assert !batch.bodies && gmail_cost(s, batch) == 6 * HEADER_GET
+    ingest_batch(mut s, batch, multipart_message(server_message("h1", "First")))
+    assert s.library.book.offline == 1 && s.sync.history_work == 5 && s.store.history == "102"
+}
+
+test "a lost startup request retries promptly without shortening a provider delay" {
+    provide { Platform, Network, std.sys.Host } {
+        let s = synced_inbox()
+        s.sync.refresh = "fixture"
+        let j = Job { task: .Refresh, request: Request { url: "token" } }
+        finish_request(mut s, j.clone(), Reply { status: -1, data: "" })
+        assert s.sync.paused && s.sync.next_sync == 1002
+        s.seconds = 1002
+        refresh_account(mut s, false)
+        assert !s.sync.paused && fetching(s.sync, .Profile, "resume")
+        finish_request(mut s, j, Reply { status: 429, data: "", retry_after: 375 })
+        assert s.sync.paused && s.sync.next_sync == 1377
+    }
+}
+
+test "the header confirming a saved draft can use the interactive mail reserve" {
+    let s = synced_inbox()
+    let confirmation = Job { task: .Metadata, aux: "d123", background: true, request: message_get("d123", false) }
+    s.library.book.budget.recent.push(MailSpend { at: s.seconds, units: SYNC_ALLOWANCE + 175 })
+    assert import_due(s, confirmation) == s.seconds
+    confirmation.id = "history"
+    assert import_due(s, confirmation) == s.seconds + 60
+    confirmation.id = ""
+    delay_import(mut s, 120)
+    assert import_due(s, confirmation) == s.seconds + 120
+}

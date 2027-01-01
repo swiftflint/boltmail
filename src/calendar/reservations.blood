@@ -1,0 +1,101 @@
+namespace boltmail
+
+// Read only confirmations with a stable booking number. A newsletter
+// advertising an Event is not a reservation.
+priv fn reservation_time(text: str) -> Option<i64> needs { Platform } {
+    if text.len() == 10 { return .Some(date_key(text)? * DAY) }
+    if utc_stamp(text) is .Some(utc) {
+        if utc < 0 || utc > 153720000 { return .None }
+        return .Some(utc + Platform.offset(utc * 60))
+    }
+    if (text.len() != 16 && text.len() != 19) || text.byte(10) != 84 || !text.is_char_boundary(16) { return .None }
+    if text.len() == 19 && (text.byte(16) != 58 || !ics_digits(text[17..19])) { return .None }
+    local_stamp(text[0..10], text[11..16])
+}
+
+priv fn venue_name(c: std.json.Cursor) -> str {
+    let code = field(c, "iataCode")
+    if !code.is_empty() { return bounded(clean_line(code), 12) }
+    let name = field(c, "name")
+    if !name.is_empty() { return bounded(clean_line(name), 180) }
+    bounded(clean_line(c.as_str() ?? ""), 180)
+}
+
+priv fn schema_word(raw: str) -> str {
+    if raw.starts_with("https://schema.org/") { return raw[19..raw.len()].clone() }
+    if raw.starts_with("http://schema.org/") { return raw[18..raw.len()].clone() }
+    raw.clone()
+}
+
+priv fn parse_reservation(c: std.json.Cursor, m: Mail) -> Option<MailEvent> needs { Platform } {
+    let kind = schema_word(field(c, "@type"))
+    let status = schema_word(field(c, "reservationStatus")).ascii_lower_str()
+    let cancelled = status == "cancelled" || status == "canceled" || status == "reservationcancelled"
+    if !cancelled && status != "confirmed" && status != "reservationconfirmed" { return .None }
+    let number = number_or_text(c, "reservationNumber")
+    if number.is_empty() { number = number_or_text(c, "reservationId") }
+    if number.is_empty() || number.len() > 200 || !safe_header(number) { return .None }
+    let item = sub(c, "reservationFor")
+    let title = venue_name(item)
+    let place = ""
+    let route = ""
+    let from = ""
+    let until = ""
+    match kind {
+        "EventReservation" => {
+            from = field(item, "startDate")
+            until = field(item, "endDate")
+            place = venue_name(sub(item, "location"))
+        },
+        "FoodEstablishmentReservation" | "RestaurantReservation" => {
+            from = field(c, "startTime")
+            until = field(c, "endTime")
+            place = venue_name(sub(sub(item, "address"), "streetAddress"))
+            if !title.is_empty() { title = "Table at $title" }
+        },
+        "LodgingReservation" => {
+            from = field(c, "checkinDate")
+            until = field(c, "checkoutDate")
+            place = venue_name(sub(sub(item, "address"), "streetAddress"))
+            if !title.is_empty() { title = "Stay at $title" }
+        },
+        "TrainReservation" | "FlightReservation" | "BusReservation" => {
+            let mode = if kind == "FlightReservation" { "Airport" } else if kind == "TrainReservation" { "Station" } else { "BusStop" }
+            let origin = venue_name(sub(item, "departure$mode"))
+            let dest = venue_name(sub(item, "arrival$mode"))
+            if origin.is_empty() || dest.is_empty() { return .None }
+            route = "$origin → $dest"
+            let name = if kind == "FlightReservation" { "Flight" } else if kind == "TrainReservation" { "Train" } else { "Bus" }
+            title = "$name · $route"
+            place = origin
+            from = field(item, "departureTime")
+            until = field(item, "arrivalTime")
+        },
+        _ => return .None
+    }
+    let sender = m.address.ascii_lower_str()
+    let key = pkce("$sender\n$kind\n$number\n$route")?
+    let all_day = from.len() == 10
+    let start = if cancelled && from.is_empty() { 0i64 } else { reservation_time(from)? }
+    let end = if until.is_empty() { start + (if all_day { DAY } else { 60 }) } else { reservation_time(until)? }
+    if !cancelled && (title.is_empty() || end <= start || end - start > 90 * DAY ||
+        (!until.is_empty() && all_day != (until.len() == 10))) { return .None }
+    .Some(MailEvent { uid: "booking-$key@boltmail.local", source: m.id.clone(), sender,
+        title, place, start, end, all_day, sent: m.when, stamp: m.when * 60, ticket: true, cancelled })
+}
+
+priv fn mail_reservations(c: std.json.Cursor, m: Mail, mut found: Vec<MailEvent>, depth: u64) needs { Platform } {
+    if depth > 4 || found.len() >= 8 { return }
+    if (c.kind() ?? .Null) == .Array {
+        let list = c
+        let n: u64 = 0
+        while (list.next_elem() ?? .None) is .Some(item) {
+            mail_reservations(item, m, mut found, depth + 1)
+            n += 1
+            if n >= 32 || found.len() >= 8 { break }
+        }
+    } else if (c.kind() ?? .Null) == .Object {
+        if parse_reservation(c, m) is .Some(record) { found.push(move record) }
+        else { mail_reservations(sub(c, "@graph"), m, mut found, depth + 1) }
+    }
+}

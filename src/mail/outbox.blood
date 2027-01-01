@@ -1,0 +1,531 @@
+namespace boltmail
+
+priv const OUTBOX_LIMIT: u64 = 48
+priv const SEND_UNDO_SECONDS: i64 = 8
+
+@derive(std.Json)
+priv struct Outbox { account: str, queued: Vec<Queued> = [] }
+
+priv fn queue_index(queue: Vec<Queued>, id: str) -> Option<u64> {
+    for i in 0..queue.len() { if queue[i].id == id { return .Some(i) } }
+    .None
+}
+
+// The toast, timer and actual release share the same persisted deadline.
+// Keep the subsecond part separate for existing outboxes and scheduled times.
+priv fn send_left(s: App, item: Queued) -> i64 {
+    (item.when - s.seconds) * 1000 + item.fraction - s.fraction
+}
+
+priv fn countdown(s: App) -> i64 {
+    if s.undo_send.is_empty() || s.toast_end <= s.seconds { return 0 }
+    let i = queue_index(s.queue, s.undo_send) ?? return 0
+    let item = s.queue[i]
+    if item.held || !item.immediate { return 0 }
+    std.num.clamp((send_left(s, item) + 999) / 1000, 0, SEND_UNDO_SECONDS)
+}
+
+// A switch can move the Undo toast offscreen. Bring back only this
+// account's most recent live countdown. Never extend the send deadline.
+priv fn resume_countdown(mut s: App) {
+    let latest = 0i64
+    let index: Option<u64> = .None
+    for i in 0..s.queue.len() {
+        let q = s.queue[i]
+        if q.held || !q.immediate { continue }
+        let left = send_left(s, q)
+        if left <= 0 || left > SEND_UNDO_SECONDS * 1000 || left < latest { continue }
+        latest = left
+        index = .Some(i)
+    }
+    let at = index ?? return
+    notice(mut s, "Sending in")
+    s.undo_send = s.queue[at].id.clone()
+    s.toast_end = s.queue[at].when + (if s.queue[at].fraction > 0 { 1i64 } else { 0i64 })
+}
+
+priv fn outgoing_header(d: Draft, id: str, account: str, time: i64, flags: Flags) -> Mail {
+    let labels: Vec<Attachment> = []
+    for file in d.attachments {
+        labels.push(Attachment { id: "", name: file.name.clone(), size: file.size })
+    }
+    Mail { id: id.clone(), message_id: d.outgoing_mid.clone(), thread: d.thread.clone(), in_reply_to: d.in_reply_to.clone(), references: d.references.clone(), sender: "Me",
+        address: account.clone(), recipient: d.to.clone(), subject: d.subject.clone(), cc: d.cc.clone(),
+        bcc: d.bcc.clone(), snippet: clean_line(bounded(d.text, 200)),
+        when: time, flags, attachments: labels }
+}
+
+priv fn outgoing_row(d: Draft, id: str, account: str, time: i64, flags: Flags) -> Mail {
+    let m = outgoing_header(d, id, account, time, flags)
+    m.message_id = "<$id@local>"
+    m.draft_id = d.draft_id.clone()
+    m.body = d.text.clone()
+    m.loaded = true
+    move m
+}
+
+priv fn send_millis(s: App) -> u16 {
+    (std.num.max(0, s.seconds % 60 * 1000 + s.fraction) % 60000).to_u16()
+}
+
+// The send response is authoritative. Publish the header before fetching
+// Gmail's final MIME metadata, which can arrive after the next folder change.
+priv fn publish_sent(mut s: App, item: Queued, id: str, thread: str) {
+    watch_reply(mut s, item.draft, id)
+    if find_mail(s.store.mail, id).is_some() {
+        drop_row(mut s, item.id)
+        return
+    }
+    let row = outgoing_header(item.draft, id, s.store.account, s.seconds / 60 + s.offset, Flags { sent: true })
+    row.millis = send_millis(s)
+    if valid_id(thread) { row.thread = thread.clone() }
+    // A confirmed reply already has an authored body. Show it as soon as
+    // the provider accepts the send, without promoting a synthetic MIME
+    // message into the cache or publishing it to any other conversation.
+    if s.page == .Reader && !row.thread.is_empty() && row.thread == s.conversation.id &&
+        item.draft.thread == row.thread && !item.draft.in_reply_to.is_empty() {
+        let copy = InlineMail { id: id.clone(), thread: row.thread.clone(), open: true }
+        row.body = bounded(item.draft.text, INLINE_MAIL_BYTES + 8)
+        inline_letter(mut copy, row)
+        row.body = ""
+        s.conversation.flow.published = .Some(move copy)
+    }
+    row.labels.push("SENT")
+    if row.subject.is_empty() { row.subject = "(No subject)" }
+    if !local_mail(s) { live_page_header(mut s, row, .None) }
+    if find_mail(s.store.mail, item.id) is .Some(i) {
+        if s.page == .Reader && s.current == i { show_page(mut s, .Mail) }
+        s.store.mail[i] = move row
+    } else { s.store.mail.push(move row) }
+    reserve_mail_slots(mut s, 0, [id.clone()])
+    rebuild_mail(mut s)
+    // Only follow a reply to the letter still on screen. Background sends
+    // and replies to an earlier selection leave the reader where it is.
+    if thread_mode(s) && s.conversation.flow.published.is_some() && s.popup == .None &&
+        s.conversation.pending.is_empty() && s.store.mail[s.current].message_id == item.draft.in_reply_to &&
+        s.conversation.parts[s.conversation.parts.len() - 1].id == id {
+        release_position(mut s.conversation.flow)
+        s.conversation.flow.arrival = id.clone()
+        s.conversation.flow.index = ThreadIndex {}
+    }
+}
+
+priv fn store_queue(s: App) -> bool needs { Platform } {
+    if s.sample || s.sync.session_only { return true }
+    if s.queue.is_empty() { return save_slot(OUTBOX, "") }
+    let dst = Snapshot {}
+    for pass in 0..2 {
+        json_part(mut dst, "{\"account\":", s.store.account)
+        json_part(mut dst, ",\"queued\":", s.queue)
+        punctuation(mut dst, "}")
+        if pass == 0 && !allocate_snapshot(mut dst) { return false }
+    }
+    let text = finish_snapshot(move dst)
+    !text.is_empty() && save_slot(OUTBOX, text)
+}
+
+priv fn add_pending_row(mut s: App, index: u64) {
+    let item = s.queue[index]
+    let row = outgoing_row(item.draft, item.id, s.store.account, item.when / 60 + s.offset, Flags { scheduled: true })
+    s.store.mail.push(move row)
+}
+
+priv fn restore_queue(mut s: App) needs { Platform } {
+    if s.sample || s.sync.session_only { return }
+    let data = read_slot(OUTBOX)
+    let out = std.json.Cursor.new(data).decode<Outbox>() ?? return
+    if out.account != s.store.account { return }
+    s.queue = move out.queued
+    for i in 0..s.queue.len() {
+        // Never send a missed or uncertain message automatically after a restart.
+        if missed_outgoing(s.queue[i], account_time(s), s.accounts.background.started) { s.queue[i].held = true }
+        add_pending_row(mut s, i)
+    }
+}
+
+priv fn compose_values(mut s: App) {
+    if s.form.fields.len() != 5 { return }
+    s.draft.to = s.form.fields[0].trim()
+    s.draft.cc = s.form.fields[1].trim()
+    s.draft.bcc = s.form.fields[2].trim()
+    s.draft.subject = s.form.fields[3].trim()
+    s.draft.text = s.form.fields[4].clone()
+}
+
+priv fn draft_form(draft: Draft, focus: u64) -> Form {
+    Form { fields: [draft.to.clone(), draft.cc.clone(), draft.bcc.clone(), draft.subject.clone(), draft.text.clone()],
+        focus, multiline: 4, paragraph_weight: mail_weight(400) }
+}
+
+priv fn begin_compose(mut s: App, move draft: Draft, source: str, focus: u64) {
+    if s.page == .Compose { park_compose(mut s) }
+    let parent = compose_parent(s)
+    let context = context_id(s, draft)
+    let title = if !context.is_empty() { "Reply" } else if source.is_empty() { "New email" } else { "Draft" }
+    s.aid = ComposeAid {}
+    s.tab = s.tabs.len()
+    let writing = focus == 4 || !source.is_empty() || !draft.subject.is_empty() || !draft.attachments.is_empty()
+    s.tabs.push(ComposeTab { parent: parent.clone(), context, title, writing })
+    s.form_return = if !parent.is_empty() && source.is_empty() { Page.Reader } else { Page.Mail }
+    if s.sheet.open { s.previous = s.page; s.page = .Compose; s.scroll = 0 }
+    else { show_page(mut s, .Compose) }
+    s.edit_source = source.clone()
+    s.cc_open = !draft.cc.is_empty() || !draft.bcc.is_empty()
+    s.form = draft_form(draft, focus)
+    s.draft = move draft
+}
+
+priv fn recipient_addresses(value: str, me: str, excluded: str) -> str {
+    let result: Vec<str> = []
+    for part in value.split(",") {
+        let address = parse_sender(part.trim()).1
+        if email_address(address) && !address.eq_ignore_ascii_case(me) &&
+            !address.eq_ignore_ascii_case(excluded) && !result.contains(address) { result.push(address) }
+    }
+    std.text.join(result, ", ")
+}
+
+priv fn write_message(mut s: App, action: Action) {
+    dismiss(mut s)
+    if action == .New {
+        open_compose_sheet(mut s)
+        let signature = if s.prefs.signature.is_empty() { "" } else { "\n\n${s.prefs.signature}" }
+        begin_compose(mut s, Draft { text: signature }, "", 0)
+        return
+    }
+    if s.current >= s.store.mail.len() { return }
+    let i = s.current
+    let m = s.store.mail[i]
+    if !m.loaded { load_full(mut s, i, action); return }
+    if action == .EditDraft {
+        if !m.flags.draft { notice(mut s, "This message is no longer a draft."); return }
+        if s.cleanup.step == .Deleting && s.cleanup.seen.contains(m.id) { notice(mut s, "This draft is being deleted."); return }
+        for j in 0..s.tabs.len() {
+            if s.tabs[j].source == m.id { resume_compose(mut s, j); return }
+        }
+        if !s.sample && m.draft_id.is_empty() {
+            if s.sync.paused { notice(mut s, "Reconnect Google to open this draft."); return }
+            s.sync.draft_intent = m.id.clone()
+            request_draft_ids(mut s, "")
+            return
+        }
+        let draft = Draft { to: recipient_addresses(m.recipient, "", ""), cc: recipient_addresses(m.cc, "", ""),
+            bcc: recipient_addresses(m.bcc, "", ""), subject: if m.subject == "(No subject)" { "" } else { m.subject.clone() },
+            text: m.body.clone(), draft_id: m.draft_id.clone(), thread: m.thread.clone(),
+            in_reply_to: m.in_reply_to.clone(), references: m.references.clone() }
+        let total = 0u64
+        for item in m.attachments {
+            if item.size > MAIL_FILE_BYTES - total { notice(mut s, "This draft exceeds the 25 MB attachment limit. It’s unchanged."); return }
+            total += item.size
+        }
+        if m.attachments.len() > 8 { notice(mut s, "This draft exceeds the eight-file limit. It’s unchanged."); return }
+        for n in 0..m.attachments.len() {
+            let item = m.attachments[n]
+            if !item.staged.is_empty() && (s.sample || s.staged.contains(item.staged)) { draft.attachments.push(item.clone()); continue }
+            if item.data.is_empty() {
+                if item.size == 0 {
+                    s.sync.draft_intent = ""
+                    notice(mut s, "This draft has an empty attachment that can’t be edited here. Your draft is unchanged.")
+                    return
+                }
+                if s.sample || item.id.is_empty() || !valid_id(m.id) || s.sync.paused {
+                    notice(mut s, "Couldn’t load an attachment. Refresh Drafts and try again.")
+                    return
+                }
+                let url = "$GMAIL/messages/${encode(m.id)}/attachments/${encode(item.id)}?fields=size%2Cdata"
+                let job = Job { task: .DraftPart, request: Request { url }, id: m.id.clone(), aux: item.id.clone(), query: m.draft_id.clone(), page: n }
+                s.sync.draft_intent = job.id.clone()
+                if !fetching(s.sync, .DraftPart, job.id) { enqueue(mut s, move job) }
+                return
+            }
+            let bytes = unbase64(item.data) ?? return notice(mut s, "Couldn’t open this draft’s attachments")
+            draft.attachments.push(Attachment { name: item.name.clone(), id: "", size: bytes.len(), data: std.enc.base64_str(bytes, .Standard) })
+        }
+        let source = m.id.clone()
+        s.sync.draft_intent = ""
+        begin_compose(mut s, move draft, source, 4)
+        focus_field(mut s.form, 4, false)
+        return
+    }
+    let draft = reply_draft(m, action == .Forward)
+    if action == .Reply && !s.nudge.is_empty() && s.nudge == m.id { draft.text = nudge_text(s, m) }
+    s.nudge = ""
+    if m.flags.sent && action != .Forward { draft.to = recipient_addresses(m.recipient, "", "") }
+    if action == .ReplyAll {
+        let recipients = "${m.recipient},${m.cc}"
+        draft.cc = recipient_addresses(recipients, s.store.account, draft.to)
+    }
+    if !s.prefs.signature.is_empty() { draft.text = "\n\n${s.prefs.signature}${draft.text}" }
+    let missing = action == .Forward && !m.attachments.is_empty()
+    let focus = if draft.to.is_empty() { 0u64 } else { 4u64 }
+    let reply_for = if (action is .Reply | .ReplyAll) && allowed_excerpt(s, m, mail_insight(s, m)) { m.id.clone() } else { "" }
+    // The local reference can survive a missing Message-ID. A forward
+    // must not inherit reply headers or the original thread on the wire.
+    let reference = if can_read_part(m) { m.id.clone() } else { "" }
+    open_compose_sheet(mut s)
+    begin_compose(mut s, move draft, "", focus)
+    s.tabs[s.tab].context = move reference
+    s.tabs[s.tab].forwarding = action == .Forward
+    s.tabs[s.tab].title = if action == .Forward { "Forward" } else if action == .ReplyAll { "Reply all" } else { "Reply" }
+    s.tabs[s.tab].reply_for = move reply_for
+    if missing { s.error = "Forwarding text only. Attach any files you want to include." }
+}
+
+priv fn finish_compose(mut s: App) needs { Platform } {
+    let base = if s.tab < s.tabs.len() { s.tabs[s.tab].expanded_from ?? Page.Mail } else { Page.Mail }
+    let scroll = if s.tab < s.tabs.len() { s.tabs[s.tab].scroll } else { 0i64 }
+    let returning = if s.form_return == .Reader && s.tab < s.tabs.len() { s.tabs[s.tab].parent.clone() } else { "" }
+    let tab = s.tab
+    agent_editor_done(mut s, tab, "discarded", "")
+    if s.tab < s.tabs.len() { let _ = s.tabs.remove(s.tab) ?? return }
+    s.form = Form {}
+    s.aid = ComposeAid {}
+    s.draft = Draft {}
+    s.saving = false
+    s.edit_source = ""
+    let sheet = s.sheet.open
+    if sheet {
+        let back = s.sheet.return_draft
+        let prior = std.mem.replace(mut s.sheet.prior_aid, ComposeAid {})
+        uncover_workspace(mut s)
+        if back is .Some(i) {
+            resume_compose(mut s, i)
+            s.aid = move prior
+        }
+    } else if (base == .Calendar && s.calendar_tab) || (base is .Review | .Lists | .Deliveries | .Settings | .Help) {
+        show_page(mut s, base)
+        s.scroll = scroll
+    } else { show_page(mut s, .Mail) }
+    if !sheet && !returning.is_empty() {
+        if find_mail(s.store.mail, returning) is .Some(i) {
+            s.current = i
+            show_page(mut s, .Reader)
+            s.form = message_form(s.store.mail[i])
+            reset_reader(mut s, i)
+            s.scroll = scroll
+            if s.conversation.id != s.store.mail[i].thread { start_conversation(mut s, false) }
+        }
+    }
+    if !save_recovery(mut s) && !s.sync.session_only { notice(mut s, "Couldn’t update draft recovery") }
+}
+
+priv fn drop_row(mut s: App, id: str) {
+    forget_ref(mut s.library, id)
+    forget_deliveries(mut s, [id.clone()])
+    let i = find_mail(s.store.mail, id) ?? return
+    let _ = s.store.mail.remove(i) ?? return
+    if s.current > i { s.current -= 1 }
+    else if s.current == i && s.page == .Reader { show_page(mut s, .Mail) }
+    rebuild_mail(mut s)
+}
+
+priv fn save_draft(mut s: App) needs { Platform } {
+    if s.saving { return }
+    compose_values(mut s)
+    s.error = draft_error(s.draft, false)
+    if !s.error.is_empty() { return }
+    if s.sample {
+        s.revision += 1
+        let id = if s.edit_source.is_empty() { "draft${s.revision}" } else { s.edit_source.clone() }
+        let row = outgoing_row(s.draft, id, s.store.account, s.now, Flags { draft: true })
+        for i in 0..s.draft.attachments.len() {
+            row.attachments[i].staged = s.draft.attachments[i].staged.clone()
+            row.attachments[i].data = s.draft.attachments[i].data.replace("+", "-").replace("/", "_")
+        }
+        if find_mail(s.store.mail, id) is .Some(i) { s.store.mail[i] = move row }
+        else { s.store.mail.push(move row) }
+        rebuild_mail(mut s)
+        let tab = s.tab
+        agent_editor_done(mut s, tab, "draft_saved", "")
+        finish_compose(mut s)
+        notice(mut s, "Draft saved in the sample account")
+        return
+    }
+    let request = compose_request(s.draft, s.store.account, false) ?? { s.error = MAIL_SIZE_ERROR; return }
+    let job = Job { task: .SaveDraft, request, id: s.edit_source.clone() }
+    let _ = save_recovery(mut s)
+    s.saving = true
+    enqueue(mut s, move job)
+}
+
+priv fn schedule_form(mut s: App) {
+    if s.sync.session_only { s.error = "Scheduling needs an unlocked system credential store."; return }
+    compose_values(mut s)
+    s.error = draft_error(s.draft, true)
+    if !s.error.is_empty() { return }
+    let tomorrow = iso(day_of(s.now) + 1)
+    s.schedule = Form { fields: [tomorrow, "09:00"] }
+    focus_field(mut s.schedule, 0, true)
+    s.popup = .Schedule
+}
+
+priv fn chosen_time(s: App) -> Option<i64> needs { Platform } {
+    if s.schedule.fields.len() < 2 { return .None }
+    let local = local_stamp(s.schedule.fields[0], s.schedule.fields[1])?
+    local_instant(local, s.offset)
+}
+
+priv fn local_instant(local: i64, offset: i64) -> Option<i64> needs { Platform } {
+    let utc = (local - offset) * 60
+    utc = (local - Platform.offset(utc)) * 60
+    if utc / 60 + Platform.offset(utc) != local { return .None }
+    .Some(utc)
+}
+
+// Accept an independent envelope so approved chat mail never borrows the
+// active composer, its attachments, draft ID or external agent request.
+priv struct QueueAttempt { id: str = "", error: str = "", draft: Draft = Draft {} }
+
+priv fn queue_outgoing(mut s: App, move draft: Draft, when: i64, scheduled: bool) -> QueueAttempt needs { Platform } {
+    let issue = draft_error(draft, true)
+    if !issue.is_empty() { return QueueAttempt { draft, error: issue } }
+    if s.queue.len() >= OUTBOX_LIMIT { return QueueAttempt { draft, error: "The outbox is full." } }
+    if !draft.draft_id.is_empty() {
+        for item in s.queue {
+            if item.draft.draft_id == draft.draft_id { return QueueAttempt { draft, error: "This draft is already scheduled." } }
+        }
+    }
+    s.revision += 1
+    let relay = ""
+    if !s.sample && !s.demo_only {
+        if s.receipts.access.account == s.store.account { relay = s.receipts.tag.clone() }
+        else if s.receipts.check is .Some(job) {
+            if job.tokens.is_empty() && job.account == s.store.account { relay = job.query.clone() }
+        }
+    }
+    let signal = if relay.is_empty() { "" } else { random_key() ?? "" }
+    if signal.is_empty() { relay = "" }
+    let id = "local-${s.seconds}-${s.revision}"
+    draft.outgoing_mid = ""
+    if (single_target(draft) || draft.remind > 0) && !s.sample {
+        if random_key() is .Some(token) {
+            if (try s.store.account.rsplit_once("@")) is .Ok(address) {
+                draft.outgoing_mid = "<$token@${address.after}>"
+            }
+        }
+    }
+    // Only a long body can push a valid 25 MB selection over the media
+    // limit. Check those messages before closing the editor.
+    if draft.text.len() > 262144 && !draft.attachments.is_empty() &&
+        compose_request(draft, s.store.account, true).is_none() {
+        return QueueAttempt { draft, error: MAIL_SIZE_ERROR }
+    }
+    let fraction = if scheduled { 0i64 } else { s.fraction }
+    s.queue.push(Queued { id: id.clone(), when, draft, signal, relay, fraction, immediate: !scheduled })
+    if !store_queue(s) {
+        let unsaved = s.queue.pop() ?? return QueueAttempt { error: "Couldn’t update the outbox." }
+        return QueueAttempt { draft: unsaved.draft, error: "Couldn’t save the outbox. The message is still here." }
+    }
+    let index = s.queue.len() - 1
+    add_pending_row(mut s, index)
+    QueueAttempt { id }
+}
+
+priv fn announce_queue(mut s: App, move id: str, scheduled: bool, when: i64) {
+    rebuild_mail(mut s)
+    let text = if scheduled { "Scheduled on this device" } else if s.sample { "Demo send in" } else { "Sending in" }
+    notice(mut s, text)
+    s.undo_send = move id
+    s.toast_end = if scheduled { std.num.min(s.seconds + SEND_UNDO_SECONDS, when) } else { when + (if s.fraction > 0 { 1i64 } else { 0i64 }) }
+}
+
+priv fn queue_message(mut s: App, scheduled: bool) needs { Platform } {
+    if s.saving || s.page != .Compose { return }
+    compose_values(mut s)
+    s.error = ""
+    let when = s.seconds + SEND_UNDO_SECONDS
+    if scheduled {
+        when = chosen_time(s) ?? return invalid_schedule(mut s)
+        if when <= s.seconds { invalid_schedule(mut s); return }
+    }
+    let draft = std.mem.replace(mut s.draft, Draft {})
+    let attempt = queue_outgoing(mut s, move draft, when, scheduled)
+    if !attempt.error.is_empty() {
+        s.draft = move attempt.draft
+        s.error = move attempt.error
+        if scheduled && s.error == MAIL_SIZE_ERROR { dismiss(mut s) }
+        return
+    }
+    let id = move attempt.id
+    if !s.edit_source.is_empty() {
+        let source = s.edit_source.clone()
+        drop_row(mut s, source)
+    }
+    let tab = s.tab
+    agent_editor_done(mut s, tab, if scheduled { "scheduled" } else { "queued" }, id)
+    finish_compose(mut s)
+    announce_queue(mut s, move id, scheduled, when)
+}
+
+priv fn invalid_schedule(mut s: App) { s.error = "Choose a future date and time." }
+
+priv fn cancel_queued(mut s: App, index: u64) needs { Platform } {
+    if index >= s.queue.len() { return }
+    if sending_now(s, s.queue[index].id) { notice(mut s, "Send already in progress"); return }
+    let item = s.queue.remove(index) ?? return
+    if !store_queue(s) {
+        s.queue.push(move item)
+        notice(mut s, "Couldn’t update the outbox")
+        return
+    }
+    chat_outbox_result(mut s.chat, item.id, "cancelled")
+    agent_outbox_done(mut s, item.id, "cancelled", "")
+    drop_row(mut s, item.id)
+    item.draft.outgoing_mid = ""
+    // Undo must be immediate even if the user started another message
+    // or is editing an event. Preserve both editors and their undo stacks.
+    if s.page is .Compose | .Edit {
+        let form = draft_form(item.draft, 4)
+        form.dirty = true
+        let cc = !item.draft.cc.is_empty() || !item.draft.bcc.is_empty()
+        let context = context_id(s, item.draft)
+        s.tabs.push(ComposeTab { form, draft: move item.draft, cc, context, title: "Draft", writing: true })
+    } else {
+        begin_compose(mut s, move item.draft, "", 4)
+        s.form_return = .Mail
+        s.form.dirty = true
+    }
+    s.recovery_due = s.seconds + 1
+    notice(mut s, if item.held { "Check Sent before sending again" } else { "Send cancelled" })
+}
+
+priv fn release_outbox(mut s: App) needs { Platform } {
+    for i in 0..s.queue.len() {
+        if s.queue[i].held || send_left(s, s.queue[i]) > 0 { continue }
+        let id = s.queue[i].id.clone()
+        if id == s.undo_send { s.toast_end = 0; s.undo_send = "" }
+        if s.sample {
+            let item = s.queue.remove(i) ?? return
+            chat_outbox_result(mut s.chat, id, "simulated")
+            agent_outbox_done(mut s, id, "simulated", "")
+            watch_reply(mut s, item.draft, id)
+            let row = outgoing_row(item.draft, id, s.store.account, s.now, Flags { sent: true })
+            row.millis = send_millis(s)
+            if find_mail(s.store.mail, id) is .Some(j) { s.store.mail[j] = move row }
+            let _ = retire_parts(mut s, false)
+            rebuild_mail(mut s)
+            notice(mut s, "Moved to Sent in the sample account")
+            return
+        }
+        // Persist the hold before the first byte leaves this process. A crash
+        // or an ambiguous HTTP result must never cause a duplicate submission.
+        s.queue[i].held = true
+        if !store_queue(s) {
+            chat_outbox_result(mut s.chat, id, "on_hold")
+            notice(mut s, "Send paused. Couldn’t update the outbox.")
+            return
+        }
+        if s.seconds - s.queue[i].when > 120 || s.sync.paused {
+            chat_outbox_result(mut s.chat, id, "on_hold")
+            notice(mut s, "A scheduled message needs review")
+            return
+        }
+        let request = outgoing_request(mut s, i) ?? {
+            chat_outbox_result(mut s.chat, id, "on_hold")
+            notice(mut s, "Send paused. Check the message in Scheduled.")
+            return
+        }
+        enqueue(mut s, Job { task: .Send, request, id })
+        return
+    }
+}

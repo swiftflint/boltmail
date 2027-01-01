@@ -1,0 +1,492 @@
+namespace boltmail
+
+priv fn agent_sample() -> App {
+    let now = 20000 * DAY + 600
+    let s = App { store: sample_account(now), now, seconds: now * 60, demo_only: true }
+    s.prefs.mcp = true
+    s.prefs.agent_auto_approve = true
+    s.prefs.agent_key = "0123456789012345678901234567890123456789123"
+    rebuild_mail(mut s)
+    move s
+}
+
+priv fn review_agent_sample() -> App {
+    let s = agent_sample()
+    s.prefs.agent_auto_approve = false
+    move s
+}
+
+test "MCP discovery and tool listing include cache hints only on the modern protocol" {
+    let s = App { demo_only: true }
+    provide { Platform } {
+        for method in ["server/discover", "tools/list"] {
+            let reply = rpc_dispatch(mut s, tool_packet(1, method, "", true), "")
+            let result = sub(std.json.Cursor.new(reply), "result")
+            assert field(result, "resultType") == "complete"
+            assert (sub(result, "ttlMs").as_i64() ?? -1) == 0
+            assert field(result, "cacheScope") == "private"
+        }
+        let legacy = rpc_dispatch(mut s, tool_packet(2, "tools/list", "", false), "")
+        assert legacy.contains("mail_search") && !legacy.contains("ttlMs") && !legacy.contains("cacheScope")
+    }
+}
+
+test "metadata grants do not leak message bodies, authentication codes, attachments or secrets" {
+    provide { Platform } {
+        let s = agent_sample()
+        s.sync.token = "not-for-agents"
+        let got = invoke_tool(mut s, "mail_get", std.json.Cursor.new("{\"id\":\"m2\"}"))
+        assert !got.failed && got.data.contains("permission_required")
+        assert !got.data.contains("not-for-agents") && !got.data.contains("proofs")
+        assert s.store.mail[2].flags.unread
+        s.prefs.share_text = true
+        let preview = invoke_tool(mut s, "mail_get", std.json.Cursor.new("{\"id\":\"m2\"}"))
+        assert preview.data.contains("not_opened") && !preview.data.contains("proofs")
+        read_message(mut s, 2)
+        let full = invoke_tool(mut s, "mail_get", std.json.Cursor.new("{\"id\":\"m2\"}"))
+        assert !full.failed && full.data.contains("proofs")
+        let listing = invoke_tool(mut s, "mail_search", std.json.Cursor.new("{\"limit\":25}"))
+        assert !listing.failed && !listing.data.contains("580293") && !listing.data.contains("Prize Desk")
+        let code = invoke_tool(mut s, "mail_get", std.json.Cursor.new("{\"id\":\"m19\"}"))
+        assert code.failed && !code.data.contains("580293")
+        let blocked = agent_request(mut s, "{\"key\":\"wrong\",\"params\":{\"name\":\"today\"}}")
+        assert blocked.failed
+        s.prefs.mcp = false
+        assert invoke_tool(mut s, "mail_search", std.json.Cursor.new("{}")).failed
+    }
+}
+
+test "agent proposals must be reviewed, are deduplicated and never save or send a draft" {
+    provide { Platform } {
+        let s = review_agent_sample()
+        let args = "{\"to\":\"person@example.org\",\"subject\":\"Lunch\",\"body\":\"See you there\"}"
+        let r = invoke_tool(mut s, "propose_draft", std.json.Cursor.new(args))
+        assert !r.failed && r.data.contains("pending") && s.queue.is_empty() && s.sync.pending.is_empty()
+        let _ = invoke_tool(mut s, "propose_draft", std.json.Cursor.new(args))
+        assert s.agents.pending.len() == 1
+        decide_request(mut s, 1, true, false)
+        assert s.page != .Compose
+        s.review_tab = .Agents
+        show_page(mut s, .Review)
+        decide_request(mut s, 1, true, false)
+        assert s.page == .Compose && s.form.dirty && s.form.fields[0] == "person@example.org"
+        assert s.queue.is_empty() && s.sync.pending.is_empty() && s.agents.pending.is_empty()
+        let bad = "{\"to\":\"a@b.io\",\"subject\":\"Hi\",\"body\":\"Hi\",\"bcc\":\"x@y.io\"}"
+        assert !valid_args("propose_draft", std.json.Cursor.new(bad))
+        assert !valid_args("propose_draft", std.json.Cursor.new("{\"to\":\"a@b.io\",\"to\":\"b@c.io\",\"subject\":\"Hi\",\"body\":\"Hi\"}"))
+        assert !valid_args("propose_mail_change", std.json.Cursor.new("{\"id\":\"m5\",\"action\":\"trash\"}"))
+    }
+}
+
+test "a stale target, rejection or expiration cannot cause a mail mutation" {
+    provide { Platform } {
+        let s = review_agent_sample()
+        s.review_tab = .Agents
+        show_page(mut s, .Review)
+        let args = "{\"id\":\"m2\",\"action\":\"archive\"}"
+        let request = invoke_tool(mut s, "propose_mail_change", std.json.Cursor.new(args))
+        assert !request.failed && s.store.mail[2].flags.inbox
+        decide_request(mut s, 1, true, false)
+        assert s.popup == .ApproveMail && s.store.mail[2].flags.inbox
+        s.store.mail[2].flags.unread = false
+        decide_request(mut s, 1, true, true)
+        assert s.store.mail[2].flags.inbox && s.agents.pending.is_empty()
+        let _ = invoke_tool(mut s, "propose_mail_change", std.json.Cursor.new(args))
+        decide_request(mut s, 2, false, false)
+        assert s.agents.pending.is_empty() && s.store.mail[2].flags.inbox
+        let _ = invoke_tool(mut s, "propose_mail_change", std.json.Cursor.new(args))
+        s.seconds += 1801
+        expire_proposals(mut s)
+        assert s.agents.pending.is_empty() && s.store.mail[2].flags.inbox
+        let _ = invoke_tool(mut s, "propose_mail_change", std.json.Cursor.new(args))
+        decide_request(mut s, 4, true, false)
+        decide_request(mut s, 4, true, true)
+        assert !s.store.mail[2].flags.inbox && s.undo_id == "m2"
+        undo_change(mut s)
+        assert s.store.mail[2].flags.inbox
+    }
+}
+
+test "free slots avoid appointments and proposed events open an editable unsaved form" {
+    provide { Platform } {
+        let s = review_agent_sample()
+        let day = iso(day_of(s.now))
+        let open = invoke_tool(mut s, "available_times", std.json.Cursor.new("{\"date\":${quote(day)},\"minutes\":60}"))
+        assert !open.failed && !open.data.contains("T14:30") && !open.data.contains("T10:45")
+        let args = "{\"date\":${quote(day)},\"time\":\"15:40\",\"minutes\":30,\"title\":\"Walk\"}"
+        let result = invoke_tool(mut s, "propose_event", std.json.Cursor.new(args))
+        assert !result.failed
+        s.review_tab = .Agents
+        show_page(mut s, .Review)
+        assert s.review_rows.len() == 1
+        let before = s.store.events.len()
+        decide_request(mut s, 1, true, false)
+        assert s.page == .Edit && s.form.fields[0] == "Walk" && s.form.fields[4] == "16:10"
+        assert s.store.events.len() == before && s.sync.pending.is_empty()
+    }
+}
+
+test "agent availability distinguishes missing results from an empty calendar" {
+    provide { Platform } {
+        let s = agent_sample()
+        s.sample = false
+        s.demo_only = false
+        s.sync.verified = true
+        s.day = day_of(s.now)
+        s.period = .Day
+        s.store.events.clear()
+        s.store.calendars = [Calendar { id: "home", name: "Home" }, Calendar { id: "work", name: "Work" }]
+        let args = "{\"date\":${quote(iso(s.day))},\"minutes\":30}"
+        request_events(mut s)
+        assert invoke_tool(mut s, "available_times", std.json.Cursor.new(args)).failed
+        let home = s.sync.background.remove(0)?
+        ingest_events(mut s, home, std.json.Cursor.new("{\"items\":[]}"))
+        assert !covered_day(s, s.day)
+        let work = s.sync.background.remove(0)?
+        let date = iso(s.day)
+        let data = "{\"items\":[{\"id\":\"1\",\"summary\":\"Personal errand\",\"visibility\":\"private\",\"start\":{\"dateTime\":\"${date}T10:00:00Z\"},\"end\":{\"dateTime\":\"${date}T11:00:00Z\"}},{\"id\":\"2\",\"summary\":\"FYI\",\"transparency\":\"transparent\",\"start\":{\"dateTime\":\"${date}T11:00:00Z\"},\"end\":{\"dateTime\":\"${date}T11:30:00Z\"}}]}"
+        ingest_events(mut s, work, std.json.Cursor.new(data))
+        assert covered_day(s, s.day) && covered_day(s, s.day + 1) && !covered_day(s, s.day + UPCOMING_DAYS)
+        let times = invoke_tool(mut s, "available_times", std.json.Cursor.new(args))
+        assert !times.failed && !times.data.contains("T10:30") && times.data.contains("T11:00")
+        let calendar = invoke_tool(mut s, "calendar_list", std.json.Cursor.new("{}"))
+        assert !calendar.data.contains("Personal errand") && calendar.data.contains("FYI")
+        s.store.calendars[1].visible = false
+        assert !invoke_tool(mut s, "calendar_list", std.json.Cursor.new("{}")).data.contains("FYI")
+        s.seconds += 301
+        assert invoke_tool(mut s, "available_times", std.json.Cursor.new(args)).failed
+    }
+}
+
+test "reply suggestions can neither redirect recipients nor initiate a send, even after approval" {
+    provide { Platform } {
+        let s = review_agent_sample()
+        s.prefs.signature = "Alex"
+        let extra = r#"{"id":"m2","to":"someone@example.org","body":"Hi"}"#
+        assert !valid_args("propose_reply", std.json.Cursor.new(extra))
+        let input = r#"{"id":"m2","body":"The proofs look good."}"#
+        let r = invoke_tool(mut s, "propose_reply", std.json.Cursor.new(input))
+        assert !r.failed && !r.data.contains("priya") && s.agents.pending.len() == 1
+        assert s.store.mail[2].flags.unread && s.sync.pending.is_empty() && s.queue.is_empty()
+        s.review_tab = .Agents
+        show_page(mut s, .Review)
+        decide_request(mut s, 1, true, false)
+        assert s.page == .Compose && s.form.fields[0] == "priya@example.com"
+        assert s.form.fields[3] == "Re: Studio visit" && s.form.fields[4] == "The proofs look good.\n\nAlex"
+        assert s.draft.thread == "m2" && s.draft.in_reply_to == "<m2@example.com>"
+        assert s.form.dirty && s.queue.is_empty() && s.sync.pending.is_empty() && s.store.mail[2].flags.unread
+    }
+}
+
+test "agent replies reject cross-domain routing, updated headers and newly hidden threads" {
+    provide { Platform } {
+        let s = review_agent_sample()
+        let args = r#"{"id":"m2","body":"Hello"}"#
+        s.store.mail[2].reply_to = "other@example.org"
+        let bad = invoke_tool(mut s, "propose_reply", std.json.Cursor.new(args))
+        assert bad.failed && s.agents.pending.is_empty()
+        s.store.mail[2].reply_to = "studio@example.com"
+        let good = invoke_tool(mut s, "propose_reply", std.json.Cursor.new(args))
+        assert !good.failed && s.agents.pending[0].target == "studio@example.com"
+        s.review_tab = .Agents
+        show_page(mut s, .Review)
+        s.store.mail[2].reply_to = "billing@example.com"
+        decide_request(mut s, 1, true, false)
+        assert s.page == .Review && s.agents.pending.is_empty()
+        let _ = invoke_tool(mut s, "propose_reply", std.json.Cursor.new(args))
+        s.store.mail[2].flags.spam = true
+        decide_request(mut s, 2, true, false)
+        assert s.page == .Review && s.sync.pending.is_empty() && s.queue.is_empty()
+    }
+}
+
+priv fn test_search(mut s: App, raw: str) -> ToolReply needs { Platform } {
+    let found = invoke_tool(mut s, "mail_search", std.json.Cursor.new(raw))
+    let q = std.mem.replace(mut s.agents.search, .None) ?? return move found
+    while q.index < q.size {
+        if !scan_headers(s, mut q) { return tool_error("bad index") }
+    }
+    agent_page(s, q)
+}
+
+test "Agents can page through the full protected index without moving the UI or revealing snippets" {
+    provide { Platform } {
+        let s = App { sample: false, store: Store { account: "me@example.com" } }
+        s.library.transient = true
+        for n in 0..21 {
+            let block = MailBlock {}
+            for j in 0..35 {
+                let i = n * 35 + j
+                let m = Mail { id: "m$i", subject: "Workshop $i", sender: "Tea", address: "tea@example.com",
+                    thread: "workshop$i", snippet: "Confidential slides", when: 30200000 - i.to_i64(),
+                    flags: Flags { inbox: i < 700, sent: i >= 700, unread: true } }
+                if i % 20 == 0 { m.labels.push("Label_green") }
+                assert pack_mail(mut block, m, .Priority, "data $i")
+            }
+            assert publish_block(mut s.library, move block)
+        }
+        s.library.book.complete = true
+        assert commit_library(mut s.library)
+        rebuild_mail(mut s)
+        assert read_local_page(mut s)
+        assert s.store.mail.len() == 35
+        s.prefs.mcp = true
+        let hit = test_search(mut s, r#"{"query":"from:Tea subject:\"Workshop 698\" is:unread"}"#)
+        assert !hit.failed && hit.data.contains("m698") && !hit.data.contains("Confidential")
+        assert !test_search(mut s, r#"{"query":"Confidential"}"#).data.contains("Workshop")
+        let page1 = test_search(mut s, r#"{"limit":2,"label":"Label_green"}"#)
+        let page2 = test_search(mut s, r#"{"limit":2,"label":"Label_green","cursor":"m20"}"#)
+        assert field(std.json.Cursor.new(page1.data), "nextCursor") == "m20"
+        assert field(std.json.Cursor.new(page2.data), "nextCursor") == "m60"
+        assert !page2.data.contains("m20") && page2.data.contains("m40")
+        assert !test_search(mut s, r#"{"query":"in:sent"}"#).data.contains("Workshop")
+        s.prefs.share_folders = true
+        assert test_search(mut s, r#"{"query":"in:sent"}"#).data.contains("Workshop 700")
+        let detail = agent_cached(mut s, "mail_get", std.json.Cursor.new(r#"{"id":"m698"}"#)) ?? return assert_failed()
+        assert detail.data.contains("Workshop 698") && detail.data.contains("permission_required")
+        assert s.store.mail.len() == 35 && s.store.mail[s.rows[0]].id == "m0" && s.counts.inbox == 700
+        assert s.sync.pending.is_empty() && !s.library.entries[698].opened
+    }
+}
+
+test "Thread, attachment and highlight tools separate metadata and opened text grants" {
+    provide { Platform } {
+        let s = agent_sample()
+        let args = std.json.Cursor.new(r#"{"id":"m2"}"#)
+        let thread = invoke_tool(mut s, "mail_thread", args)
+        assert !thread.failed && thread.data.contains("m2") && !thread.data.contains("proofs")
+        assert invoke_tool(mut s, "mail_attachments", args).failed
+        assert invoke_tool(mut s, "mail_highlights", args).failed
+        s.prefs.share_text = true
+        assert invoke_tool(mut s, "mail_highlights", args).failed
+        read_message(mut s, 2)
+        s.store.mail[2].attachments.push(Attachment { id: "internal", name: "sample.pdf", data: "private-blob" })
+        let files = invoke_tool(mut s, "mail_attachments", args)
+        assert !files.failed && files.data.contains("sample.pdf") && !files.data.contains("private-blob") && !files.data.contains("internal")
+        let info = invoke_tool(mut s, "mail_highlights", args)
+        assert !info.failed && !info.data.contains("private-blob") && s.ai.queue.is_empty()
+        let groups = invoke_tool(mut s, "mail_categories", std.json.Cursor.new("{}"))
+        assert groups.data.contains("reply") && groups.data.contains("receipt") && groups.data.contains("subscription")
+        s.store.mail[2].body = "Sign-in code 102938"
+        assert invoke_tool(mut s, "mail_get", args).failed && invoke_tool(mut s, "mail_attachments", args).failed
+    }
+}
+
+priv fn approve_agent_fixture(mut s: App, number: u64) needs { Platform } {
+    s.review_tab = .Agents
+    show_page(mut s, .Review)
+    decide_request(mut s, number, true, false)
+    assert s.popup == .ApproveMail
+    decide_request(mut s, number, true, true)
+}
+
+test "Manual categories survive a model change and affect only the reviewed message" {
+    provide { Platform } {
+        let s = review_agent_sample()
+        let args = std.json.Cursor.new(r#"{"id":"m2","category":"receipt"}"#)
+        let request = invoke_tool(mut s, "propose_category", args)
+        assert !request.failed && s.prefs.choices.is_empty() && s.sync.pending.is_empty()
+        s.review_tab = .Agents
+        show_page(mut s, .Review)
+        decide_request(mut s, 1, true, true)
+        assert s.prefs.choices.is_empty()
+        approve_agent_fixture(mut s, 1)
+        assert choice_for(s.prefs.choices, "m2") == "receipt" && s.insights[2].group == .Orders
+        assert s.sync.pending.is_empty() && choice_for(s.prefs.choices, "m1").is_empty()
+        record_annotation(mut s.ai, Annotation { id: "m2", category: "subscription", summary: "Newsletter.", author: "Test" })
+        update_insight(mut s, 2)
+        assert s.insights[2].group == .Orders && s.insights[2].author == "You"
+        clear_annotations(mut s.ai)
+        let p = std.json.decode<Preferences>(std.json.encode(s.prefs)) ?? return assert_failed()
+        assert choice_for(p.choices, "m2") == "receipt"
+        assert !invoke_tool(mut s, "propose_category", std.json.Cursor.new(r#"{"id":"m2","category":"automatic"}"#)).failed
+        approve_agent_fixture(mut s, 2)
+        assert s.prefs.choices.is_empty()
+        assert invoke_tool(mut s, "propose_category", std.json.Cursor.new(r#"{"id":"m2","category":"trash"}"#)).failed
+        assert invoke_tool(mut s, "propose_category", std.json.Cursor.new(r#"{"id":"m19","category":"reply"}"#)).failed
+    }
+}
+
+test "MCP Gmail labels, folders and snoozes cannot skip review or apply to changed targets" {
+    provide { Platform } {
+        let s = review_agent_sample()
+        s.store.labels.push(Label { id: "Label_mcp", name: "Strategy" })
+        let label = std.json.Cursor.new(r#"{"id":"m2","label":"Label_mcp","operation":"add"}"#)
+        assert !invoke_tool(mut s, "propose_label", label).failed
+        assert !s.store.mail[2].labels.contains("Label_mcp")
+        let i = label_index(s.store.labels, "Label_mcp") ?? return assert_failed()
+        s.store.labels[i].name = "Changed"
+        approve_agent_fixture(mut s, 1)
+        assert !s.store.mail[2].labels.contains("Label_mcp")
+        assert !invoke_tool(mut s, "propose_label", label).failed
+        approve_agent_fixture(mut s, 2)
+        assert s.store.mail[2].labels.contains("Label_mcp") && s.store.mail[2].flags.inbox
+        assert invoke_tool(mut s, "propose_label", label).failed
+        assert invoke_tool(mut s, "propose_label", std.json.Cursor.new(r#"{"id":"m2","label":"TRASH","operation":"add"}"#)).failed
+        let day = iso(day_of(s.now) + 1)
+        let wait = "{\"id\":\"m2\",\"date\":\"$day\",\"time\":\"11:30\"}"
+        assert !invoke_tool(mut s, "propose_snooze", std.json.Cursor.new(wait)).failed
+        assert s.prefs.later.is_empty()
+        approve_agent_fixture(mut s, 3)
+        assert is_snoozed(s.prefs.later, "m2", s.seconds)
+        assert !agent_visible(s, 2)
+        s.prefs.later.clear()
+        let trash = std.json.Cursor.new(r#"{"id":"m2","action":"move_to_trash"}"#)
+        assert !invoke_tool(mut s, "propose_mail_change", trash).failed && !s.store.mail[2].flags.trash
+        approve_agent_fixture(mut s, 4)
+        assert s.store.mail[2].flags.trash
+        undo_change(mut s)
+        assert !s.store.mail[2].flags.trash
+    }
+}
+
+test "Calendar requests use scoped handles, keep guest and Meet data private, and recheck changes" {
+    provide { Platform } {
+        let s = review_agent_sample()
+        s.store.events = [Event { id: "evt-10", calendar: "home", etag: "v1", title: "Work session",
+            start: s.now + 15, end: s.now + 75, response: "needsAction", guests: "guest@example.net",
+            meet: "https://meet.google.com/abc-defg-hij", organizer: "organizer@example.net" }]
+        s.store.calendars = [Calendar { id: "home", name: "Home", writable: true }]
+        let day = iso(day_of(s.now))
+        let list = invoke_tool(mut s, "calendar_list", std.json.Cursor.new("{\"date\":\"$day\",\"query\":\"Work\"}"))
+        assert valid_document(list.data) && list.data.contains("event-1") && list.data.contains("Work session")
+        assert !list.data.contains("example.net") && !list.data.contains("abc-defg-hij") && !list.data.contains("evt-10")
+        let times = "{\"event\":\"event-1\",\"date\":\"$day\",\"time\":\"15:40\",\"minutes\":30}"
+        assert !invoke_tool(mut s, "propose_reschedule", std.json.Cursor.new(times)).failed
+        assert s.agents.pending.len() == 1
+        s.review_tab = .Agents
+        show_page(mut s, .Review)
+        decide_request(mut s, 1, true, false)
+        assert s.page == .Edit && s.form.dirty && s.form.fields[2] == "15:40" && s.form.fields[4] == "16:10"
+        assert s.form.fields[6] == "guest@example.net" && s.editing.meet.contains("abc-defg-hij")
+        assert s.store.events[0].start == s.now + 15 && s.sync.pending.is_empty()
+        let reply = std.json.Cursor.new(r#"{"event":"event-1","response":"accepted"}"#)
+        assert !invoke_tool(mut s, "propose_rsvp", reply).failed
+        s.store.events[0].etag = "v2"
+        approve_agent_fixture(mut s, 2)
+        assert s.store.events[0].response == "needsAction" && s.sync.pending.is_empty()
+        assert invoke_tool(mut s, "propose_rsvp", reply).failed
+        let again = invoke_tool(mut s, "calendar_list", std.json.Cursor.new("{}"))
+        assert again.data.contains("event-2")
+        assert !invoke_tool(mut s, "propose_rsvp", std.json.Cursor.new(r#"{"event":"event-2","response":"tentative"}"#)).failed
+        approve_agent_fixture(mut s, 3)
+        assert s.store.events[0].response == "tentative"
+    }
+}
+
+test "Calendar suggestions accept guest lists and canonical Meet links only in the editor" {
+    provide { Platform } {
+        let s = review_agent_sample()
+        let details = r#"{"title":"Project","date":"2027-01-03","time":"17:00","minutes":30,"guests":"person@example.org","location":"Studio 2","note":"Prepare a sketch.","meet":"https://meet.google.com/abc-defg-hij"}"#
+        assert invoke_tool(mut s, "propose_event", std.json.Cursor.new(details.replace("meet.google.com", "offline.invalid"))).failed
+        assert !invoke_tool(mut s, "propose_event", std.json.Cursor.new(details)).failed
+        s.review_tab = .Agents
+        show_page(mut s, .Review)
+        decide_request(mut s, 1, true, false)
+        let e = parse_edit(s) ?? return assert_failed()
+        assert s.page == .Edit && e.guests == "person@example.org" && e.location == "Studio 2"
+        assert e.meet == "https://meet.google.com/abc-defg-hij" && e.notes == "Prepare a sketch."
+        assert s.sync.pending.is_empty()
+    }
+}
+
+test "Manual MCP sending is session-local and cannot bypass review or a decline" {
+    provide { Platform } {
+        let s = review_agent_sample()
+        let args = std.json.Cursor.new(r#"{"to":"me@example.org","subject":"Lunch","body":"At noon.","request_id":"lunch1"}"#)
+        let id = std.json.Cursor.new(r#"{"request_id":"lunch1"}"#)
+        assert !invoke_tool(mut s, "mail_send", args).failed
+        assert invoke_tool(mut s, "mail_send", args).data.contains("pending")
+        assert s.agents.pending.len() == 1 && s.queue.is_empty() && s.sync.pending.is_empty()
+        s.review_tab = .Agents
+        show_page(mut s, .Review)
+        decide_request(mut s, 1, false, false)
+        assert invoke_tool(mut s, "mail_send_status", id).data.contains("declined")
+        assert invoke_tool(mut s, "mail_send", args).data.contains("declined")
+        assert s.agents.pending.is_empty() && s.queue.is_empty()
+        let raw = r#"{"to":"me@example.org","subject":"Lunch","body":"At noon.","request_id":"lunch2"}"#
+        assert invoke_tool(mut s, "mail_send", std.json.Cursor.new(raw.replace("me@example.org", "alice@a.test,bob@b.test"))).failed
+        assert invoke_tool(mut s, "mail_send", std.json.Cursor.new(raw.replace("lunch2", "id space"))).failed
+        assert !invoke_tool(mut s, "mail_send", std.json.Cursor.new(raw)).failed
+        s.seconds += 1801
+        expire_proposals(mut s)
+        assert agent_delivery(s, "lunch2").data.contains("expired") && s.queue.is_empty()
+    }
+}
+
+test "A forward suggestion needs an opened message and a current grant even at approval" {
+    provide { Platform } {
+        let s = review_agent_sample()
+        let args = std.json.Cursor.new(r#"{"id":"m2","to":"friend@example.org","body":"Here you go."}"#)
+        assert invoke_tool(mut s, "propose_forward", args).failed
+        s.prefs.share_text = true
+        assert invoke_tool(mut s, "propose_forward", args).failed
+        read_message(mut s, 2)
+        assert !invoke_tool(mut s, "propose_forward", args).failed
+        s.review_tab = .Agents
+        show_page(mut s, .Review)
+        s.prefs.share_text = false
+        decide_request(mut s, 1, true, false)
+        assert s.page == .Review && s.queue.is_empty()
+        s.prefs.share_text = true
+        assert invoke_tool(mut s, "propose_forward", args).data.contains("unavailable")
+        let fresh = std.json.Cursor.new(r#"{"id":"m2","to":"friend@example.org","body":"Here you go.","request_id":"new-forward"}"#)
+        assert invoke_tool(mut s, "propose_forward", fresh).data.contains("pending")
+        decide_request(mut s, 2, true, false)
+        assert s.page == .Compose && s.form.fields[0] == "friend@example.org"
+        assert s.form.fields[4].contains("Here you go.") && s.form.fields[4].contains("proofs")
+        assert s.draft.attachments.is_empty() && s.queue.is_empty() && s.sync.pending.is_empty()
+    }
+}
+
+test "Send review preserves all outstanding request IDs under pressure" {
+    provide { Platform } {
+        let s = review_agent_sample()
+        for i in 0..128 {
+            s.agents.deliveries.push(AgentDelivery { request: "id-$i", number: i, status: "reviewing" })
+        }
+        let payload = r#"{"to":"me@example.org","subject":"Lunch","body":"At noon.","request_id":"new"}"#
+        assert invoke_tool(mut s, "mail_send", std.json.Cursor.new(payload)).failed
+        assert !invoke_tool(mut s, "mail_send", std.json.Cursor.new(payload.replace("new", "id-0"))).failed
+        s.agents.deliveries[8].status = "sent"
+        assert !invoke_tool(mut s, "mail_send", std.json.Cursor.new(payload)).failed
+        s.seconds += 1900
+        expire_proposals(mut s)
+        assert s.agents.deliveries.len() == 128
+        assert agent_delivery(s, "id-8").failed && !agent_delivery(s, "id-0").failed
+    }
+}
+
+test "Desktop registration grants scope requests and outcomes to their issuing client" {
+    provide { Platform } {
+        assert desktop_key("@abcdefghijklmnopqrstuv")
+        assert desktop_key("@abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG")
+        assert !desktop_key("abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG")
+        assert !desktop_key("@abcdefghijklmnopqrstuv/") && !desktop_key("@")
+        let s = review_agent_sample()
+        let message = std.json.Cursor.new(r#"{"to":"me@example.org","subject":"Lunch","body":"At noon.","request_id":"lunch"}"#)
+        for client in DESKTOP_CLIENTS {
+            assert engine_for(engine_id(client)) == client && !client_mark(client).is_empty()
+            assert client_docs(client).starts_with("https://")
+        }
+        s.agents.origin = "first"
+        assert !invoke_tool(mut s, "mail_send", message).failed
+        s.agents.origin = "second"
+        assert agent_delivery(s, "lunch").failed && !invoke_tool(mut s, "mail_send", message).failed
+        assert s.agents.pending.len() == 2
+        withdraw_client(mut s, "first")
+        assert s.agents.pending.len() == 1 && agent_delivery(s, "lunch").data.contains("pending")
+        s.agents.origin = "first"
+        assert agent_delivery(s, "lunch").data.contains("declined")
+        s.prefs.clients.push(ClientAccess { client: "codex", tag: "abcdefghijklmnopqrstub", program: "/cli" })
+        assert !client_allowed(s.prefs, "abcdefghijklmnopqrstub")
+    }
+}
+
+test "every desktop agent has a name, a mark, a guide and a stable saved id" {
+    for client in DESKTOP_CLIENTS {
+        assert engine_for(engine_id(client)) == client
+        assert !engine_name(client).is_empty() && !client_mark(client).is_empty()
+        assert client_docs(client).starts_with("https://")
+    }
+}

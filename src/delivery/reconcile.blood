@@ -1,0 +1,269 @@
+namespace boltmail
+
+priv const DELIVERY_SOURCES: u64 = 256
+
+// Resolve the physical handoffs first. A date correction or cancellation
+// can come from a different sender without repeating the shipping stage.
+priv const STEP_ON_ROUTE: i64 = 3
+priv const STEP_ATTEMPT: i64 = 4
+priv const STEP_CHANGED: i64 = 5
+priv const STEP_COMPLETE: i64 = 6
+priv const STEP_COURIER_COMPLETE: i64 = 7
+priv const STEP_CLOSED: i64 = 8
+
+priv fn matching_step(o: Order) -> i64 {
+    if closed_shipment(o) { return STEP_CLOSED }
+    if o.stage == DELIVERED {
+        return if courier_domain(o.domain) { STEP_COURIER_COMPLETE } else { STEP_COMPLETE }
+    }
+    if active_reschedule(o) { return STEP_CHANGED }
+    if o.stage == SHIPPED && o.note == "Delivery attempted" { return STEP_ATTEMPT }
+    if o.stage == SHIPPED && o.note == "Out for delivery" { return STEP_ON_ROUTE }
+    o.stage
+}
+
+// Join complementary shipment stages, never two purchases.
+// Product evidence must be unique in both directions. Neither the delivery
+// date alone nor a common shop name identifies a parcel.
+priv fn product_score(a: Order, b: Order, left: str, right: str) -> u64 {
+    if a.digital || b.digital || !a.verified || !b.verified || conflicting_parcels(a, b) { return 0 }
+    if closed_shipment(a) { return 0 }
+    if a.items.len() == 1 && b.items.len() == 1 && a.items[0].quantity != b.items[0].quantity { return 0 }
+    if a.placed != 0 && b.placed != 0 && a.placed != b.placed { return 0 }
+    if courier_domain(a.domain) && courier_domain(b.domain) && !a.merchant.is_empty() &&
+        !b.merchant.is_empty() && a.merchant != b.merchant { return 0 }
+    if a.stage == DELIVERED {
+        // A shop and its courier may both confirm the same delivery.
+        // Require independent roles, matching dates and an exact item.
+        if b.stage != DELIVERED || courier_domain(a.domain) || !courier_domain(b.domain) ||
+            left.is_empty() || left != right || truncated_product(a) || truncated_product(b) ||
+            b.updated > a.updated + DAY || a.updated > b.updated + DAY ||
+            !b.merchant.is_empty() && !same_merchant(a, b) { return 0 }
+        return 16
+    }
+    if active_reschedule(b) || closed_shipment(b) {
+        // A change can arrive at any physical stage. Only use an exact item
+        // and a plausible chronology. Never cancel a later repeat purchase.
+        if left.is_empty() || left != right { return 0 }
+        if b.updated < a.updated && (closed_shipment(b) || a.placed == 0 || day_of(b.updated) < a.placed) { return 0 }
+    } else {
+        // Same-stage handoffs need an exact item and a short time window.
+        if a.stage == b.stage && (a.stage != SHIPPED || left.is_empty() || left != right ||
+            a.updated > b.updated + 7 * DAY || b.updated > a.updated + 7 * DAY) { return 0 }
+        if a.stage > b.stage && b.updated > a.updated + DAY || b.stage > a.stage && a.updated > b.updated + DAY { return 0 }
+    }
+    if a.updated > b.updated + 30 * DAY || b.updated > a.updated + 30 * DAY { return 0 }
+    if a.domain == b.domain && !a.number.is_empty() && !b.number.is_empty() && a.number != b.number { return 0 }
+    let dated = a.placed != 0 && a.placed == b.placed
+    let expected = a.start != 0 && day_of(a.start) == day_of(b.start)
+    if (left.is_empty() || right.is_empty()) && !(dated && expected) { return 0 }
+    let merchant = same_merchant(a, b) || same_merchant(b, a)
+    if left.is_empty() || right.is_empty() {
+        if merchant && dated && expected && (a.items.is_empty() || b.items.is_empty()) { return 1 }
+        return 0
+    }
+    if left != right {
+        // Only an explicitly truncated subject may be a prefix.
+        if !merchant && !dated && !expected { return 0 }
+        if !(left.len() >= 16 && right.starts_with(left) && truncated_product(a) ||
+            right.len() >= 16 && left.starts_with(right) && truncated_product(b)) { return 0 }
+    }
+    let score = if left == right { 4u64 } else { 2u64 }
+    if dated { score += 4 }
+    if merchant { score += 2 }
+    if expected { score += 1 }
+    score
+}
+
+priv fn truncated_product(o: Order) -> bool {
+    o.items.len() == 1 && (o.items[0].name.ends_with("...") || o.items[0].name.ends_with("…"))
+}
+
+@derive(Copy)
+priv struct ParcelCandidate { score: u64 = 0, match_at: u64 = 0, ambiguous: bool = false }
+
+priv fn consider_product(mut best: ParcelCandidate, score: u64, index: u64) {
+    if score > best.score { best = ParcelCandidate { score, match_at: index } }
+    else if score == best.score { best.ambiguous = true }
+}
+
+// Resolve one stage at a time. A receipt, dispatch and confirmation with
+// three different IDs should form one chain, not three equal candidates.
+// Re-score after every stage so a waybill or purchase date learned earlier
+// can rule out a superficially similar later parcel.
+priv fn join_stage(mut orders: Vec<Order>, stage: i64) {
+    let names: Vec<str> = []
+    let best: Vec<ParcelCandidate> = []
+    let incoming: Vec<u64> = []
+    let prior: Vec<u64> = []
+    for i in 0..orders.len() {
+        let step = matching_step(orders[i])
+        if step == stage { incoming.push(i) }
+        else if step < stage { prior.push(i) }
+    }
+    if prior.is_empty() || incoming.is_empty() { return }
+    for o in orders {
+        names.push(parcel_item(o))
+        best.push(ParcelCandidate {})
+    }
+    for i in prior {
+        for j in incoming {
+            let score = product_score(orders[i], orders[j], names[i], names[j])
+            if score == 0 { continue }
+            consider_product(mut best[i], score, j)
+            consider_product(mut best[j], score, i)
+        }
+    }
+    // Merge into the earlier stage, even when Gmail assigned the same
+    // timestamp to both messages. Remove only after all indices are used.
+    for i in incoming {
+        let j = best[i].match_at
+        if best[i].score == 0 || best[i].ambiguous || best[j].ambiguous || best[j].match_at != i { continue }
+        let other = std.mem.replace(mut orders[i], Order {})
+        merge_notice(mut orders[j], move other)
+    }
+    orders.retain { o => !o.key.is_empty() }
+}
+
+priv fn reconcile_products(mut orders: Vec<Order>) {
+    if orders.len() > 1 { combine_scans(mut orders) }
+    for stage in [PACKED, SHIPPED, STEP_ON_ROUTE, STEP_ATTEMPT, STEP_CHANGED, STEP_COMPLETE, STEP_COURIER_COMPLETE, STEP_CLOSED] {
+        if orders.len() < 2 { break }
+        join_stage(mut orders, stage)
+    }
+}
+
+// Carrier consent belongs to the exact carrier/tracking pair. It must not
+// follow a product match when two similar orders later separate.
+priv fn carry_tracking(mut o: Order, previous: Vec<Order>) {
+    if !o.verified || o.tracking.is_empty() || o.carrier.is_empty() { return }
+    for old in previous {
+        if !old.verified || old.tracking != o.tracking || old.carrier != o.carrier { continue }
+        o.live = old.live
+        // Only carry facts learned from the carrier. Edited or deleted
+        // messages can independently retract an email-derived revision.
+        let ended = closed_shipment(o) || o.stage == DELIVERED
+        if old.carrier_revision && old.rescheduled_at > o.rescheduled_at &&
+            (!ended || old.rescheduled_at <= o.updated) {
+            o.rescheduled_at = old.rescheduled_at
+            o.rescheduled_after = old.rescheduled_after
+            o.carrier_revision = true
+        }
+        // A newer shop email may contain just a cancellation or a date.
+        // Keep the first actual dispatch, independent of the latest scan.
+        if old.in_transit_at != 0 && (!ended || old.in_transit_at <= o.updated) {
+            o.in_transit_at = old.in_transit_at
+            o.stage = std.num.max(o.stage, SHIPPED)
+            if o.rescheduled_at >= o.in_transit_at { o.rescheduled_after = SHIPPED }
+        }
+        // A manual mark hides the window but Undo still needs it. Older
+        // caches used equal timestamps to identify a carrier estimate.
+        let forecast = old.carrier_estimate || old.carrier_at != 0 && old.estimate_at == old.carrier_at
+        if forecast && old.estimate_at >= o.estimate_at && !ended {
+            o.start = old.start
+            o.end = old.end
+            o.all_day = old.all_day
+            o.estimate_at = old.estimate_at
+            o.carrier_estimate = true
+        }
+        if old.carrier_at != 0 && !ended &&
+            (old.carrier_at >= o.updated || old.stage == DELIVERED || closed_shipment(old)) {
+            o.stage = std.num.max(o.stage, old.stage)
+            o.note = old.note.clone()
+            o.carrier_at = old.carrier_at
+            o.updated = old.carrier_at
+        }
+        break
+    }
+}
+
+// Keep a bounded, per-account set of extracted facts, never whole bodies.
+// Always replay in message order so a late Gmail page or richer cached body
+// can resolve (or undo) an earlier match without changing reader references.
+priv fn rebuild_orders(mut s: App) {
+    let selected = if (s.popup is .Order | .ConfirmCarrier) && s.order < s.store.orders.len() {
+        s.store.orders[s.order].key.clone()
+    } else { "" }
+    let orders: Vec<Order> = []
+    for notice in s.store.order_mail {
+        if !notice.suppressed { let _ = merge_order(mut orders, notice.clone()) }
+    }
+    reconcile_products(mut orders)
+    for o in mut orders {
+        carry_tracking(mut o, s.store.orders)
+        if o.stage == DELIVERED || closed_shipment(o) { o.marked_at = 0 }
+        else if o.marked_at != 0 { o.updated = o.marked_at }
+    }
+    orders.sort_by { a, b => b.updated.cmp(a.updated) }
+    s.store.orders = move orders
+    s.sync.calendar_changed = true
+    if !selected.is_empty() {
+        if order_index(s.store.orders, selected) is .Some(i) { s.order = i }
+        else { dismiss(mut s) }
+    }
+}
+
+// Excluding a single bad source must not hide an unrelated, valid purchase
+// in the same group. Undoing Spam or Trash can restore the original facts.
+priv fn sync_delivery_sources(mut s: App) {
+    if s.sample || s.store.order_mail.is_empty() { return }
+    let dirty = false
+    for o in mut s.store.order_mail {
+        let flags = Flags {}
+        let removed = false
+        if (try s.library.lookup.get_str(o.source)) is .Ok(i) {
+            flags = s.library.entries[i].flags
+            removed = s.library.entries[i].removed
+        } else if find_mail(s.store.mail, o.source) is .Some(i) {
+            flags = s.store.mail[i].flags
+            removed = s.store.mail[i].auth_failed
+        } else { continue }
+        if removed {
+            o.source = ""
+            dirty = true
+            continue
+        }
+        let hidden = flags.trash || flags.spam || flags.sent || flags.draft
+        if hidden != o.suppressed { o.suppressed = hidden; dirty = true }
+    }
+    if dirty {
+        s.store.order_mail.retain { o => !o.source.is_empty() }
+        rebuild_orders(mut s)
+        note_change(mut s)
+    }
+}
+
+priv fn forget_deliveries(mut s: App, ids: Vec<str>) {
+    if ids.is_empty() { return }
+    let n = s.store.order_mail.len()
+    s.store.order_mail.retain { o => !ids.contains(o.source) }
+    if n != s.store.order_mail.len() {
+        rebuild_orders(mut s)
+        note_change(mut s)
+    }
+}
+
+priv fn record_delivery(mut s: App, move o: Order, previous: str) -> str {
+    let ref = "mail:${o.source}"
+    if s.store.order_mail.is_empty() && !s.store.orders.is_empty() {
+        s.store.order_mail = s.store.orders.clone()
+    }
+    for i in 0..s.store.order_mail.len() {
+        let prior = s.store.order_mail[i]
+        if prior.source != o.source { continue }
+        if prior.parsed && !o.parsed { return ref }
+        o.marked_at = prior.marked_at
+        order_alias(mut o, prior.key)
+        for key in prior.aliases { order_alias(mut o, key) }
+        if o == prior { return ref }
+        let _ = s.store.order_mail.remove(i) ?? break
+        break
+    }
+    order_alias(mut o, ref)
+    order_alias(mut o, previous)
+    s.store.order_mail.push(move o)
+    s.store.order_mail.sort_by { a, b => if a.updated == b.updated { a.source.cmp(b.source) } else { a.updated.cmp(b.updated) } }
+    if s.store.order_mail.len() > DELIVERY_SOURCES { let _ = s.store.order_mail.remove(0) ?? return "" }
+    rebuild_orders(mut s)
+    ref
+}

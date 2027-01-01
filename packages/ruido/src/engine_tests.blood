@@ -1,0 +1,101 @@
+namespace ruido
+
+test "play throttles repeated cues while start bypasses throttling, release and stop are idempotent" {
+    let engine = Engine.new()
+    let h = engine.play()
+    let skipped = engine.play("tap")
+    assert engine.playing(h) && !engine.playing(skipped)
+    let missing = engine.start("not-a-cue")
+    assert !engine.playing(missing)
+    let held = engine.start("loading")
+    let buf: Vec<f32> = Vec.filled(2 * 48000, 0.0)
+    for _ in 0..3 { engine.mix(mut buf) }
+    assert engine.playing(held) && !engine.playing(h) && peak_of(buf) > 0.001
+    engine.release(held)
+    engine.release(held)
+    engine.mix(mut buf)
+    assert !engine.playing(held)
+    let later = engine.play("tap")
+    assert engine.playing(later)
+    engine.stop(later)
+    engine.stop(later)
+    assert !engine.playing(later)
+    engine.set_enabled(false)
+    let disabled = engine.play("warning")
+    assert !engine.is_enabled() && !engine.playing(disabled)
+    engine.set_enabled(true)
+    assert engine.is_enabled()
+}
+
+test "replacement and the 32 voice limit bound concurrent voices even before the first pull" {
+    let engine = Engine.new()
+    for _ in 0..40 { let _ = engine.start("success") }
+    assert engine.mixer.voices.len() == 32
+    let a = engine.start("loading")
+    let b = engine.start("loading")
+    assert !engine.playing(a) && engine.playing(b)
+    assert engine.mixer.voices.len() == 32 && engine.mixer.sends.len() == 1
+    engine.stop_all()
+    let block: Vec<f32> = Vec.filled(BLOCK * 2, 0.0)
+    for _ in 0..200 { engine.mix(mut block) }
+    assert engine.idle() && peak_of(block) < 0.00001
+}
+
+test "48 kHz mixing preserves phase across arbitrary pulls and applies volume after compression" {
+    let full = Engine.new()
+    let half = Engine.new()
+    full.unlock()
+    half.set_volume(0.5)
+    half.set_volume(std.f64.NAN)
+    assert half.get_volume() == 0.5 && full.get_volume() == 1.0
+    let options = Play { theme: "synth", emphasis: .Strong, pitch: 3.0, pan: -0.3 }
+    let _ = full.play("error", options)
+    let _ = half.play("error", options)
+    let a: Vec<f32> = Vec.filled(8192, 0.0)
+    let b: Vec<f32> = Vec.filled(8192, 0.0)
+    full.mix(mut a)
+    half.mix(mut b[0..66])
+    half.mix(mut b[66..2214])
+    half.mix(mut b[2214..8192])
+    assert peak_of(a) > 0.1
+    for i in 0..a.len() { assert a[i] * 0.5 == b[i] }
+}
+
+test "custom cues use the active theme and finish after delayed starts and tails" {
+    let engine = Engine.with_rate(32000, 123)?
+    engine.themes.set_theme("wood")
+    let cue = Cue { layers: [tone(1000.0, Options { decay: 0.1, pan: -1.0 })], room: 0.0 }
+    let h = engine.play_cue("ping", cue, Play { delay: 0.01 })
+    let samples: Vec<f32> = Vec.filled(8192, 0.0)
+    engine.mix(mut samples)
+    assert peak_of(samples[0..896]) == 0.0 && peak_of(samples) > 0.01
+    for i in 0..4096 { assert samples[2 * i + 1] == 0.0 }
+    assert !engine.playing(h) && engine.idle()
+}
+
+test "cancelling before the first block stays silent and non-aligned pulls reach idle" {
+    let e = Engine.new()
+    let h = e.play("success")
+    e.stop(h)
+    let buf: Vec<f32> = Vec.filled(2000, 0.0)
+    for _ in 0..50 {
+        e.mix(mut buf)
+        assert peak_of(buf) == 0.0
+    }
+    assert e.idle()
+}
+
+test "retrigger replaces a running voice with a fade and leaves stacked outcomes alone" {
+    let e = Engine.new()
+    let buf: Vec<f32> = Vec.filled(4096, 0.0)
+    let first = e.start("loading")
+    e.mix(mut buf)
+    let second = e.start("loading")
+    let a = e.start("success")
+    e.mix(mut buf)
+    let b = e.start("success")
+    e.mix(mut buf)
+    assert !e.playing(first) && e.playing(second) && e.playing(a) && e.playing(b)
+    e.set_enabled(false)
+    assert !e.playing(second) && !e.playing(a) && !e.playing(b)
+}

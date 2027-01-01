@@ -1,0 +1,131 @@
+namespace ruido
+
+/// One engine per audio stream. Queue requests and pull samples on the same thread.
+pub struct Engine {
+    themes: Registry
+    priv mixer: Mixer
+    priv enabled: bool = true
+    priv last_played: Map<str, f64> = Map.new()
+}
+
+pub fn Engine.new() -> Engine {
+    Engine { themes: Registry.new(), mixer: mixer(48000, 1) }
+}
+
+pub fn Engine.with_rate(rate: u32, seed: u32) -> Engine fails { Error } {
+    validate_rate(rate)?
+    Engine { themes: Registry.new(), mixer: mixer(rate, seed) }
+}
+
+pub fn Engine.sample_rate(engine: Engine) -> u32 { engine.mixer.rate.to_u32() }
+
+/// Optional warm-up before the first interaction. No device is opened.
+pub fn Engine.unlock(mut engine: Engine) {
+    let rate = engine.mixer.rate
+    prepare_noise(mut engine.mixer.bank, .White, rate)
+    prepare_noise(mut engine.mixer.bank, .Pink, rate)
+    let theme = engine.themes.get_theme("")
+    if theme.space is .Some(space) && space.mix > 0.0 {
+        let _ = acquire(mut engine.mixer.sends, space, rate)
+    }
+}
+
+priv fn trigger(mut m: Mixer, mut last: Map<str, f64>, key: str, cue: Cue, theme: Theme, p: Play, held: bool) -> Handle {
+    if !held && cue.min_interval > 0.0 {
+        let time = now(m)
+        if last.lookup(key) is .Some(prev) && time - prev < cue.min_interval { return Handle {} }
+        last.insert(key.clone(), time)
+    }
+    schedule(mut m, key, cue, theme, p, held, 0.004)
+}
+
+priv fn named(mut engine: Engine, name: str, p: Play, held: bool) -> Handle {
+    if !engine.enabled { return Handle {} }
+    let theme = engine.themes.get_theme(p.theme)
+    let .Some(cue) = theme.cues.get_view(name) else { return Handle {} }
+    trigger(mut engine.mixer, mut engine.last_played, name, cue, theme, p, held)
+}
+
+pub fn Engine.play(mut engine: Engine, name: str = "tap", options: Play = Play {}) -> Handle {
+    named(mut engine, name, options, false)
+}
+
+pub fn Engine.start(mut engine: Engine, name: str, options: Play = Play {}) -> Handle {
+    named(mut engine, name, options, true)
+}
+
+/// The key determines replacement and throttling for unregistered cues.
+pub fn Engine.play_cue(mut engine: Engine, key: str, cue: Cue, options: Play = Play {}, held: bool = false) -> Handle {
+    if !engine.enabled { return Handle {} }
+    let theme = engine.themes.get_theme(options.theme)
+    trigger(mut engine.mixer, mut engine.last_played, key, cue, theme, options, held)
+}
+
+pub fn Engine.playing(engine: Engine, handle: Handle) -> bool {
+    for v in engine.mixer.voices {
+        if v.handle == handle { return !v.cancelled }
+    }
+    false
+}
+
+priv fn release_voice(mut v: Voice, at: f64) {
+    let end: f64 = 0.0
+    for group in mut v.groups {
+        for part in mut group.parts {
+            release_part(mut part, at - v.start)
+            end = end.max(part.end)
+        }
+    }
+    v.end = v.start + end
+}
+
+pub fn Engine.release(mut engine: Engine, handle: Handle) {
+    let at = now(engine.mixer) + 0.004
+    for voice in mut engine.mixer.voices {
+        if voice.handle == handle && !voice.cancelled { release_voice(mut voice, at) }
+    }
+}
+
+pub fn Engine.stop(mut engine: Engine, handle: Handle) {
+    let at = now(engine.mixer)
+    for voice in mut engine.mixer.voices {
+        if voice.handle == handle {
+            voice.cancelled = true
+            fade(mut voice, at, 0.02)
+        }
+    }
+}
+
+pub fn Engine.stop_all(mut engine: Engine) {
+    let at = now(engine.mixer)
+    for voice in mut engine.mixer.voices {
+        voice.cancelled = true
+        fade(mut voice, at, 0.02)
+    }
+}
+
+pub fn Engine.set_enabled(mut engine: Engine, enabled: bool) {
+    engine.enabled = enabled
+    if !enabled { engine.stop_all() }
+}
+
+pub fn Engine.is_enabled(engine: Engine) -> bool { engine.enabled }
+
+pub fn Engine.set_volume(mut engine: Engine, volume: f64) {
+    if !volume.is_finite() { return }
+    engine.mixer.output.target = unit(volume)
+    if engine.mixer.frame == 0 { engine.mixer.output.volume = unit(volume) }
+}
+
+pub fn Engine.get_volume(engine: Engine) -> f64 { engine.mixer.output.target }
+
+/// Includes buffered frames and send tails. A host may suspend its device when idle.
+pub fn Engine.idle(engine: Engine) -> bool {
+    engine.mixer.voices.is_empty() && engine.mixer.sends.is_empty() &&
+        (engine.mixer.cursor == BLOCK || !engine.mixer.pending)
+}
+
+/// Fill interleaved stereo float samples. Use an even length (2 * frames).
+pub fn Engine.mix(mut engine: Engine, mut samples: [f32]) {
+    read_samples(mut engine.mixer, mut samples)
+}

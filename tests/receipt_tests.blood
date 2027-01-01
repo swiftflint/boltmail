@@ -1,0 +1,243 @@
+namespace boltmail
+
+priv fn receipt_draft() -> Draft {
+    Draft { to: "rowan@paper.test", text: "Read this?", outgoing_mid: "<unique@sender.test>" }
+}
+
+priv fn receipt_app() -> App {
+    let s = App { sample: false, seconds: 6000, now: 100, bound: "me@sender.test" }
+    s.sync.session_only = true
+    s.sync.verified = true
+    s.store.account = s.bound.clone()
+    s.queue.push(Queued { id: "local", when: s.seconds, draft: receipt_draft(), held: true })
+    register_sent(mut s, 0, "sent")
+    s.seconds += 900
+    move s
+}
+
+priv fn report_message() -> Mail {
+    Mail { id: "arrival", sender: "Rowan", address: "rowan@paper.test", subject: "Receipt", when: 106, report: true, verified: true }
+}
+
+priv fn report_payload(kind: str, report: str, original: str) -> str {
+    let data = std.enc.base64_str(report, .UrlNoPad)
+    let returned = std.enc.base64_str(original, .UrlNoPad)
+    "{\"mimeType\":\"multipart/report\",\"parts\":[{\"mimeType\":\"text/plain\"},{\"mimeType\":\"message/$kind\",\"body\":{\"data\":\"$data\"}},{\"mimeType\":\"text/rfc822-headers\",\"body\":{\"data\":\"$returned\"}}]}"
+}
+
+priv fn disposition_payload() -> str {
+    report_payload("disposition-notification", "Final-Recipient: rfc822; rowan@paper.test\r\nOriginal-Message-ID: <unique@sender.test>\r\nDisposition: manual-action/MDN-sent-manually;\r\n displayed\r\n", "")
+}
+
+priv fn delivery_payload(action: str, status: str) -> str {
+    report_payload("delivery-status", "Reporting-MTA: dns; mail.paper.test\r\n\r\nFinal-Recipient: rfc822; rowan@paper.test\r\nAction: $action\r\nStatus: $status\r\n", "From: Me\r\nMessage-ID: <unique@sender.test>\r\n\r\nText")
+}
+
+test "sends never request a recipient action even for pre-upgrade drafts and MIME uploads" {
+    let saved = r#"{"to":"rowan@paper.test","text":"Earlier message","receipt":true,"open_signal":true,"pixel":"https://old.test/legacy","outgoing_mid":"<unique@sender.test>"}"#
+    let d = std.json.decode<Draft>(saved) ?? return assert_failed()
+    assert d.text == "Earlier message"
+    let draft = wire_mime(d, "me@sender.test", false, "") ?? return assert_failed()
+    assert !draft.contains("Disposition-Notification-To:") && !draft.contains("Message-ID:")
+    let wire = wire_mime(d, "me@sender.test", true, "") ?? return assert_failed()
+    assert wire.contains("Message-ID: <unique@sender.test>\r\n")
+    assert !wire.contains("Disposition-Notification-To:") && !wire.contains("Return-Receipt-To:") && !wire.contains("text/html")
+    d.draft_id = "draft"
+    d.attachments.push(Attachment { id: "", name: "work.png", size: 15, staged: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQ" })
+    d.bcc = "second@example.com"
+    let request = compose_request(d, "me@sender.test", true) ?? return assert_failed()
+    assert request.streaming && !request.body.contains("Disposition-Notification-To:") && !request.body.contains("Return-Receipt-To:")
+}
+
+test "a missing Gmail send ID cannot discard the held draft or fabricate confirmation" {
+    provide { Platform } {
+        let s = receipt_app()
+        s.receipts = Receipts {}
+        s.folder = .Sent
+        s.sync.next_sync = s.seconds + 60
+        s.library.book.complete = true
+        add_pending_row(mut s, 0)
+        rebuild_mail(mut s)
+        let job = Job { task: .Send, id: "local", request: Request { url: "" } }
+        write_result(mut s, job, std.json.Cursor.new("{}"))
+        assert s.queue.len() == 1 && s.queue[0].held && s.receipts.book.items.is_empty()
+        assert s.rows.is_empty() && s.store.mail[0].flags.scheduled
+        write_result(mut s, job, std.json.Cursor.new(r#"{"id":"sent","threadId":"thread"}"#))
+        assert s.sync.next_sync == s.seconds + 8
+        assert s.rows.len() == 1 && s.store.mail.len() == 1 && s.library.lookup.contains("sent")
+        let m = s.store.mail[s.rows[0]]
+        assert m.flags.sent && !m.flags.scheduled && m.id == "sent" && m.thread == "thread"
+        assert m.recipient == "rowan@paper.test" && m.message_id == "<unique@sender.test>"
+        assert m.draft_id.is_empty() && !m.loaded && status_of(s, m.id) == .Sent
+        assert sent_caption(.Sent) == "Sent" && sent_hint(.Sent) == "Message sent"
+        assert delivery_state(s.receipts.book.items[0]).is_none()
+        let final = r#"{"id":"sent","threadId":"thread","labelIds":["SENT"],"internalDate":"6900000","payload":{"headers":[{"name":"Message-ID","value":"<actual@gmail.test>"}]}}"#
+        ingest_message(mut s, s.sync.background[0].clone(), std.json.Cursor.new(final))
+        assert s.rows.len() == 1 && s.store.mail.len() == 1 && s.receipts.book.items[0].mid == "<actual@gmail.test>"
+        assert s.queue.is_empty() && s.receipts.book.items.len() == 1
+        let book = std.json.decode<ReceiptBook>(std.json.encode(s.receipts.book))?
+        assert book.account == "me@sender.test" && !book.items[0].asked
+        assert sent_state(book.items[0]) == .Sent && book.items[0].delivered == 0
+    }
+}
+
+test "delivery report needs authentic origin, original message, exact recipient and consistent status" {
+    let s = receipt_app()
+    let m = report_message()
+    let ok = delivery_payload("delivered", "2.0.0")
+    observe_report(mut s, m, std.json.Cursor.new(ok))
+    assert sent_state(s.receipts.book.items[0]) == .Sent
+    m.address = "mailer-daemon@googlemail.com"
+    m.verified = false
+    observe_report(mut s, m, std.json.Cursor.new(ok))
+    m.verified = true
+    for data in [delivery_payload("relayed", "2.0.0"), delivery_payload("delivered", "5.1.1"), delivery_payload("delivered", "2.invalid"),
+        report_payload("delivery-status", "Final-Recipient: rfc822; stranger@paper.test\nAction: delivered\nStatus: 2.0.0", "Message-ID: <unique@sender.test>"),
+        report_payload("delivery-status", "Final-Recipient: rfc822; rowan@paper.test\nAction: delivered\nStatus: 2.0.0", "Message-ID: <other@sender.test>")] {
+        observe_report(mut s, m, std.json.Cursor.new(data))
+    }
+    assert sent_state(s.receipts.book.items[0]) == .Sent
+    let delay = delivery_payload("delayed", "4.2.0")
+    observe_report(mut s, m, std.json.Cursor.new(delay))
+    assert sent_state(s.receipts.book.items[0]) == .Delayed
+    m.when += 1
+    observe_report(mut s, m, std.json.Cursor.new(ok))
+    assert sent_state(s.receipts.book.items[0]) == .Delivered && s.receipts.book.items[0].displayed == 0
+    m.when += 2
+    let bounce = delivery_payload("failed", "5.1.1")
+    observe_report(mut s, m, std.json.Cursor.new(bounce))
+    assert sent_state(s.receipts.book.items[0]) == .Failed
+}
+
+test "legacy display reports stay distinct from automatic tracking, delivery and replies" {
+    let s = receipt_app()
+    let m = report_message()
+    let data = disposition_payload()
+    m.address = "support@paper.test"
+    observe_report(mut s, m, std.json.Cursor.new(data))
+    m.address = "rowan@paper.test"
+    s.receipts.book.items[0].asked = false
+    observe_report(mut s, m, std.json.Cursor.new(data))
+    s.receipts.book.items[0].asked = true
+    assert sent_state(s.receipts.book.items[0]) == .Sent
+    observe_report(mut s, m, std.json.Cursor.new(data))
+    assert sent_state(s.receipts.book.items[0]) == .Displayed
+    m.when += 2
+    observe_report(mut s, m, std.json.Cursor.new(data))
+    assert s.receipts.book.items[0].displayed == 6360 && s.receipts.book.items[0].delivered == 0
+    let copy = example_mail()
+    copy.id = "sent"
+    copy.flags.sent = true
+    copy.message_id = "<rewritten@gmail.test>"
+    observe_envelope(mut s, copy, true)
+    m.report = false
+    m.in_reply_to = "<unique@sender.test>"
+    observe_envelope(mut s, m, true)
+    m.in_reply_to = copy.message_id.clone()
+    m.automated = true
+    observe_envelope(mut s, m, true)
+    m.automated = false
+    m.flags.spam = true
+    observe_envelope(mut s, m, true)
+    assert sent_state(s.receipts.book.items[0]) == .Displayed
+    m.flags.spam = false
+    observe_envelope(mut s, m, true)
+    assert sent_state(s.receipts.book.items[0]) == .Replied && s.receipts.book.items[0].replied == 6480
+}
+
+test "metadata requests the full report only once and ignores automatic replies" {
+    let s = receipt_app()
+    let data = r#"{"id":"received","internalDate":"6360000","payload":{"headers":[{"name":"From","value":"Rowan <rowan@paper.test>"},{"name":"Authentication-Results","value":"mx.google.com; dmarc=pass header.from=paper.test"},{"name":"Auto-Submitted","value":"auto-replied"},{"name":"In-Reply-To","value":"<unique@sender.test>"}]}}"#
+    let r = parse_gmail(std.json.Cursor.new(data), 0, false) ?? return assert_failed()
+    assert r.mail.automated && !r.mail.report
+    observe_envelope(mut s, r.mail, true)
+    assert sent_state(s.receipts.book.items[0]) == .Sent
+    let m = report_message()
+    observe_envelope(mut s, m, true)
+    observe_envelope(mut s, m, true)
+    assert s.sync.background.len() == 1 && s.sync.background[0].task == .Message
+    assert !receipt_scan(s.sync.background[0]) && !invitation_scan(s.sync.background[0])
+}
+
+test "a validated full Gmail payload can still finish a pre-upgrade receipt" {
+    provide { Platform } {
+        let s = receipt_app()
+        s.receipts.book.items[0].asked = true
+        let payload = disposition_payload()
+        let data = "{\"id\":\"arrival\",\"internalDate\":\"6360000\",\"payload\":{\"headers\":[{\"name\":\"From\",\"value\":\"Rowan <rowan@paper.test>\"},{\"name\":\"Authentication-Results\",\"value\":\"mx.google.com; dmarc=pass header.from=paper.test\"}],${payload[1..payload.len()]}}"
+        let job = Job { task: .Message, id: "arrival", request: message_get("arrival", true), background: true }
+        ingest_message(mut s, job, std.json.Cursor.new(data))
+        assert s.store.mail.len() == 1 && s.store.mail[0].report
+        assert sent_state(s.receipts.book.items[0]) == .Displayed
+    }
+}
+
+test "MCP can report independent observations only for shared Sent mail and the original client request" {
+    let s = receipt_app()
+    s.prefs.mcp = true
+    s.agents.origin = "origin"
+    s.agents.deliveries.push(AgentDelivery { origin: "origin", number: 7, request: "request", status: "queued", outbox: "local" })
+    agent_outbox_done(mut s, "local", "sent", "sent")
+    s.receipts.book.items[0].opened = 6100
+    s.receipts.book.items[0].signal = "private-token"
+    let plain = agent_delivery(s, "request")
+    assert !plain.failed && !plain.data.contains("sentEvidence")
+    s.prefs.share_folders = true
+    let response = agent_delivery(s, "request")
+    let detail = sub(std.json.Cursor.new(response.data), "sentEvidence")
+    assert number_or_text(detail, "imageLoadedAt") == "6100"
+    assert !response.data.contains("deliveryReportAt") && !response.data.contains("displayReceiptAt")
+    assert !response.data.contains("private-token") && !response.data.contains("rowan@paper.test")
+    let m = example_mail()
+    m.id = "sent"
+    m.flags.sent = true
+    assert shared_mail(s, m, .All, true).contains("imageLoadedAt")
+    assert !shared_mail(s, m, .All, false).contains("imageLoadedAt")
+    s.agents.origin = "different"
+    assert agent_delivery(s, "request").failed
+}
+
+test "authenticated delivery and bounce reports update an open Sent reader without requiring disk cache" {
+    let s = receipt_app()
+    s.page = .Reader
+    s.prefs.keep_cache = false
+    s.sync.session_only = true
+    let m = example_mail()
+    m.id = "sent"
+    m.flags.sent = true
+    s.store.mail.push(move m)
+    s.reader.receipts = true
+    let payload = delivery_payload("delivered", "2.0.0")
+    let data = "{\"id\":\"arrival\",\"internalDate\":\"6360000\",\"payload\":{\"headers\":[{\"name\":\"From\",\"value\":\"Mail Delivery <mailer-daemon@googlemail.com>\"},{\"name\":\"Authentication-Results\",\"value\":\"mx.google.com; dmarc=pass header.from=googlemail.com\"}],${payload[1..payload.len()]}}"
+    let job = Job { task: .Batch, request: pending_batch(), id: "history", ids: ["arrival"], bodies: true }
+    ingest_batch(mut s, job, multipart_message(data))
+    assert status_of(s, "sent") == .Delivered && s.reader.receipts && s.page == .Reader
+    assert s.receipts.book.items[0].delivered == 6360 && s.receipts.book.items[0].opened == 0
+    let nested = r#"{"mimeType":"multipart/report","parts":[{"mimeType":"message/global-delivery-status","parts":[{"headers":[{"name":"Reporting-MTA","value":"dns; mail.paper.test"}]},{"headers":[{"name":"Final-Recipient","value":"utf-8; rowan@paper.test"},{"name":"Status","value":"5.1.1"},{"name":"Action","value":"failed"}]}]},{"mimeType":"message/global","parts":[{"headers":[{"name":"Message-ID","value":"<unique@sender.test>"}]}]}]}"#
+    let bounce = report_message()
+    bounce.address = "postmaster@paper.test"
+    bounce.when += 1
+    observe_report(mut s, bounce, std.json.Cursor.new(nested.replace("utf-8;", "other;")))
+    assert status_of(s, "sent") == .Delivered
+    observe_report(mut s, bounce, std.json.Cursor.new(nested))
+    assert status_of(s, "sent") == .Failed && s.receipts.book.items[0].failed == 6420
+}
+
+test "a queued send and Gmail history converging on the same ID keep one row and a single Sent result" {
+    provide { Platform } {
+        let s = receipt_app()
+        s.receipts = Receipts {}
+        s.folder = .Sent
+        add_pending_row(mut s, 0)
+        let m = example_mail()
+        m.flags = Flags { sent: true }
+        m.id = "sent"
+        m.subject = "Already synced"
+        s.store.mail.push(move m)
+        rebuild_mail(mut s)
+        let job = Job { task: .Send, id: "local", request: Request { url: "" } }
+        write_result(mut s, job, std.json.Cursor.new(r#"{"id":"sent"}"#))
+        assert s.rows.len() == 1 && s.store.mail.len() == 1 && s.store.mail[0].subject == "Already synced"
+        assert s.queue.is_empty() && sent_caption(status_of(s, "sent")) == "Sent"
+    }
+}

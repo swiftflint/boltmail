@@ -1,0 +1,72 @@
+namespace boltmail
+
+// Compute directly from the form. Never publish tentative times to free/busy,
+// reminders, the MCP interface or the underlying calendar.
+priv fn preview_times(s: App) -> Option<(i64, i64)> {
+    if s.page != .Edit || s.form.fields.len() != 8 { return .None }
+    let start = field_minute(s.form, 1, s.editing.all_day)?
+    let end = field_minute(s.form, 3, s.editing.all_day)? + (if s.editing.all_day { DAY } else { 0 })
+    if end <= start { return .None }
+    .Some((start, end))
+}
+
+priv fn prepare_event_preview(mut s: App) {
+    if !side_editor(s) { return }
+    let (begin, end) = preview_times(s) ?? return
+    if s.preview_start == .Some(begin) { return }
+    s.preview_start = .Some(begin)
+    let date = day_of(begin)
+    let (from, until) = bounds(s.day, s.period)
+    if date < from || date >= until || s.calendar_days.is_empty() && s.period != .Agenda {
+        s.day = date
+        s.scroll = 0
+        rebuild_calendar(mut s)
+        if !s.sample { ensure_events(mut s) }
+    }
+    if !s.editing.all_day {
+        let start = time_of(begin)
+        let visible = DAY - grid_extent(s.h)
+        if start < s.cal_scroll || start + std.num.min(end - begin, 60) > s.cal_scroll + visible {
+            s.cal_scroll = std.num.clamp(start - visible / 3, 0, grid_extent(s.h))
+        }
+    }
+}
+
+priv fn preview_card(s: App, f: Frame, r: Rect, begin: i64, end: i64) needs { Window } {
+    let color = event_tone(s, f, s.editing)
+    let tone = if f.dark { blend(color, 0x000000, 28) } else { blend(color, 0x000000, 16) }
+    let title = if s.form.fields[0].is_empty() { "New event" } else { bounded(s.form.fields[0], 200) }
+    fill(r, 5, tone)
+    let cy = r.y + (if r.h < 39 { r.h / 2 } else { 14 })
+    label(title, r.x + 7, cy, r.w - 14, 12, 550, 0xffffff)
+    if r.h >= 39 {
+        let span = if r.w < 84 { clock_text(begin) } else { "${clock_text(begin)}–${clock_text(end)}" }
+        label(span, r.x + 7, r.y + 31, r.w - 13, 11, 460, 0xffffff)
+    }
+}
+
+priv fn draw_event_preview(s: App, f: Frame, a: i64, days: i64, first: i64, left: i64, w: i64) needs { Window } {
+    if s.editing.all_day { return }
+    let (begin, end) = preview_times(s) ?? return
+    for j in 0..days.to_u64() {
+        let n = j.to_i64()
+        let day = (a + n) * DAY
+        if begin >= day + DAY || end <= day { continue }
+        let x = left + n * w / days + 3
+        let cw = left + (n + 1) * w / days - x - 3
+        let top = std.num.max(0, begin - day)
+        let bottom = std.num.min(DAY, end - day)
+        let y = first + top * HOUR_H / 60 + 1
+        let h = std.num.max(19, first + bottom * HOUR_H / 60 - 1 - y)
+        if y >= f.h - 12 || y + h <= GRID_TOP { continue }
+        let inset = 0i64
+        for slot in s.calendar_days[j].timed {
+            if slot.last <= top || slot.first >= bottom { continue }
+            let event = s.shown[slot.index]
+            if !s.editing.id.is_empty() && event.id == s.editing.id && event.calendar == s.editing.calendar { continue }
+            inset = std.num.min(110, cw / 3)
+            break
+        }
+        preview_card(s, f, rect(x + inset, y, cw - inset, h), begin, end)
+    }
+}

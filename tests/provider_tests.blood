@@ -1,0 +1,235 @@
+namespace boltmail
+
+test "MIME decodes text and attachments and discards forged authentication headers" {
+    provide { Platform } {
+        let raw = "From: Sam <s@example.test>\r\nSubject: =?utf-8?B?SGV5?=\r\nAuthentication-Results: mx.google.com; dmarc=pass\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: text/plain\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\nHello=20world\r\n--b\r\nContent-Type: image/png\r\nContent-ID: <photo>\r\nContent-Disposition: attachment; filename*=UTF-8''my%20file.png\r\nContent-Transfer-Encoding: base64\r\n\r\nAP8=\r\n--b--\r\n"
+        let text = provider_message("id","thread",raw,["INBOX"],true,"",1234)?
+        assert valid_document(text) && text.contains("Hey") && text.contains("Hello world") && text.contains("my file.png")
+        assert !text.contains("dmarc") && text.contains("Content-ID")
+        let file = provider_message("id","thread",raw,[],true,"0",1234)?
+        assert file == r#"{"size":2,"data":"AP8"}"#
+    }
+}
+
+test "MIME converts legacy single-byte and multibyte charsets, RFC 2231 names and noisy base64" {
+    provide { Platform } {
+        assert decoded_header("=?ISO-8859-1?Q?Ol=E1?=") == "Olá"
+        assert mime_text([0xA3u8, 0xF3, 0x64, 0xBC], "iso-8859-2") == "Łódź"
+        assert mime_text([0x93u8, 0xFA, 0x96, 0x7B], "shift_jis") == "日本"
+        assert mime_decoded_header("=?ISO-8859-2?Q?=A3=F3d=BC?=") == "Łódź"
+        let raw = "From: Sam <s@example.test>\r\nSubject: =?ISO-8859-1?Q?Ol=E1?=\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: text/plain; charset=iso-8859-2\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n=A3=F3d=BC\r\n--b\r\nContent-Type: application/pdf\r\nContent-Disposition: attachment; filename*0*=UTF-8''quarterly%20; filename*1*=report.pdf\r\nContent-Transfer-Encoding: base64\r\n\r\nAP8=\r\n-- footer --\r\n--b\r\nContent-Type: application/pdf\r\nContent-Disposition: attachment; filename*=UTF-8'en'summary.pdf\r\nContent-Transfer-Encoding: base64\r\n\r\nAP8=\r\n--b--\r\n"
+        let text = provider_message("id","thread",raw,["INBOX"],true,"",1234)?
+        assert text.contains("Olá") && text.contains("Łódź") && text.contains("quarterly report.pdf") && text.contains("summary.pdf")
+        let file = provider_message("id","thread",raw,[],true,"0",1234)?
+        assert file == r#"{"size":2,"data":"AP8"}"#
+        let missing_boundary = "From: Sam <s@example.test>\r\nSubject: Plain\r\nContent-Type: multipart/mixed\r\n\r\nRaw body kept"
+        let kept = provider_message("id2","thread2",missing_boundary,["INBOX"],true,"",1234)?
+        assert kept.contains("Raw body kept")
+        let headerless = "From: Sam <s@example.test>\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\n\r\nHello\r\n--b--\r\n"
+        let got = provider_message("id3","thread3",headerless,["INBOX"],true,"",1234)?
+        assert got.contains("Hello")
+    }
+}
+
+
+test "discovery requires the right domain, endpoint and encryption" {
+    let config = r#"<clientConfig><emailProvider><domain>studio.test</domain>
+    <incomingServer type="imap"><hostname>imap.%EMAILDOMAIN%</hostname><socketType>SSL</socketType><port>993</port></incomingServer>
+    <outgoingServer type="smtp"><hostname>smtp.example.test</hostname><socketType>STARTTLS</socketType><port>587</port></outgoingServer>
+    </emailProvider></clientConfig>"#
+    assert server_settings(config,"studio.test")?.contains("imap.studio.test:993")
+    assert (try server_settings(config,"other.test")).is_err()
+    assert (try server_settings(config.replace("STARTTLS","SSL"),"studio.test")).is_err()
+    assert (try server_settings(config.replace("imap.%EMAILDOMAIN%", "bad/path"),"studio.test")).is_err()
+}
+test "worker abi" { provide { WireIO, Platform } { assert provider_worker(0, "", "", "", "", "") == -1 } }
+
+
+priv fn test_socket(input: str) -> WireSocket {
+    WireSocket { handle:0, buffer:std.bytes.of_str(input), end:input.len() }
+}
+
+test "opaque keys, paging domains and preauthorized uploads stay confined" {
+    let path = "/me/messages?"
+    assert graph_key(graph_id("a+/="))? == "a%2B%2F%3D"
+    assert graph_continuation("$GRAPH_ORIGIN/me/messages?$$skip=30",path)? == "/me/messages?$$skip=30"
+    for url in ["http://graph.microsoft.com/v1.0/me/messages?","https://graph.microsoft.com.bad/v1.0/me/messages?",
+            "https://evil.test/me/messages?","$GRAPH_ORIGIN/me/calendar?","$GRAPH_ORIGIN/me/messages?#token"] {
+        assert (try graph_continuation(url,path)).is_err()
+    }
+    assert upload_endpoint("https://outlook.office.com/api/attachment?token=sample")
+    for url in ["https://outlook.office.com.bad/control","http://outlook.office.com/a","https://outlook.office.com@evil.test/a"] {
+        assert !upload_endpoint(url)
+    }
+}
+
+test "provider cleanup needs one explicit reviewed message or draft" {
+    let (a,_) = cleanup_resource("drafts/g1","")?
+    let (b,_) = cleanup_resource("messages/i2_4_TRASH_ab","TRASH")?
+    assert a == "DRAFT" && b == "TRASH"
+    for (path,role) in [("messages/g1",""),("messages/g1","INBOX"),("drafts/g1","SPAM"),
+        ("messages/*","SPAM"),("messages/g1/modify","TRASH")] {
+        assert (try cleanup_resource(path,role)).is_err()
+    }
+}
+
+test "Graph restores batch order, rejects duplicated IDs and retains subrequest statuses" {
+    let data = r#"{"responses":[{"id":"2","status":401},{"id":"0","status":200,"body":{"id":"a"}},{"id":"1","status":429}]}"#
+    let rows = graph_responses(data,3)?
+    assert rows[0].code == 200 && rows[0].data == r#"{"id":"a"}"# && rows[1].code == 429 && rows[2].code == 401
+    assert (try graph_responses(data.replace("\"2\"","\"1\""),3)).is_err()
+    assert (try graph_responses(data,2)).is_err()
+    let patch = graph_mutation("/a",server_change("modify",r#"{"removeLabelIds":["UNREAD"]}"#,"g")?)?
+    assert patch.method == "PATCH" && patch.body == r#"{"isRead":true}"#
+    let trash = graph_mutation("/a",server_change("messages/x/trash","","g")?)?
+    assert trash.method == "POST" && trash.body == r#"{"destinationId":"deleteditems"}"#
+}
+
+test "Graph all day event and recurrence round trip" {
+    let source = r#"{"summary":"One","start":{"date":"2026-03-22"},"end":{"date":"2026-03-23"},"recurrence":["RRULE:FREQ=WEEKLY"]}"#
+    let (out,zone) = graph_event_body(std.json.Cursor.new(source))?
+    assert valid_document(out) && out.contains("\"daysOfWeek\":[\"sunday\"]") && zone == "UTC"
+    let local = graph_event(std.json.Cursor.new(out),"")
+    assert valid_document(local) && field(sub(std.json.Cursor.new(local),"end"),"date") == "2026-03-23"
+}
+
+test "IMAP literal lengths take precedence over apparent protocol lines" {
+    provide { WireIO } {
+        let s = test_socket("* 1 FETCH (BODY[] {8}\r\nA OK\r\nhi UID 23 FLAGS (\\Seen))\r\nA OK done\r\n")
+        let frames = imap_response(mut s,65536)?
+        assert frames.len() == 1 && frames[0].data == std.bytes.of_str("A OK\r\nhi")
+        assert wire_number(frames[0].line,"UID ") == .Some(23)
+        for line in ["* 1 FETCH (BODY[] {999999999}\r\n","* 1 FETCH (BODY[] {2}\r\nx","A NO failed\r\n","* 2 EXISTS\r\n"] {
+            let bad = test_socket(line)
+            assert (try imap_response(mut bad,65536)).is_err()
+        }
+        let big = "* SEARCH"
+        for i in 100000..112000 { big.push(" $i") }
+        let search = test_socket("$big\r\nA OK done\r\n")
+        let results = imap_response(mut search,8388608)?
+        assert search_uids(results,0).len() == 12000
+    }
+}
+
+test "IMAP folder identities and flag fingerprints preserve the checkpoint format" {
+    let folder = ServerFolder { name:"Envois pro",role:special_folder("Envois pro",["\\Sent"]),epoch:43 }
+    let id = server_id(folder,23)
+    let (restored,uid) = server_identity(id)?
+    assert restored.name == folder.name && restored.role == "SENT" && restored.epoch == 43 && uid == 23
+    assert server_labels(folder,"(\\Seen \\Flagged)") == ["SENT","STARRED"]
+    assert (try server_quote("foo\r\nNOOP")).is_err() && (try wire_endpoint("example.org/x",993)).is_err()
+    let (before,old) = flag_fingerprint([ServerFrame { line:"* 1 FETCH (UID 42 FLAGS ())" }])
+    let (after,recent) = flag_fingerprint([ServerFrame { line:"* 1 FETCH (UID 42 FLAGS (\\Seen))" }])
+    assert before != after && old == [42u64] && recent == old
+}
+
+test "IMAP moves map only named UIDs and parse both COPYUID reply forms" {
+    assert uid_set([1,2,7,9,10,7,5]) == "1:2,5,7,9:10"
+    assert uid_ranges("1:100000").is_none() && uid_ranges("*").is_none()
+    for prefix in ["* OK","A OK"] {
+        let map = copy_uids([ServerFrame { line:"$prefix [COPYUID 77 10:12 40:42] done" }]) ?? return assert_failed()
+        assert map.epoch == 77 && map.source == [10u64,11,12] && map.target == [40u64,41,42]
+    }
+}
+
+test "SMTP keeps blind recipients out of DATA and escapes leading dots" {
+    let (to,data) = smtp_envelope("To: x@example.org\r\nCc: cc@example.org\r\nBcc: secret@example.org,\r\n two@example.org\r\nSubject: ok\r\n\r\n.hello\r\n")?
+    assert to.len() == 4 && !data.contains("secret") && !data.contains("two@") && data.contains("..hello")
+    assert (try smtp_envelope("To: a@example.org\nBcc: secret@example.org\r\n\r\nx")).is_err()
+}
+
+test "Fastmail OAuth cannot become a DAV password, refresh grant or arbitrary server login" {
+    provide { Platform, WireIO } {
+        let c = Client { provider:"fastmail",id:"owner@example.net",username:"other",smtp_user:"other",
+            incoming:"example.net:143",outgoing:"example.net:587",smtp_secret:"password" }
+        assert mail_host(c,false) == "imap.fastmail.com:993" && mail_host(c,true) == "smtp.fastmail.com:465"
+        assert fastmail_payload(c.id,"token")? == std.enc.base64_str("user=owner@example.net\u{1}auth=Bearer token\u{1}\u{1}",.Standard)
+        assert (try fastmail_payload(c.id,"bad\u{1}token")).is_err() && (try fastmail_payload("","token")).is_err()
+        for path in ["refresh","contacts","users/me/calendarList"] {
+            let r = ProviderCall { job:0,client:c.clone(),secret:"token",address:"",method:"GET",url:"",path:path.clone(),body:"",etag:"" }
+            let error = (try server_call(r)).err() ?? return assert_failed()
+            assert error.code == 400
+        }
+    }
+}
+
+test "HTTP parser handles chunked bytes, validators, body limits and retry dates" {
+    provide { Platform, WireIO } {
+        let s = test_socket("HTTP/1.1 207 Multi-Status\r\nTransfer-Encoding: chunked\r\nETag: \"abc\"\r\n\r\n3\r\none\r\n3\r\ntwo\r\n0\r\n\r\n")
+        let r = http_response(mut s,0,6)?
+        assert r.status == 207 && r.etag == "\"abc\"" && r.data == std.bytes.of_str("onetwo")
+        let bad = test_socket("HTTP/1.1 200 OK\r\nContent-Length: 42\r\n\r\n")
+        let limit_err = (try http_response(mut bad,0,20)).err() ?? return assert_failed()
+        assert limit_err.code == -3
+        assert wire_retry("86401",0) == 86400 && wire_retry("Thu, 01 Jan 1970 00:01:00 GMT",1) == 59
+    }
+}
+
+test "DAV resource IDs stay within one collection" {
+    let origin = "https://mail.example"
+    for bad in ["https://evil.example/","//bad","/cal/%2e%2e/key","/other/file","/cal/a%0d%0ab"] {
+        assert (try dav_child(origin,"/cal/",bad)).is_err()
+    }
+    assert dav_child(origin,"/cal/","$origin/cal/item.ics")? == "/cal/item.ics"
+    let bom_xml = "\u{FEFF}<d:multistatus xmlns:d=\"DAV:\"></d:multistatus>"
+    assert dav_results(bom_xml, origin, "/cal/", false)? == r#"{"items":[]}"#
+}
+
+test "DAV preserves alarms, rights, vendor fields and unchanged time zones" {
+    let old = "BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:one\nDTSTART;TZID=America/New_York:20260115T090030\nDURATION:PT1H\nSUMMARY:Hello\nCLASS:PRIVATE\nX-COLOR:BLUE\nBEGIN:VALARM\nACTION:EMAIL\nATTENDEE:mailto:me@example.org\nDESCRIPTION:Alarm\nEND:VALARM\nDESCRIPTION:Notes\nEND:VEVENT\nEND:VCALENDAR\n"
+    let renamed = dav_ics(old,std.json.Cursor.new(r#"{"summary":"Revised"}"#),"",100)?
+    assert renamed.contains("DTSTART;TZID=America/New_York:20260115T090030\r\nDURATION:PT1H") && !renamed.contains("DTEND")
+    let moved = dav_ics(renamed,std.json.Cursor.new(r#"{"start":{"date":"2026-03-22"},"end":{"date":"2026-03-23"}}"#),"",101)?
+    assert moved.contains("SUMMARY:Revised") && moved.contains("DESCRIPTION:Notes") && moved.contains("DESCRIPTION:Alarm")
+    assert moved.contains("CLASS:PRIVATE") && moved.contains("X-COLOR:BLUE") && moved.contains("ATTENDEE:mailto:me@example.org")
+    assert !moved.contains("DURATION:PT1H") && !moved.contains("Hello")
+    let event = dav_events(moved,"/cal/event.ics","etag")?
+    assert event.len() == 1 && field(std.json.Cursor.new(event[0]),"visibility") == "private"
+    for field in ["RRULE:FREQ=DAILY","ORGANIZER:mailto:host@example.test","RECURRENCE-ID:20260115T090000"] {
+        assert (try dav_editable(old.replace("CLASS:PRIVATE",field))).is_err()
+    }
+    let spoof = "BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:one\nSUMMARY:BEGIN:VALARM\nORGANIZER:mailto:h@example.test\nLOCATION:END:VALARM\nEND:VEVENT\nEND:VCALENDAR"
+    assert (try dav_editable(spoof)).is_err()
+}
+
+test "DAV derives missing end times and locks recurring instances with distinct IDs" {
+    let call = "BEGIN:VEVENT\nUID:u1\nDTSTART;TZID=America/New_York:20260115T090000\nDURATION:PT1H30M\nEND:VEVENT\n"
+    let rows = dav_events(call,"/calendar/a","e")?
+    let event = std.json.Cursor.new(rows[0])
+    assert field(sub(event,"start"),"timeZone") == "America/New_York" && field(sub(event,"end"),"dateTime") == "2026-01-15T10:30:00"
+    assert !(event.bool_or("locked",true) ?? true)
+    assert dav_seconds("PT9223372036854775807S").is_none() && dav_seconds("P100000000D").is_none()
+    let day = dav_events("BEGIN:VEVENT\nUID:holiday\nDTSTART;VALUE=DATE:20260322\nEND:VEVENT", "/a","e")?
+    assert field(sub(std.json.Cursor.new(day[0]),"end"),"date") == "2026-03-23"
+    let point = dav_events("BEGIN:VEVENT\nUID:point\nDTSTART:20260322T140000Z\nEND:VEVENT","/a","e")?
+    assert field(sub(std.json.Cursor.new(point[0]),"end"),"dateTime") == "2026-03-22T14:00:00Z"
+    let expanded = dav_events("$call${call.replace("20260115","20260122")}","/series","etag")?
+    assert expanded.len() == 2 && field(std.json.Cursor.new(expanded[0]),"id") != field(std.json.Cursor.new(expanded[1]),"id")
+    for item in expanded {
+        assert std.json.Cursor.new(item).bool_or("locked",false) ?? false
+        assert wire_decode(field(std.json.Cursor.new(item),"id"))?.starts_with("/series\n")
+    }
+}
+
+test "DAV XML and iCalendar text decode once and reject incomplete data" {
+    let original = "C:\\new\\,semi\\;end\nnext"
+    assert dav_plain(dav_escape(original)) == original
+    let body = r#"{"summary":"Hi\nBye","start":{"date":"2026-03-22"},"end":{"date":"2026-03-23"}}"#
+    let fresh = dav_ics("",std.json.Cursor.new(body),"test",10)?
+    let items = dav_events(fresh,"/event","etag")?
+    assert field(std.json.Cursor.new(items[0]),"summary") == "Hi\nBye"
+    let raw = "<d:multistatus xmlns:d=\"DAV:\"><d:response><d:propstat><d:prop><address-data>BEGIN:VCARD\nFN:Al &amp; Jo\nEMAIL;TYPE=internet:al@example.org\nEND:VCARD</address-data></d:prop></d:propstat></d:response></d:multistatus>"
+    let reply = dav_results(raw,"https://test.example","/contacts/",true)?
+    assert valid_document(reply) && reply.contains("Al &amp; Jo") == false && reply.contains("al@example.org")
+    assert (try dav_results("<multistatus><response></multistatus>","https://test.example","/calendar/",false)).is_err()
+}
+
+test "batches and server history preserve message IDs, headers and status positions" {
+    let r = gmail_batch_prefix(["a","b"],1,false)
+    let items = wire_batch(r.body)?
+    assert items.len() == 2 && items[0].full && !items[1].full && items[1].id == "b"
+    let parts = wire_multipart([WireResult { data:"{}" },WireResult { code:404 },WireResult { code:-1 }])?
+    let parsed = batch_parts(parts,3)
+    assert parsed.len() == 3 && parsed[0].status == 200 && parsed[1].status == 404 && parsed[2].status == 503
+    assert imap_received("* 1 FETCH (UID 42 INTERNALDATE \"15-Jan-2026 09:00:30 -0500\")") == (utc_stamp("2026-01-15T14:00:00Z") ?? 0)*60000 + 30000
+}

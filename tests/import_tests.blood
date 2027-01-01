@@ -1,0 +1,589 @@
+namespace boltmail
+
+priv fn starting_account() -> App needs { Platform, Network } {
+    let s = App { seconds: 12345 }
+    let root = std.json.Cursor.new(r#"{"emailAddress":"me@example.com","historyId":"100","messagesTotal":4}"#)
+    accept_profile(mut s, root, "connect")
+    move s
+}
+
+test "a rejected subrequest never blocks access to healthy messages, labels and drafts" {
+    provide { Platform, Network } {
+        let s = starting_account()
+        assert importing(s) && s.library.book.total == 4 && s.library.book.history == "100"
+        let first = s.sync.pending.remove(0)?
+        import_response(mut s, first, r#"{"labels":[{"type":"user","id":"Label_x","name":"Travel"}]}"#)
+        let drafts = s.sync.pending.remove(0)?
+        assert drafts.request.url.contains("/drafts?") && s.store.labels[0].name == "Travel"
+        import_response(mut s, drafts, r#"{"drafts":[{"id":"draft-id","message":{"id":"d1"}}],"nextPageToken":"a+/"}"#)
+        let more = s.sync.pending.remove(0)?
+        assert more.request.url.contains("pageToken=a%2B%2F")
+        import_response(mut s, more, "{}")
+        let list = s.sync.pending.remove(0)?
+        assert list.request.url.contains("includeSpamTrash=true") && !list.request.url.contains("q=")
+        import_response(mut s, list, r#"{"messages":[{"id":"a1"},{"id":"s1"},{"id":"a1"}],"nextPageToken":"more"}"#)
+        let batch = s.sync.pending.remove(0)?
+        assert batch.ids.len() == 2 && s.store.mail.is_empty() && onboarding(s)
+        let partial = multipart_message(server_message("a1", "First")).replace("--batch--",
+            "--batch\r\nContent-Type: application/http\r\n\r\nHTTP/1.1 429 Rate limit\r\n\r\n{}\r\n--batch--")
+        import_response(mut s, batch, partial)
+        assert s.library.entries.len() == 1 && s.seed.wake > s.seconds && s.rows.len() == 1 && !onboarding(s)
+        let retry = std.mem.replace(mut s.seed.held, .None) ?? return assert_failed()
+        assert retry.ids.len() == 1 && retry.ids[0] == "s1"
+        import_response(mut s, retry, multipart_message(server_message("s1", "Sent").replace("INBOX", "SENT")))
+        let second = next_seed(mut s) ?? return assert_failed()
+        assert second.request.url.ends_with("pageToken=more") && !onboarding(s)
+        import_response(mut s, second, r#"{"messages":[{"id":"z1"}]}"#)
+        let spam = next_seed(mut s) ?? return assert_failed()
+        import_response(mut s, spam, multipart_message(server_message("z1", "Spam").replace("INBOX", "SPAM")))
+        let draft = next_seed(mut s) ?? return assert_failed()
+        assert !onboarding(s) && draft.ids[0] == "d1" && s.rows.len() == 1
+        import_response(mut s, draft, multipart_message(server_message("d1", "Draft").replace("INBOX", "DRAFT")))
+        assert !onboarding(s) && s.library.book.complete && s.library.entries.len() == 4
+        assert s.rows.len() == 1 && s.counts.inbox == 1 && s.counts.spam == 1 && s.counts.drafts == 1
+        assert s.store.mail[0].id == "a1"
+        set_folder(mut s, .Drafts)
+        assert read_local_page(mut s) && s.store.mail[s.rows[0]].draft_id == "draft-id"
+        set_folder(mut s, .Sent)
+        assert read_local_page(mut s) && s.store.mail[s.rows[0]].id == "s1"
+        let id = s.store.mail[s.rows[0]].id.clone()
+        let read = Job { task: .Message, id: id.clone(), request: message_get(id, true) }
+        // This account has no vault. All headers remain available without
+        // retaining an unbounded copy of its MIME trees in RAM.
+        assert s.library.transient && !read_local_body(mut s, read)
+        for row in s.library.entries { assert row.body == 0 }
+    }
+}
+
+test "a zero-message inbox unlocks only after the final list, even if a draft was deleted mid-sync" {
+    provide { Platform, Network } {
+        let s = starting_account()
+        let labels = s.sync.pending.remove(0)?
+        import_response(mut s, labels, r#"{"labels":[]}"#)
+        let drafts = s.sync.pending.remove(0)?
+        import_response(mut s, drafts, r#"{"drafts":[{"id":"d","message":{"id":"gone"}}]}"#)
+        let list = s.sync.pending.remove(0)?
+        import_response(mut s, list, r#"{"resultSizeEstimate":0}"#)
+        let last = s.sync.pending.remove(0)?
+        assert importing(s) && last.ids[0] == "gone"
+        import_response(mut s, last, multipart_message("{}").replace("200 OK", "404 Not Found"))
+        assert !onboarding(s) && s.rows.is_empty() && s.library.book.complete
+    }
+}
+
+test "large MIME batches are split before falling back to an individual oversized header" {
+    provide { Platform, Network } {
+        let s = starting_account()
+        s.sync.pending.clear()
+        s.library.transient = false
+        s.seed.remaining = ["a","b"]
+        continue_import(mut s)
+        let two = s.sync.pending.remove(0)?
+        import_failure(mut s, two, -3)
+        let one = s.sync.pending.remove(0)?
+        assert one.ids.len() == 1
+        import_failure(mut s, one, -3)
+        let single = s.sync.pending.remove(0)?
+        assert single.request.url.contains("format=full")
+        import_failure(mut s, single, -3)
+        let header = s.sync.pending.remove(0)?
+        assert header.request.url.contains("format=metadata")
+        s.library.transient = true // Keep test writes isolated from the real account.
+        import_response(mut s, header, server_message("a", "Too large"))
+        let second = s.sync.pending.remove(0)?
+        assert second.task == .Batch && second.ids == ["b"] && onboarding(s)
+        import_response(mut s, second, multipart_message("{}").replace("200 OK", "404 Not Found"))
+        assert s.library.entries.len() == 1 && s.library.entries[0].body == 0 && !onboarding(s)
+    }
+}
+
+test "a version one checkpoint from a previous build still restores" {
+    let old = r#"{"account":"me@example.com","history":"100","page":"page2","complete":false,"count":210,"files":6,"total":28000,"version":1}"#
+    let book = std.json.decode<MailBook>(old) ?? return assert_failed()
+    assert book.count == 210 && book.page == "page2" && book.remaining.is_empty() && book.following.is_empty()
+}
+
+test "resuming mid-list uses the saved suffix, then the original continuation" {
+    provide { Platform, Network } {
+        let s = starting_account()
+        s.sync.pending.clear()
+        s.library.book.page = "p2"
+        s.library.book.following = "p3"
+        s.library.book.remaining = ["read","last"]
+        insert_ref(mut s.library, MailRef { id: "read", when: 1, flags: Flags {}, file: 1 })
+        s.library.book.files = 1
+        let saved = std.json.encode(s.library.book)
+        s.library.book = std.json.decode<MailBook>(saved) ?? return assert_failed()
+        resume_listing(mut s)
+        let tail = s.sync.pending.remove(0)?
+        assert tail.task == .Batch && tail.ids.len() == 1 && tail.ids[0] == "last"
+        import_response(mut s, tail, multipart_message(server_message("last", "Last")))
+        let next = s.sync.pending.remove(0)?
+        assert next.request.url.ends_with("pageToken=p3") && s.library.entries.len() == 2
+    }
+}
+
+test "an expired Gmail page token restarts discovery without losing the index" {
+    provide { Platform, Network } {
+        let s = starting_account()
+        s.sync.pending.clear()
+        s.library.book.page = "expired"
+        insert_ref(mut s.library, MailRef { id: "cached", when: 1, flags: Flags {}, file: 1 })
+        s.library.book.files = 1
+        resume_listing(mut s)
+        let expired = s.sync.pending.remove(0)?
+        import_failure(mut s, expired, 400)
+        let rewind = s.sync.pending.remove(0)?
+        assert !rewind.request.url.contains("pageToken=") && s.library.book.page.is_empty()
+        assert s.library.book.count == 1 && s.library.book.history == "100"
+        import_response(mut s, rewind, r#"{"messages":[{"id":"cached"},{"id":"new"}]}"#)
+        let next = s.sync.pending.remove(0)?
+        assert next.ids.len() == 1 && next.ids[0] == "new"
+    }
+}
+
+priv fn next_seed(mut s: App) -> Option<Job> {
+    for i in 0..s.sync.background.len() {
+        if seed_job(s.sync.background[i]) { return .Some(s.sync.background.remove(i) ?? return .None) }
+    }
+    .None
+}
+
+priv fn early_inbox() -> App needs { Platform, Network } {
+    let s = starting_account()
+    s.library.book.total = 28000
+    let labels = s.sync.pending.remove(0) ?? return s
+    import_response(mut s, labels, r#"{"labels":[]}"#)
+    let list = s.sync.pending.remove(0) ?? return s
+    if !list.request.url.contains("labelIds=INBOX") { return s }
+    import_response(mut s, list, r#"{"messages":[{"id":"front"}]}"#)
+    let batch = s.sync.pending.remove(0) ?? return s
+    import_response(mut s, batch, multipart_message(standalone_message("front", "First")))
+    move s
+}
+
+test "the first inbox page unlocks mail and calendar while the entire account is still syncing" {
+    provide { Platform, Network } {
+        let s = early_inbox()
+        assert importing(s) && !onboarding(s) && !s.library.book.complete && s.seed.background
+        assert s.library.book.count == 1 && s.library.book.total == 28000 && s.rows.len() == 1
+        assert s.store.mail[s.rows[0]].id == "front" && s.counts.inbox == 1
+        assert fetching(s.sync, .Calendars, "")
+        let drafts = next_seed(mut s) ?? return assert_failed()
+        assert drafts.folder == .Drafts
+        import_response(mut s, drafts, r#"{"drafts":[{"id":"saved","message":{"id":"d123"}}]}"#)
+        let list = next_seed(mut s) ?? return assert_failed()
+        assert list.request.url.contains("includeSpamTrash=true")
+        import_response(mut s, list, r#"{"messages":[{"id":"front"},{"id":"d123"}],"nextPageToken":"rest"}"#)
+        let batch = next_seed(mut s) ?? return assert_failed()
+        assert batch.ids.len() == 1 && batch.ids[0] == "d123"
+        set_folder(mut s, .Drafts)
+        assert s.rows.is_empty()
+        import_response(mut s, batch, multipart_message(server_message("d123", "Draft").replace("INBOX", "DRAFT")))
+        assert s.folder == .Drafts && s.rows.len() == 1 && s.store.mail[s.rows[0]].draft_id == "saved"
+        let last = next_seed(mut s) ?? return assert_failed()
+        s.page = .Reader
+        s.current = s.rows[0]
+        s.toast = "Archived"
+        s.toast_end = s.seconds + 2
+        import_response(mut s, last, "{}")
+        assert !importing(s) && s.library.book.complete && s.page == .Reader
+        assert s.store.mail[s.current].id == "d123" && s.toast == "Archived"
+    }
+}
+
+test "interactive requests and a composing user take priority over old mail" {
+    provide { Platform, Network } {
+        let s = early_inbox()
+        s.sync.expires = s.seconds + 720
+        s.sync.token = "session"
+        s.page = .Compose
+        s.form = Form { fields: ["friend@example.com","An idea","Unfinished writing"], dirty: true }
+        enqueue(mut s, Job { task: .Message, id: "front", request: message_get("front", true) })
+        let job = pick_request(mut s) ?? return assert_failed()
+        assert job.task == .Message && job.id == "front"
+        let drafts = next_seed(mut s) ?? return assert_failed()
+        import_response(mut s, drafts, "{}")
+        let rest = next_seed(mut s) ?? return assert_failed()
+        import_response(mut s, rest, r#"{"messages":[{"id":"last"}]}"#)
+        let batch = next_seed(mut s) ?? return assert_failed()
+        import_response(mut s, batch, multipart_message(server_message("last", "Last")))
+        assert s.library.book.complete && s.page == .Compose && s.form.dirty
+        assert s.form.fields[2] == "Unfinished writing"
+    }
+}
+
+priv fn paced_batch(count: u64) -> Job {
+    let ids: Vec<str> = []
+    for i in 0..count { ids.push("m$i") }
+    Job { task: .Batch, request: pending_batch(), id: "initial", ids }
+}
+
+test "28,000 full messages stay within a rolling Gmail budget and the first page is immediate" {
+    let s = App { seconds: 10000, welcome: .Syncing, sample: false }
+    s.library.transient = false
+    let left = 28000u64
+    while left > 0 {
+        let n = std.num.min(left, import_batch_size(s))
+        let job = paced_batch(n)
+        let due = import_due(s, job)
+        if left == 28000 { assert n == 35 && due == s.seconds }
+        else { assert n <= 9 && due >= s.seconds && due - s.seconds <= 60 }
+        s.seconds = due
+        spend_mail(mut s, job)
+        let spent = 0u64
+        for item in s.library.book.budget.recent { spent += item.units }
+        assert spent <= SYNC_ALLOWANCE && spent >= n * 60
+        s.seed.background = true
+        s.welcome = .Off
+        left -= n
+    }
+    assert s.seconds > 28000 && s.seconds < 30000
+}
+
+test "a saved rate window survives relaunch and never holds calendar or user requests" {
+    let s = App { seconds: 10000, welcome: .Syncing, sample: false }
+    s.library.transient = false
+    spend_mail(mut s, paced_batch(35))
+    s.seed.background = true
+    s.welcome = .Off
+    let next = paced_batch(9)
+    spend_mail(mut s, next)
+    let saved = std.json.encode(s.library.book)
+    s.library.book = std.json.decode<MailBook>(saved) ?? return assert_failed()
+    seed_request(mut s, next.clone())
+    s.sync.background.push(Job { task: .Calendars, request: Request { url: "cal" }, background: true })
+    let work = next_request(mut s) ?? return assert_failed()
+    assert work.task == .Calendars && s.seed.wake == 10010 && s.seed.held.is_some()
+    enqueue(mut s, Job { task: .Message, id: "123", request: message_get("123", true) })
+    let read = next_request(mut s) ?? return assert_failed()
+    assert read.task == .Message
+    s.seconds = s.seed.wake
+    assert import_due(s, next) == s.seconds
+}
+
+test "Gmail quota responses retain successful siblings and respect the longest server cooldown" {
+    provide { Platform, Network } {
+        let s = early_inbox()
+        s.sync.background.clear()
+        s.seed.remaining = ["ok", "slow", "quota"]
+        continue_import(mut s)
+        let batch = next_seed(mut s) ?? return assert_failed()
+        let quota = r#"{"error":{"errors":[{"reason":"userRateLimitExceeded"}]}}"#
+        let part = "--batch\r\nContent-Type: application/http\r\n\r\nHTTP/1.1 "
+        let errors = "${part}429 Busy\r\nretry-after: 72\r\n\r\n{}\r\n${part}403 Limit\r\nRetry-After: 47\r\n\r\n$quota\r\n--batch--"
+        let data = multipart_message(server_message("ok", "Available")).replace("--batch--", errors)
+        import_response(mut s, batch, data)
+        assert s.library.book.count == 2 && s.rows.len() == 2 && s.seed.issue.is_empty()
+        assert s.seed.wake == s.seconds + 72 && s.library.book.budget.limited_until == s.seed.wake
+        s.seconds += 71
+        wake_import(mut s)
+        assert next_seed(mut s).is_none()
+        s.seconds += 1
+        wake_import(mut s)
+        let retry = next_request(mut s) ?? return assert_failed()
+        assert retry.ids == ["slow", "quota"]
+        assert gmail_status(403, quota) == 429
+        assert gmail_status(403, r#"{"error":{"errors":[{"reason":"forbidden"}]}}"#) == 403
+        assert gmail_status(403, r#"{"error":{"message":"userRateLimitExceeded"}}"#) == 403
+    }
+}
+
+test "outer Retry-After delays import while genuine permission errors surface immediately" {
+    provide { Platform, Network, std.sys.Host } {
+        let s = early_inbox()
+        let draft = next_seed(mut s) ?? return assert_failed()
+        finish_request(mut s, draft.clone(), Reply { status: 503, retry_after: 81, data: "" })
+        assert s.seed.wake == s.seconds + 81 && s.seed.issue.is_empty() && local_mail(s)
+        s.seconds += 81
+        wake_import(mut s)
+        let retry = next_seed(mut s) ?? return assert_failed()
+        finish_request(mut s, retry, Reply { status: 403, data: "{}" })
+        assert s.seed.wake == 0 && !s.seed.issue.is_empty() && s.rows.len() == 1
+    }
+}
+
+test "a saved account reconnects quietly after repeated outages without dropping its cached inbox" {
+    provide { Platform, Network } {
+        let s = early_inbox()
+        s.sync.refresh = "fake"
+        for _ in 0..10 {
+            auth_failure(mut s, -1)
+            assert s.sync.paused && s.seed.issue.is_empty() && s.seed.wake > s.seconds
+            assert !onboarding(s) && local_mail(s) && s.rows.len() == 1
+            s.seconds = s.seed.wake
+            wake_import(mut s)
+            assert !s.sync.paused
+            let job = next_request(mut s) ?? return assert_failed()
+            assert job.task == .Profile && job.id == "resume"
+        }
+        auth_failure(mut s, 401)
+        assert s.sync.paused && s.seed.reconnect && !s.seed.issue.is_empty()
+    }
+}
+
+test "an embedded 401 refreshes credentials once and retries only outstanding mail" {
+    provide { Platform, Network } {
+        let s = early_inbox()
+        s.sync.refresh = "refresh"
+        s.sync.token = "old"
+        s.sync.background.clear()
+        s.seed.remaining = ["denied"]
+        continue_import(mut s)
+        let job = next_seed(mut s) ?? return assert_failed()
+        let error = multipart_message("{}").replace("200 OK", "401 Expired")
+        import_response(mut s, job, error)
+        assert s.sync.token.is_empty() && s.seed.issue.is_empty()
+        let retry = next_seed(mut s) ?? return assert_failed()
+        assert retry.retry && retry.ids == ["denied"]
+        import_response(mut s, retry, error)
+        assert s.seed.reconnect && !s.seed.issue.is_empty() && s.rows.len() == 1
+    }
+}
+
+test "incremental import ordering and counts agree with a new folder scan" {
+    let s = App { sample: false }
+    s.seed.background = true
+    let folders: Vec<Folder> = [.Inbox, .Starred, .Spam, .Drafts, .Important, .Sent, .Trash, .Archive, .Labelled]
+    for folder in folders {
+        s.folder = folder
+        s.library = Library {}
+        s.counts = MailCounts {}
+        s.label_view = "custom"
+        for batch in 0..8 {
+            let from = s.library.entries.len()
+            for k in 0..9 {
+                let i = k + batch * 9
+                let flags = Flags { inbox: i % 3 != 1, starred: i % 4 == 0, unread: i % 2 == 0, important: i % 5 == 0,
+                    sent: i % 7 == 0, draft: i % 8 == 0, trash: i % 9 == 0, spam: i % 11 == 0, scheduled: i % 13 == 0 }
+                let labels: Vec<str> = if i % 3 == 0 { ["custom"] } else { [] }
+                insert_ref(mut s.library, MailRef { id: "m$i", when: (i * 3 % 17).to_i64(), flags, labels })
+            }
+            assert extend_folder(mut s, from)
+            assert s.library.order == sorted_mail(s, folder)
+            let expected = catalog_counts(s)
+            assert s.counts.inbox == expected.inbox && s.counts.spam == expected.spam &&
+                s.counts.scheduled == expected.scheduled && s.counts.drafts == expected.drafts
+        }
+    }
+}
+
+test "expired history during import restarts discovery without replacing the open reader" {
+    provide { Platform, Network } {
+        let s = early_inbox()
+        s.page = .Reader
+        s.current = s.rows[0]
+        s.library.book.page = "old"
+        s.library.book.remaining = ["other"]
+        reset_history(mut s)
+        let resync = s.sync.pending.remove(0)?
+        assert resync.id == "resync"
+        accept_profile(mut s, std.json.Cursor.new(r#"{"emailAddress":"me@example.com","historyId":"888","messagesTotal":28001}"#), resync.id)
+        assert s.library.book.count == 1 && s.page == .Reader && s.store.mail[s.current].id == "front"
+        assert s.store.history == "888" && s.library.book.remaining.is_empty() && s.library.book.page.is_empty()
+        assert s.library.book.total == 28001 && s.seed.background
+        let labels = next_seed(mut s) ?? return assert_failed()
+        import_response(mut s, labels, r#"{"labels":[]}"#)
+        let drafts = next_seed(mut s) ?? return assert_failed()
+        import_response(mut s, drafts, "{}")
+        let page = next_seed(mut s) ?? return assert_failed()
+        import_response(mut s, page, r#"{"messages":[{"id":"other"},{"id":"front"}]}"#)
+        let missing = next_seed(mut s) ?? return assert_failed()
+        assert missing.ids == ["other"]
+    }
+}
+
+test "a large account indexes three times the messages on the same budget" {
+    let s = App { seconds: 10000, sample: false, welcome: .Syncing }
+    s.library.book.total = 27922
+    let first = paced_batch(35)
+    first.query = "recent"
+    assert batch_body_count(s, first) == 5 && gmail_cost(s, first) == 900
+    spend_mail(mut s, first)
+    s.seed.background = true
+    s.welcome = .Off
+    let left = s.library.book.total - 35
+    while left > 0 {
+        let n = std.num.min(left, import_batch_size(s))
+        let batch = paced_batch(n)
+        batch.query = "header"
+        assert !batch_bodies(s, batch) && gmail_cost(s, batch) == 20 * n
+        s.seconds = import_due(s, batch)
+        spend_mail(mut s, batch)
+        let spent = 0u64
+        for item in s.library.book.budget.recent { spent += item.units }
+        assert spent <= SYNC_ALLOWANCE
+        left -= n
+    }
+    assert s.seconds - 10000 < 6400 && s.seconds - 10000 > 6100
+}
+
+test "three sibling headers use one thread lookup and omitted siblings stay in the queue" {
+    provide { Platform, Network } {
+        let s = early_inbox()
+        s.sync.background.clear()
+        import_list(mut s, false, "")
+        let page = next_seed(mut s) ?? return assert_failed()
+        assert page.request.url.contains("threadId")
+        import_response(mut s, page, r#"{"messages":[{"id":"a1","threadId":"a"},{"id":"a2","threadId":"a"},{"id":"a3","threadId":"a"},{"id":"b1","threadId":"b"}]}"#)
+        let job = next_seed(mut s) ?? return assert_failed()
+        assert thread_index_job(job) && job.ids == ["a"] && gmail_cost(s, job) == 40
+        let request = gmail_batch(job.ids, false, true)
+        assert request.body.contains("/threads/a?format=metadata")
+        let one = server_message("a1", "One")
+        let two = server_message("a2", "Two")
+        let alien = server_message("ignored", "Unexpected sibling")
+        let result = "{\"id\":\"a\",\"messages\":[$one,$two,$alien]}"
+        import_response(mut s, job, multipart_message(result))
+        let normal = next_seed(mut s) ?? return assert_failed()
+        assert normal.ids == ["a3", "b1"] && normal.query == "header"
+        assert s.library.book.count == 3 && !s.library.lookup.contains("ignored") && s.rows.len() == 2 && s.counts.inbox == 3
+    }
+}
+
+test "background copies only fetch uncached bodies after foreground work and never when disabled" {
+    provide { Platform } {
+        let s = App { sample: false, seconds: 11000 }
+        s.sync.verified = true
+        s.sync.expires = 12000
+        s.sync.token = "session"
+        s.library.book = MailBook { complete: true, offline: 1 }
+        insert_ref(mut s.library, MailRef { id: "saved", when: 1, body: 1, flags: Flags {} })
+        insert_ref(mut s.library, MailRef { id: "deleted", when: 1, removed: true, flags: Flags {} })
+        insert_ref(mut s.library, MailRef { id: "needed", when: 1, flags: Flags {} })
+        enqueue(mut s, Job { task: .Message, id: "user", request: message_get("user", true) })
+        let read = pick_request(mut s) ?? return assert_failed()
+        assert read.id == "user"
+        let warm = pick_request(mut s) ?? return assert_failed()
+        assert offline_job(warm) && warm.ids == ["needed"] && batch_bodies(s, warm)
+        offline_failure(mut s, warm, 429)
+        assert offline_request(mut s).is_none() && s.sync.offline_at > s.seconds
+        s.seconds += 61
+        // A token refresh may have left an offline job in the network queue.
+        s.sync.pending.push(move warm)
+        s.prefs.keep_cache = false
+        assert pick_request(mut s).is_none() && s.sync.pending.is_empty()
+        s.prefs.keep_cache = true
+        s.library.entries[2].body = 10
+        assert offline_request(mut s).is_none() && s.library.book.offline == 0
+    }
+}
+
+test "the first large batch is mixed, ordered and accepts a MIME preamble" {
+    let request = gmail_batch_prefix(["a","b","c"], 1, false)
+    assert request.body.contains("/messages/a?format=full HTTP/1.1")
+    assert request.body.contains("/messages/b?format=metadata&") && request.body.contains("&prettyPrint=false HTTP/1.1")
+    assert request.body.contains("/messages/c?format=metadata&")
+    let data = "MIME response\r\n\r\n"
+    data.push(multipart_message(server_message("a", "Message")))
+    let parts = batch_parts(data, 1)
+    assert parts.len() == 1 && parts[0].status == 200
+    assert data[parts[0].start..parts[0].end] == server_message("a", "Message")
+}
+
+test "large or malformed batches shrink without losing IDs, then recover in batches" {
+    provide { Platform, Network } {
+        let s = early_inbox()
+        s.sync.background.clear()
+        s.seed.remaining = ["a","b","c","d","e","f","g","h"]
+        continue_import(mut s)
+        let all = next_seed(mut s) ?? return assert_failed()
+        assert all.ids.len() == 8
+        import_failure(mut s, all, 413)
+        let half = next_seed(mut s) ?? return assert_failed()
+        assert half.ids == ["a","b","c","d"]
+        import_response(mut s, half, "broken multipart")
+        let pair = next_seed(mut s) ?? return assert_failed()
+        assert pair.ids == ["a","b"]
+        import_failure(mut s, pair, 400)
+        let one = next_seed(mut s) ?? return assert_failed()
+        assert one.ids == ["a"]
+        import_failure(mut s, one, -3)
+        let direct = next_seed(mut s) ?? return assert_failed()
+        assert direct.task == .Metadata && direct.aux == "a"
+        import_response(mut s, direct, server_message("a", "Readable"))
+        let growing = next_seed(mut s) ?? return assert_failed()
+        assert growing.ids == ["b","c"] && !s.seed.individual
+        let first = multipart_message(server_message("b", "B"))
+        let second = multipart_message(server_message("c", "C"))
+        import_response(mut s, growing, first.replace("--batch--", second))
+        let more = next_seed(mut s) ?? return assert_failed()
+        assert more.ids == ["d","e","f","g"] && s.library.book.count == 4
+    }
+}
+
+test "a completed index survives expired history and forgets absent IDs only after the final page" {
+    provide { Platform, Network } {
+        let s = early_inbox()
+        s.seed = InitialSync {}
+        s.library.book.complete = true
+        s.library.book.bulk_folder = 0
+        s.sync.imap = true
+        s.sync.background.clear()
+        s.sync.pending.clear()
+        reset_history(mut s)
+        let resync = s.sync.pending.remove(0)?
+        accept_profile(mut s, std.json.Cursor.new(r#"{"emailAddress":"me@example.com","historyId":"888","messagesTotal":600}"#), resync.id)
+        assert !onboarding(s) && s.seed.background && s.library.book.checking == 1
+        assert s.library.book.bulk_folder == 3 && !s.library.entries[0].removed
+        let labels = next_seed(mut s) ?? return assert_failed()
+        import_response(mut s, labels, r#"{"labels":[]}"#)
+        let drafts = next_seed(mut s) ?? return assert_failed()
+        import_response(mut s, drafts, "{}")
+        let page = next_seed(mut s) ?? return assert_failed()
+        import_response(mut s, page, r#"{"messages":[{"id":"newmail"}],"nextPageToken":"next"}"#)
+        let gap = next_seed(mut s) ?? return assert_failed()
+        assert gap.ids == ["newmail"]
+        import_response(mut s, gap, multipart_message(server_message("newmail", "Welcome")))
+        let next = next_seed(mut s) ?? return assert_failed()
+        assert next.request.url.ends_with("pageToken=next")
+        assert !s.library.entries[0].removed && s.library.book.checking == 1
+        import_response(mut s, next, "{}")
+        assert !s.library.entries[0].removed && s.seed.wake > s.seconds
+        let retry = std.mem.replace(mut s.seed.held, .None) ?? return assert_failed()
+        import_response(mut s, retry, r#"{"resultSizeEstimate":0}"#)
+        assert s.library.book.complete && s.library.book.seen.is_empty() && s.library.book.checking == 0
+        assert s.library.entries[0].removed && !s.library.entries[1].removed && s.rows.len() == 1
+        assert s.store.mail[s.rows[0]].id == "newmail"
+    }
+}
+
+test "reconciliation survives a manifest round trip across byte boundaries" {
+    let lib = Library {}
+    for i in 0..18 { insert_ref(mut lib, MailRef { id: "m$i", when: 10, flags: Flags {} }) }
+    lib.book.checking = 18
+    lib.book.seen = Vec.filled(3, 0)
+    for id in ["m0", "m7", "m8", "m9", "m17", "m7", "unseen"] { mark_listed(mut lib, id) }
+    let book = std.json.decode<MailBook>(std.json.encode(lib.book))?
+    assert book.seen.len() == 3 && book.seen[0] == 129 && book.seen[1] == 3 && book.seen[2] == 2
+}
+
+test "a manual rebuild validates the account and retires only the previous index work" {
+    provide { Platform, Network } {
+        let s = early_inbox()
+        s.prefs.signature = "Stay well"
+        s.queue.push(Queued { id: "local-1", when: s.seconds + 500, draft: Draft {} })
+        s.sync.pending.clear()
+        reindex_action(mut s, .ConfirmReindex)
+        assert s.sync.pending.is_empty()
+        reindex_action(mut s, .Reindex)
+        assert s.popup == .Reindex && s.library.entries.len() == 1
+        reindex_action(mut s, .ConfirmReindex)
+        assert s.popup == .None && fetching(s.sync, .Profile, "rebuild")
+        reindex_action(mut s, .Reindex)
+        assert s.popup == .None && s.sync.pending.len() == 1
+        let check = s.sync.pending.remove(0)?
+        accept_profile(mut s, std.json.Cursor.new(r#"{"emailAddress":"wrong@example.com","historyId":"444"}"#), check.id)
+        accept_profile(mut s, std.json.Cursor.new(r#"{"emailAddress":"me@example.com"}"#), check.id)
+        assert s.library.entries.len() == 1 && s.sync.verified && !s.sync.paused
+        s.sync.history_work = 2
+        s.sync.history_next = "old-next"
+        s.sync.background.push(Job { task: .Batch, request: pending_batch(), id: "history" })
+        s.sync.pending.push(Job { task: .Modify, id: "msg01", request: Request { url: "modify" } })
+        accept_profile(mut s, std.json.Cursor.new(r#"{"emailAddress":"me@example.com","historyId":"555","messagesTotal":12345}"#), check.id)
+        assert s.welcome == .Syncing && s.library.entries.is_empty() && s.library.book.total == 12345
+        assert s.sync.history_work == 0 && s.sync.history_next.is_empty() && s.store.history == "555"
+        assert !fetching(s.sync, .Batch, "history") && fetching(s.sync, .Labels, "initial") && fetching(s.sync, .Modify, "msg01")
+        assert s.queue[0].id == "local-1" && s.prefs.signature == "Stay well"
+    }
+}

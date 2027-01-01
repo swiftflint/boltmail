@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <title>Boltmail</title>
+  <defs>
+    <linearGradient id="tile" x1="0" y1="0" x2=".55" y2="1">
+      <stop stop-color="#4b86ff"/>
+      <stop offset=".5" stop-color="#1f5fe0"/>
+      <stop offset="1" stop-color="#12348f"/>
+    </linearGradient>
+    <linearGradient id="paper" x2="0" y2="1">
+      <stop stop-color="#ffffff"/>
+      <stop offset="1" stop-color="#dfe8fb"/>
+    </linearGradient>
+  </defs>
+  <rect x="84" y="84" width="856" height="856" rx="212" fill="url(#tile)"/>
+  <rect x="90" y="90" width="844" height="844" rx="206" fill="none" stroke="#fff" stroke-opacity=".2" stroke-width="10"/>
+  <!-- The letter. Its flap is cut by the bolt, so both read at 16 px. -->
+  <rect x="212" y="306" width="600" height="424" rx="72" fill="url(#paper)"/>
+  <path d="M238 352 466 540Q512 578 558 540L786 352" fill="none" stroke="#9db7ee" stroke-width="40" stroke-linecap="round"/>
+  <path d="M590 212 372 548H500L434 826 660 470H530Z" fill="#1d50c4" stroke="#1d50c4" stroke-width="64" stroke-linejoin="round"/>
+  <path d="M590 212 372 548H500L434 826 660 470H530Z" fill="#ffc531" stroke="#ffc531" stroke-width="14" stroke-linejoin="round"/>
+</svg>

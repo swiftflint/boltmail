@@ -1,0 +1,83 @@
+namespace boltmail
+
+// A small, offline menu of current general-purpose text models. The
+// connection test checks the particular key's entitlement before switching.
+priv const API_PROVIDERS: [Engine; 3] = [.OpenAI, .Gemini, .Anthropic]
+priv const MODEL_COUNT: u64 = 4
+
+priv fn model_id(source: Engine, index: u64) -> str {
+    if index >= MODEL_COUNT { return "" }
+    match source {
+        .OpenAI => ["gpt-6-luna", "gpt-6.1-terra", "gpt-6.2-sol", "gpt-6.3-astra"][index].clone(),
+        .Gemini => ["gemini-helium", "gemini-4-hydrogen", "gemini-4-neon", "gemini-4-carbon"][index].clone(),
+        .Anthropic => ["claude-haiku-5-5", "claude-sonnet-5-6", "claude-opus-5-6", "claude-fable-5-2"][index].clone(),
+        _ => ""
+    }
+}
+
+priv fn model_index(source: Engine, value: str) -> u64 {
+    for i in 0..MODEL_COUNT { if model_id(source, i) == value { return i } }
+    MODEL_COUNT
+}
+
+priv fn model_name(value: str) -> str {
+    match value {
+        "gpt-6-luna" => "GPT-6 Luna", "gpt-6.1-terra" => "GPT-6.1 Terra",
+        "gpt-6.2-sol" => "GPT-6.2 Sol", "gpt-6.3-astra" => "GPT-6.3 Astra",
+        "gemini-helium" => "Gemini Helium", "gemini-4-hydrogen" => "Gemini Hydrogen",
+        "gemini-4-neon" => "Gemini Neon", "gemini-4-carbon" => "Gemini Carbon",
+        "claude-haiku-5-5" => "Claude Haiku 5.5", "claude-sonnet-5-6" => "Claude Sonnet 5.6",
+        "claude-opus-5-6" => "Claude Opus 5.6", "claude-fable-5-2" => "Claude Fable 5.2",
+        _ => "Previous model"
+    }
+}
+
+priv fn model_description(index: u64) -> str {
+    match index { 0 => "Fastest", 1 => "Everyday", 2 => "Detailed", _ => "Complex mail" }
+}
+
+priv fn provider_model(engine: Engine) -> str { model_id(engine, 0) }
+
+priv fn saved_model(ai: Intelligence, source: Engine) -> str {
+    match source {
+        .OpenAI => ai.settings.openai.model.clone(), .Gemini => ai.settings.gemini.model.clone(),
+        .Anthropic => ai.settings.anthropic.model.clone(), _ => ""
+    }
+}
+
+priv fn new_key_form(ai: Intelligence, source: Engine) -> Form {
+    let model = saved_model(ai, source)
+    if model_index(source, model) >= MODEL_COUNT { model = provider_model(source) }
+    let key = match source {
+        .OpenAI => ai.settings.openai.key.clone(), .Gemini => ai.settings.gemini.key.clone(),
+        .Anthropic => ai.settings.anthropic.key.clone(), _ => ""
+    }
+    let form = Form { fields: [key, model] }
+    focus_field(mut form, 0, true)
+    form
+}
+
+priv fn toggle_model_list(mut ai: Intelligence) {
+    if ai.testing || ai.removing || ai.entry.fields.len() != 2 { return }
+    ai.reveal_until = 0
+    ai.choosing = !ai.choosing
+    focus_field(mut ai.entry, 1, false)
+    ai.option = model_index(ai.selected, ai.entry.fields[1]) % MODEL_COUNT
+}
+
+priv fn choose_model(mut ai: Intelligence, index: u64) {
+    if !ai.choosing || ai.testing || index >= MODEL_COUNT || ai.entry.fields.len() != 2 { return }
+    ai.entry.fields[1] = model_id(ai.selected, index)
+    ai.choosing = false
+    ai.option = index
+    focus_field(mut ai.entry, 1, false)
+}
+
+priv fn model_keys(mut ai: Intelligence, key: i64) -> Action {
+    if key == 27 || key == 9 { return .ChooseModel }
+    if key == 13 || key == 32 { return .SelectModel(ai.option) }
+    if key == DOWN || key == UP { ai.option = (ai.option + if key == DOWN { 1u64 } else { MODEL_COUNT - 1 }) % MODEL_COUNT }
+    if key == HOME { ai.option = 0 }
+    if key == END { ai.option = MODEL_COUNT - 1 }
+    .None
+}

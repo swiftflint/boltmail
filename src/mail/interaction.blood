@@ -1,0 +1,284 @@
+namespace boltmail
+
+priv fn mail_selected(s: App) -> Option<u64> {
+    if s.page == .Reader && s.current < s.store.mail.len() { return .Some(s.current) }
+    if s.page == .Mail && s.selected < s.rows.len() { return .Some(s.rows[s.selected]) }
+    .None
+}
+
+priv fn toggle_search(mut s: App, open: bool) {
+    if s.page != .Mail { set_folder(mut s, .Inbox) } else { reset_pages(mut s) }
+    dismiss(mut s)
+    s.searching = open
+    s.search = Form { fields: [""] }
+    s.query = ""
+    s.unread = false
+    if s.insights.len() != s.store.mail.len() { rebuild_mail(mut s) }
+    else { filter_mail(mut s) }
+}
+
+priv fn toggle_history(mut s: App) {
+    if s.page != .Reader || !folded_reply(s.reader.reply) { return }
+    if thread_mode(s) && s.conversation.flow.pin.is_empty() {
+        sync_sections(mut s.conversation)
+        let i = s.conversation.current
+        pin_section(mut s, i)
+        // Keep the disclosure in place when opening quotes near the foot
+        // of a long email, even when its sender is already above the view.
+        if s.conversation.flow.pin_y < 0 { s.conversation.flow.folding = "" }
+    }
+    s.reader.reply.open = !s.reader.reply.open
+    s.reader.simplified = true
+    s.reader.layout.width = 0
+    s.reader.layout.reflow = true
+    s.form.anchor = 0
+    s.form.pos = 0
+    s.selecting = false
+}
+
+priv fn mail_action(mut s: App, action: Action, input: Input) needs { Window, Platform, std.sys.Fs } {
+    if thread_mode(s) && !selected_open(s.conversation) &&
+        (action is .ShowDetails | .ShowFiles | .ShowHistory | .ToggleLayout | .ShowImages) { focus_part(mut s) }
+    match action {
+        .Open(i) => {
+            if i >= s.store.mail.len() { return }
+            if input.kind == RIGHT_CLICK { show_actions(mut s, i, input) }
+            else if s.page == .Mail && (!s.picks.ids.is_empty() || input.kind != KEY && input.mods & (CTRL | SHIFT) != 0) {
+                pick_mail(mut s, i, input.mods & SHIFT != 0)
+            }
+            else if s.store.mail[i].flags.draft { s.current = i; write_message(mut s, .EditDraft) }
+            else { read_message(mut s, i) }
+        },
+        .OpenThread(i) => {
+            if s.page != .Mail || i >= s.store.mail.len() || !s.rows.contains(i) { return }
+            if !s.picks.ids.is_empty() || input.mods & (CTRL | SHIFT) != 0 { pick_mail(mut s, i, input.mods & SHIFT != 0); return }
+            read_message(mut s, i)
+        },
+        .More(i) => show_actions(mut s, i, input),
+        .DraftDelete | .DeleteDraft(_) => {
+            let i = if action is .DeleteDraft(row) { row } else { s.current }
+            if i >= s.store.mail.len() || !s.store.mail[i].flags.draft { return }
+            let id = s.store.mail[i].id.clone()
+            if !id.is_empty() { start_cleanup(mut s, .Drafts, id) }
+        },
+        .EmptyFolder => if s.page == .Mail && !s.searching && !s.unread { start_cleanup(mut s, s.folder, "") },
+        .Conversation => toggle_parts(mut s),
+        .IndexPage(newer) => if thread_mode(s) { index_turn(mut s.conversation, newer) },
+        .PeekPart(i) => choose_part(mut s, i, false),
+        .SelectPart(i) => choose_part(mut s, i, true),
+        .FoldPart(i) => fold_section(mut s, i),
+        .RevealParts(i) => reveal_sections(mut s, i),
+        .PartStatus(i) => section_action(mut s, i, .SentStatus),
+        .ReplyPart(i) => section_action(mut s, i, .Reply),
+        .PartHistory(i) => section_action(mut s, i, .ShowHistory),
+        .PartDetails(i) => section_action(mut s, i, .ShowDetails),
+        .Part(i) => choose_part(mut s, i, false),
+        .CopyBlock(i) => code_action(mut s, i, true),
+        .FoldBlock(i) => code_action(mut s, i, false),
+        .ShowHighlights => if brief_visible(s) { s.reader.collapsed = !s.reader.collapsed },
+        .CopyHighlights => copy_highlights(mut s),
+        .ShowFiles => { s.reader.hide_files = !s.reader.hide_files; if !thread_mode(s) { focus_part(mut s) } },
+        .ShowHistory => toggle_history(mut s),
+        .ShowDetails => { s.reader.details = !s.reader.details; if !thread_mode(s) { focus_part(mut s) } },
+        .Change(op) => { let i = s.current; apply_change(mut s, i, op, true) },
+        .QuickStar(i) => {
+            if i >= s.store.mail.len() { return }
+            let change = star_op(s.store.mail[i])
+            apply_change(mut s, i, change, true)
+        },
+        .Undo => { if s.time_undo.id.is_empty() { undo_change(mut s) } else { undo_time(mut s) } },
+        .Reply | .Forward | .ReplyAll => {
+            if thread_mode(s) && !s.conversation.pending.is_empty() {
+                s.conversation.flow.target = s.conversation.pending.clone()
+                s.conversation.flow.follow = action
+            } else if thread_mode(s) && !s.store.mail[s.current].loaded {
+                section_action(mut s, s.conversation.current, action)
+            } else { write_message(mut s, action) }
+        },
+        .New | .EditDraft => write_message(mut s, action),
+        .SlotPicker => pick_availability(mut s, input),
+        .InsertTime(at) => insert_availability(mut s, at),
+        .Recipient(i) => pick_contact(mut s, i),
+        .RecipientPage(i) => {
+            if offer_contacts(s) { highlight_address(mut s, i) }
+        },
+        .WriteBody => write_body(mut s),
+        .ContinueThread(i) => continue_thread(mut s, i),
+        .RemoveRecipient(field, i) => remove_recipient(mut s, field, i),
+        .ExpandComposer => {
+            if s.sheet.open { expand_sheet(mut s); return }
+            if s.tab < s.tabs.len() { s.tabs[s.tab].expanded = !s.tabs[s.tab].expanded; s.aid.selecting = false }
+        },
+        .GuestFields | .BlindCopy => {
+            s.cc_open = true
+            focus_field(mut s.form, if action == .BlindCopy { 2 } else { 1 }, false)
+        },
+        .SaveDraft => save_draft(mut s),
+        .Send => queue_message(mut s, false),
+        .Schedule => schedule_form(mut s),
+        .SendPreset(time) => {
+            if s.popup == .Schedule {
+                s.schedule = Form { fields: [iso(day_of(time)), clock_text(time)] }
+                focus_field(mut s.schedule, 1, true)
+                s.error = ""
+            }
+        },
+        .SetSchedule => queue_message(mut s, true),
+        .Unqueue(i) => cancel_queued(mut s, i),
+        .CancelSend => { if queue_index(s.queue, s.undo_send) is .Some(i) { cancel_queued(mut s, i) } },
+        .Attach => attach_file(mut s),
+        .Detach(i) => {
+            let _ = s.draft.attachments.remove(i) ?? return
+            s.form.dirty = true
+            s.recovery_due = s.seconds + 2
+        },
+        .Download(i) => { if s.popup == .Preview { dismiss(mut s) }; download_file(mut s, i) },
+        .PreviewFile(i) => show_file(mut s, i),
+        .ToggleLayout => {
+            if s.page == .Reader && s.current < s.store.mail.len() && !s.store.mail[s.current].paper.is_empty() {
+                s.reader.simplified = !s.reader.simplified
+                s.reader.layout = ReadingLayout {}
+                focus_part(mut s)
+            }
+        },
+        .ShowImages => {
+            if s.page == .Reader && !s.sample { s.popup = .ConfirmImages }
+        },
+        .LoadImages => {
+            if s.popup == .ConfirmImages && s.page == .Reader && !s.sample {
+                s.reader.remote = true
+                s.reader.layout.reflow = true
+                dismiss(mut s)
+            }
+        },
+        .Link(i) => {
+            if s.page == .Compose {
+                // A restored draft can reference a different message from
+                // the one last selected in the inbox.
+                let at = active_context(s) ?? return
+                let original = s.store.mail[at]
+                if beside_thread(s) && s.aid.ref_id == original.id && i < original.links.len() {
+                    set_link(mut s, original.links[i])
+                }
+                return
+            }
+            if s.current >= s.store.mail.len() || i >= s.store.mail[s.current].links.len() { return }
+            let url = s.store.mail[s.current].links[i].clone()
+            if url.starts_with(MEET_SITE) && !s.reader.meet.is_empty() && canonical_meet(url) == s.reader.meet {
+                join_room(mut s, url)
+            } else { set_link(mut s, url) }
+        },
+        .WebMail => {
+            if external_client(s.sync.client) { return }
+            if s.current >= s.store.mail.len() { return }
+            let m = s.store.mail[s.current]
+            let url = "https://mail.google.com/mail/u/?authuser=${encode(s.store.account)}#all/${encode(m.id)}"
+            set_link(mut s, url)
+        },
+        .External => open_external(mut s),
+        .Search => { let open = !s.searching || s.page != .Mail; toggle_search(mut s, open) },
+        .Clear => toggle_search(mut s, false),
+        .ToggleUnread => { s.unread = !s.unread; reset_pages(mut s); filter_mail(mut s) },
+        .Focus(focus) => {
+            set_folder(mut s, .Inbox)
+            s.focus = focus
+            filter_mail(mut s)
+        },
+        .Move => { s.popup = .Move; s.menu_choice = -1 },
+        .Tags => {
+            s.tags = TagPicker {}
+            if input.kind == CLICK { s.menu_x = input.x; s.menu_y = input.y + 12 }
+            s.popup = .ManageTags
+            s.menu_choice = -1
+        },
+        .PickLabel(i) => open_label(mut s, i),
+        .ToggleTag(i) => toggle_tag(mut s, i),
+        .CreateTag => create_tag(mut s),
+        .Tone(i) => { if s.popup == .LabelEditor && i <= LABEL_NAMES.len() { s.tags.tone = if s.tags.tone == i { 0u64 } else { i } } },
+        .NewLabel | .RenameLabel => label_editor(mut s, action == .NewLabel),
+        .DeleteLabel => { s.label_edit = s.label_view.clone(); s.popup = .DeleteLabel },
+        .RemoveLabel | .SaveLabel => write_label(mut s, action == .RemoveLabel),
+        .Label(i) => apply_label(mut s, i),
+        .Mute | .Prioritize => {
+            if s.current >= s.store.mail.len() { return }
+            let address = s.store.mail[s.current].address.clone()
+            let mode = if action == .Prioritize { "priority" } else { "quiet" }
+            let reset = sender_mode(s.prefs.rules, address) == mode
+            reset_categories(mut s)
+            set_mode(mut s.prefs.rules, address, if reset { "" } else { mode })
+            dismiss(mut s)
+            notice(mut s, if reset { "Sender preference cleared" } else if action == .Prioritize { "Sender prioritized" } else { "Muted sender" })
+            rebuild_mail(mut s)
+            note_change(mut s)
+        },
+        _ => {}
+    }
+}
+
+priv fn show_actions(mut s: App, index: u64, input: Input) {
+    if index >= s.store.mail.len() { return }
+    s.current = index
+    s.popup = .Actions
+    s.menu_choice = -1
+    s.menu_x = input.x
+    s.menu_y = input.y
+}
+
+priv fn select_mail(mut s: App, direction: i64) {
+    if s.rows.is_empty() { return }
+    let h = inbox_row_height(s)
+    let selected = if s.menu_choice == -2 { s.selected.to_i64() + direction } else { s.selected.to_i64() }
+    s.selected = std.num.clamp(selected, 0, s.rows.len().to_i64() - 1).to_u64()
+    s.menu_choice = -2
+    let top = inbox_top(s)
+    let y = row_position(s, s.selected, h)
+    let view = inbox_bottom(s) - top - 3
+    let inset = list_inset(s)
+    if y < s.list_scroll + inset { s.list_scroll = std.num.max(0, y - std.num.max(38, inset)) }
+    if y + h > s.list_scroll + view { s.list_scroll = y + h - view }
+}
+
+priv fn message_shortcut(mut s: App, id: str) -> Action {
+    let many = s.page == .Mail && !s.picks.ids.is_empty()
+    let down = id == "next" || id == "row-down" || id == "range-down" || id == "range-j"
+    let range = id == "range-down" || id == "range-up" || id == "range-j" || id == "range-k"
+    if range || down || id == "row-up" || id == "previous" {
+        if s.page == .Reader {
+            if down && s.selected + 1 < s.rows.len() { return .Open(s.rows[s.selected + 1]) }
+            if !down && s.selected > 0 && s.selected < s.rows.len() { return .Open(s.rows[s.selected - 1]) }
+            return .None
+        }
+        if range && !many && s.selected < s.rows.len() { pick_mail(mut s, s.rows[s.selected], false) }
+        if many || range { s.menu_choice = -2 }
+        select_mail(mut s, if down { 1 } else { -1 })
+        if range && s.selected < s.rows.len() { pick_mail(mut s, s.rows[s.selected], true) }
+        return .None
+    }
+    if id == "original-mail" && thread_mode(s) { return .FoldPart(s.conversation.current) }
+    if id == "earlier" && s.conversation.current > 0 { return .Part(s.conversation.current - 1) }
+    if id == "later" && s.conversation.current + 1 < s.conversation.parts.len() { return .Part(s.conversation.current + 1) }
+    if many { return selection_shortcut(s, id) }
+    let i = mail_selected(s) ?? return .None
+    if i >= s.store.mail.len() { return .None }
+    s.current = i
+    let m = s.store.mail[i]
+    if id == "open" { return .Open(i) }
+    if id == "pick" || id == "select-alt" { return .PickMail(i) }
+    if id == "more" { return .More(i) }
+    if id == "web" && !s.sample { return .WebMail }
+    if id == "edit-draft" && m.flags.draft { return .EditDraft }
+    if m.flags.scheduled || m.flags.draft { return .None }
+    match id {
+        "reply" => .Reply, "reply-all" => .ReplyAll, "forward" => .Forward,
+        "star" => .QuickStar(i), "read" => .Change(unread_op(m)),
+        "archive" => if m.flags.inbox { .Change(.Archive) } else { .Change(if m.flags.trash { .Restore } else { .Inbox }) },
+        "trash" | "trash-alt" if !m.flags.trash => .Change(.Trash),
+        "tag" if !m.flags.trash && !m.flags.spam => .Tags,
+        "move" if !m.flags.trash => .Move, "snooze" if m.flags.inbox => .Snooze,
+        "event-mail" if !m.flags.trash => .FromMail,
+        "spam" if !m.flags.sent && !m.flags.trash => .Change(if m.flags.spam { .Inbox } else { .Spam }),
+        "mute" | "priority" if !m.flags.sent && !m.flags.trash && email_address(m.address) =>
+            if id == "mute" { .Mute } else { .Prioritize },
+        _ => .None
+    }
+}

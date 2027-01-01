@@ -1,0 +1,72 @@
+namespace boltmail
+
+@derive(Copy, Eq)
+priv enum AppleState { Unknown, Checking, Ready, Disabled, Downloading, Ineligible, Unsupported, Unavailable }
+
+priv fn apple_state(reply: Reply) -> AppleState {
+    if reply.status != 200 { return .Unsupported }
+    if reply.data.len() > 256 || !valid_document(reply.data) { return .Unavailable }
+    match field(std.json.Cursor.new(reply.data), "status") {
+        "ready" => .Ready, "disabled" => .Disabled, "downloading" => .Downloading,
+        "ineligible" => .Ineligible, "unsupported" => .Unsupported, _ => .Unavailable
+    }
+}
+
+priv fn automatic_caption(state: AppleState) -> str {
+    if !std.os.macos() { return "Use local rules on this device." }
+    match state {
+        .Ready => "Automatic · On this Mac",
+        .Disabled => "Disabled in System Settings · Using local rules",
+        .Downloading => "Model downloading · Using local rules",
+        .Ineligible => "This Mac is ineligible · Using local rules",
+        .Unsupported => "Requires macOS 26 and its SDK · Using local rules",
+        .Unavailable => "Model unavailable · Using local rules",
+        .Checking => "Checking Apple Intelligence…",
+        .Unknown => "Check Apple Intelligence on this Mac."
+    }
+}
+
+// Re-check on foreground use, not on a timer. A pending probe may hold
+// new arrivals briefly but never holds up a Google request or the reader.
+priv fn probe_due(s: App) -> bool {
+    if !std.os.macos() || s.ai.testing { return false }
+    let settings = s.page == .Settings && s.settings_tab == .Intelligence
+    if !settings && s.ai.settings.provider != "automatic" { return false }
+    if s.ai.apple == .Unknown { return true }
+    let delay = if settings { 30i64 } else { 300i64 }
+    s.ai.apple != .Ready && s.ai.apple != .Unsupported && s.ai.apple != .Checking &&
+        s.seconds >= s.ai.checked + delay && (settings || s.page == .Reader || s.ai.arrivals)
+}
+
+priv fn probe_apple(mut s: App) needs { Network } {
+    s.ai.checked = s.seconds
+    if Network.submit(25, "PROBE", "", "", "", "") == 1 {
+        s.ai.apple = .Checking
+        s.ai.running = .Some(AnalysisRequest { id: "", engine: .Automatic, probe: true })
+    } else { record_availability(mut s, .Unsupported) }
+}
+
+priv fn record_availability(mut s: App, state: AppleState) {
+    s.ai.apple = state
+    s.ai.checked = s.seconds
+    s.ai.status = ""
+    if s.ai.settings.provider != "automatic" { return }
+    if state == .Ready { s.ai.inspected = ""; s.ai.retry = 0 }
+    else {
+        s.ai.queue.clear()
+        if reader_visible(s) && s.current < s.store.mail.len() && s.reader.summary.is_empty() &&
+            s.reader.quotes.is_empty() && local_brief_allowed(s.store.mail[s.current]) {
+            local_brief(mut s.reader, s.store.mail[s.current])
+        }
+    }
+}
+
+priv fn apple_payload(job: AnalysisRequest) -> str {
+    if job.purpose == .Classify { return apple_request(job.data) }
+    if job.purpose == .PlanWrite { return "{\"instructions\":${quote(WRITE_INSTRUCTIONS)},\"message\":${quote(job.data)},\"format\":\"preview\"}" }
+    "{\"instructions\":${quote(assistant_instructions(job.purpose))},\"message\":${quote(job.data)},\"format\":\"answer\"}"
+}
+
+priv fn apple_request(data: str) -> str {
+    "{\"instructions\":${quote(annotation_instructions(data))},\"message\":${quote(data)}}"
+}

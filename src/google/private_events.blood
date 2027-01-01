@@ -1,0 +1,146 @@
+namespace boltmail
+
+// Never answer an invitation while syncing. Look up iCalUID first. Even with
+// mirroring enabled we only update a copy we made, at its last observed ETag.
+priv fn invite_revision(s: App, job: Job) -> Option<u64> {
+    if !s.prefs.auto_events { return .None }
+    let i = mail_uid(s.store.invitations, job.id, job.day)?
+    let m = s.store.invitations[i]
+    if m.source != job.aux || m.dismissed { return .None }
+    .Some(i)
+}
+
+priv fn can_copy_event(s: App, index: u64, manual: bool) -> bool {
+    if !s.prefs.auto_events || s.sample || s.sync.paused || !s.sync.verified || index >= s.store.invitations.len() { return false }
+    let item = s.store.invitations[index]
+    if item.ticket || item.repeating || item.occurrence != 0 || item.dismissed || item.uid.len() > 512 { return false }
+    if !manual && (!s.prefs.copy_events || (!item.addressed && item.owned.is_empty())) { return false }
+    if item.cancelled && item.owned.is_empty() || item.end <= s.now { return false }
+    let cal = calendar_index(s.store.calendars, "primary") ?? return false
+    if !s.store.calendars[cal].writable { return false }
+    let i = find_mail(s.store.mail, item.source) ?? return false
+    let m = s.store.mail[i]
+    item.sender.eq_ignore_ascii_case(m.address) && !m.bulk && mail_event_allowed(m, s.prefs)
+}
+
+priv fn private_event_request(m: MailEvent, zone: str) -> Option<Request> {
+    if zone.is_empty() || m.uid.is_empty() || m.start <= 0 || m.end <= m.start { return .None }
+    let path = event_path("primary")
+    let fresh = m.owned.is_empty()
+    if !fresh && (m.version.is_empty() || !valid_id(m.owned) || !safe_header(m.version)) { return .None }
+    if fresh && (!m.remote.is_empty() || m.cancelled) { return .None }
+    if m.cancelled {
+        return .Some(Request { url: "$path/${encode(m.owned)}?sendUpdates=none", method: "DELETE", etag: m.version.clone() })
+    }
+    let data = "{\"summary\":${quote(m.title)},\"location\":${quote(m.place)}"
+    if !m.meet.is_empty() && canonical_meet(m.meet) == m.meet {
+        let description = "$MEET_LINE${m.meet}"
+        data.push(",\"description\":${quote(description)}")
+    }
+    data.push(",\"start\":${endpoint_time(m.start, m.all_day, zone)},\"end\":${endpoint_time(m.end, m.all_day, zone)}")
+    if fresh {
+        data.push(",\"iCalUID\":${quote(m.uid)},\"visibility\":\"private\",\"transparency\":\"transparent\"")
+        data.push(",\"reminders\":{\"useDefault\":false},\"extendedProperties\":{\"private\":{\"boltmailCopy\":\"1\"}}")
+    }
+    data.push("}")
+    if fresh { return .Some(Request { url: "$path/import", method: "POST", body: data }) }
+    .Some(Request { url: "$path/${encode(m.owned)}?sendUpdates=none", method: "PATCH", etag: m.version.clone(), body: data })
+}
+
+priv fn queue_calendar_copy(mut s: App, i: u64, manual: bool) {
+    if !can_copy_event(s, i, manual) {
+        if manual { notice(mut s, "This invitation is available in Boltmail only") }
+        return
+    }
+    let m = s.store.invitations[i]
+    let request = private_event_request(m, s.zone) ?? return
+    let task: Task = if m.cancelled { .RemoveCopy } else if m.owned.is_empty() { .ImportEvent } else { .ReviseEvent }
+    if fetching(s.sync, task, m.uid) { return }
+    let job = Job { task, request, id: m.uid.clone(), aux: m.source.clone(), day: m.occurrence, background: !manual }
+    enqueue(mut s, move job)
+}
+
+priv fn valid_calendar_copy(s: App, job: Job) -> bool {
+    let i = invite_revision(s, job) ?? return false
+    if !can_copy_event(s, i, !job.background) { return false }
+    let m = s.store.invitations[i]
+    if job.task == .ImportEvent {
+        if !m.remote.is_empty() || !m.owned.is_empty() { return false }
+        for item in s.store.events { if same_booking(m, item) { return false } }
+        return true
+    }
+    !m.owned.is_empty() && m.owned == m.remote && m.version == job.request.etag && !m.version.is_empty()
+}
+
+priv fn store_google_invite(mut s: App, root: std.json.Cursor) -> bool {
+    let index = calendar_index(s.store.calendars, "primary") ?? return false
+    let e = parse_event(root, s.store.calendars[index], index) ?? return false
+    if s.store.events.len() >= 2000 && event_index(s.store.events, e.calendar, e.id).is_none() { return false }
+    put_event(mut s.store, move e)
+    true
+}
+
+priv fn remove_google_copy(mut s: App, id: str) {
+    let index = calendar_index(s.store.calendars, "primary") ?? return
+    let cal = s.store.calendars[index].id.clone()
+    remove_event(mut s.store, cal, id)
+}
+
+priv fn receive_probe(mut s: App, job: Job, root: std.json.Cursor) {
+    let i = invite_revision(s, job) ?? return
+    let list = sub(root, "items")
+    if (list.kind() ?? .Null) != .Array || !field(root, "nextPageToken").is_empty() { return }
+    let item = s.store.invitations[i]
+    let manual = !job.background
+    if (list.next_elem() ?? .None) is .Some(entry) {
+        let id = field(entry, "id")
+        if id.is_empty() || field(entry, "iCalUID") != job.id { return }
+        if field(entry, "status") == "cancelled" {
+            s.store.invitations[i].dismissed = true
+            remove_google_copy(mut s, id)
+        } else if (sub(entry, "recurrence").kind() ?? .Null) == .Array || !field(entry, "recurringEventId").is_empty() {
+            // Let Google expand each exception in the requested display zone.
+            s.store.invitations[i].remote = id.clone()
+            request_events(mut s)
+        } else {
+            let mine = id == item.owned && !item.version.is_empty() && field(entry, "etag") == item.version &&
+                field(sub(sub(entry, "extendedProperties"), "private"), "boltmailCopy") == "1" &&
+                (sub(entry, "attendees").kind() ?? .Null) == .Null && !(entry.bool_or("attendeesOmitted", false) ?? true)
+            if !store_google_invite(mut s, entry) { return }
+            s.store.invitations[i].remote = id.clone()
+            if mine { queue_calendar_copy(mut s, i, manual) }
+            else if manual { notice(mut s, "Already in Google Calendar") }
+        }
+        note_change(mut s)
+        refresh_calendar_view(mut s)
+        return
+    }
+    // A prior calendar match disappearing is a deletion, not a new invite.
+    if !item.remote.is_empty() || !item.owned.is_empty() {
+        s.store.invitations[i].dismissed = true
+        note_change(mut s)
+        refresh_calendar_view(mut s)
+        return
+    }
+    for e in s.store.events { if same_booking(item, e) { return } }
+    queue_calendar_copy(mut s, i, manual)
+}
+
+priv fn private_event_result(mut s: App, job: Job, root: std.json.Cursor) {
+    let i = invite_revision(s, job) ?? return
+    if job.task == .RemoveCopy {
+        let key = s.store.invitations[i].owned.clone()
+        if key.is_empty() { return }
+        remove_google_copy(mut s, key)
+        s.store.invitations[i].version = ""
+    } else {
+        let id = field(root, "id")
+        if !valid_id(id) || field(root, "iCalUID") != job.id || !store_google_invite(mut s, root) { return }
+        s.store.invitations[i].owned = id.clone()
+        s.store.invitations[i].remote = id
+        s.store.invitations[i].version = field(root, "etag")
+        if !job.background { notice(mut s, "Saved a private copy to Google Calendar") }
+    }
+    refresh_calendar_view(mut s)
+    note_change(mut s)
+}

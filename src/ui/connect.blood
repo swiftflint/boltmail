@@ -1,0 +1,100 @@
+namespace boltmail
+
+priv fn draw_connect(s: App, mut f: Frame) needs { Window } {
+    let p = f.p
+    let r = rect((f.w - 448) / 2, (f.h - 302) / 2 + f.motion.rise, 448, 302)
+    let x = r.x + 26
+    let w = r.w - 52
+    let y = r.y
+    let locked = s.bound == "locked"
+    let waiting = s.sync.validating || s.sync.waiting_login
+    overlay(mut f, r)
+    tint(rect(0, 0, f.w, f.h), 14, 0x000000, if f.dark { 88 } else { 42 })
+    let native = floating(mut f, r, 18, true)
+    let provider = login_client(s)
+    let password_login = provider.provider == "imap"
+    glyph(mail_brand(provider), x + 17, y + 40, 29, p.ink)
+    let title = if locked { "Unlock Boltmail" } else if s.sync.waiting_login { "Preparing sign-in" }
+        else if waiting && password_login { "Verifying your mailbox" } else if waiting { "Finish signing in" } else if s.accounts.adding.active { "Add a Google account" } else { "Connect Google" }
+    label(title, x + 52, y + 40, w - 84, 19, 600, p.ink)
+    tool(mut f, x + w - 3, y + 30, "x", "Cancel", .CancelLogin, p.icon)
+    if locked {
+        label("The saved account is locked.", x, y + 87, w, 14, 520, p.ink)
+        label("Open the keyring on this device and try again.", x, y + 115, w, 13, 420, p.secondary)
+        if !s.accounts.locked {
+            label("Sign out only to remove the saved data.", x, y + 139, w, 13, 420, p.secondary)
+            destructive_action(mut f, rect(x - 9, y + 242, 90, 35), "Sign out", .Logout)
+        }
+        button(mut f, rect(x + w - 117, y + 242, 117, 35), "Try again", .Connect)
+    } else if s.sync.waiting_login {
+        label("Finishing your current request…", x, y + 100, w, 14, 510, p.ink)
+        label("Your browser will open automatically.", x, y + 129, w, 13, 420, p.secondary)
+        cancel_button(mut f, rect(x + w - 114, y + 242, 114, 35), .CancelLogin)
+    } else if waiting && password_login {
+        label("Checking incoming and outgoing mail…", x, y + 115, w, 14, 510, p.ink)
+        cancel_button(mut f, rect(x + w - 114, y + 242, 114, 35), .CancelLogin)
+    } else if waiting {
+        label("Continue in your default browser.", x, y + 90, w, 14, 540, p.ink)
+        label("Choose the account to use with Boltmail.", x, y + 119, w, 13, 420, p.secondary)
+        label("This window updates once you grant access.", x, y + 142, w, 13, 420, p.secondary)
+        cancel_button(mut f, rect(x + w - 114, y + 242, 114, 35), .CancelLogin)
+    } else if s.demo_only {
+        label("Sample account", x, y + 89, w, 15, 560, p.ink)
+        label("This session is offline. No messages will be sent.", x, y + 119, w, 13, 420, p.secondary)
+        label("Launch without --demo to connect your account.", x, y + 143, w, 13, 420, p.secondary)
+        button(mut f, rect(x + w - 103, y + 242, 103, 35), "Done", .CancelLogin)
+    } else {
+        label("Full Gmail access for indexing. Manage calendar events.", x, y + 85, w, 14, 510, p.ink)
+        let photo_option = rect(x, y + 97, w, 26)
+        label("Use names and photos from Google Contacts", x, y + 110, w - SWITCH_WIDTH - 10, 13, 480, p.ink)
+        small_toggle(mut f, x + w - SWITCH_WIDTH, y + 110, s.photos.ask_contacts, .ContactPhotos)
+        hit(mut f, photo_option, .ContactPhotos)
+        let access = if !s.sync.push.config.topic.is_empty() { "Live updates use your Google Cloud Pub/Sub project." }
+            else if s.photos.ask_contacts { "Read-only access to saved and other contacts." }
+            else { "Boltmail never sees your Google password." }
+        label(access, x, y + 133, w, 13, 420, p.secondary)
+        line(x, y + 155, w, p.line)
+        glyph("lock", x + 9, y + 180, 16, p.icon)
+        label(if s.accounts.adding.active { "Each account has a separate inbox and calendar." }
+            else { "Sign in with the account linked to this mailbox." }, x + 25, y + 180, w - 25, 13, 500, p.ink)
+        if !s.error.is_empty() { label(s.error, x, y + 209, w, 13, 460, p.red) }
+        else { label(s.bound, x + 25, y + 207, w - 25, 13, 420, p.secondary) }
+        if usable_client(s.sync.client) {
+            welcome_link(s, mut f, x + 76, y + 259, "sliders-horizontal", "Change OAuth client", .ClientSetup)
+            button(mut f, rect(x + w - 178, y + 242, 178, 35), "Continue with Google", .SignIn)
+        } else {
+            button(mut f, rect(x + w - 219, y + 242, 219, 35), "Use your own OAuth client", .ClientSetup)
+        }
+    }
+    finish_glass(native)
+}
+
+priv fn auth_action(mut s: App, action: Action) needs { Window, Platform, Network } {
+    match action {
+        .Connect => {
+            s.sync.reauthorizing = !s.sample && s.sync.verified && !s.sync.paused
+            if s.bound == "locked" { begin_login(mut s) }
+            else if external_client(s.sync.client) { open_client_setup(mut s) }
+            else { s.photos.ask_contacts = s.prefs.contact_photos; s.error = ""; s.popup = .Connect }
+        },
+        .SignIn => begin_login(mut s),
+        .CancelLogin => cancel_login(mut s),
+        .SwitchAccount => open_provider(mut s, .Accounts, Client {}),
+        .AddWithClient => add_google_account(mut s, true),
+        .ClientSetup => open_client_setup(mut s),
+        .Logout => s.popup = .SignOut,
+        .ConfirmLogout => {
+            if s.popup != .SignOut { return }
+            Window.expire_copy()
+            let keep = can_keep_index(s)
+            forget_account(mut s, keep)
+        },
+        .RemoveLocal => { if s.popup == .SignOut { s.popup = .RemoveLocal } },
+        .ConfirmRemoveLocal => {
+            if s.popup != .RemoveLocal { return }
+            Window.expire_copy()
+            forget_account(mut s, false)
+        },
+        _ => {}
+    }
+}

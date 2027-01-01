@@ -1,0 +1,39 @@
+namespace boltmail
+
+priv fn threading_cache(s: App) -> bool {
+    local_mail(s) && s.welcome != .Syncing && !s.library.broken && s.library.thread_scan > 0
+}
+
+// Upgrade old mail entirely on device. Missing keys are their own restart
+// cursor. Open pages get priority, the rest yield to input every few ms.
+priv fn thread_cache_step(mut s: App) -> bool needs { Platform } {
+    if !threading_cache(s) { return false }
+    let start = Platform.millis()
+    let file = 0u32
+    let block = ""
+    let first = s.library.thread_scan - 1
+    let stop = std.num.min(s.library.entries.len(), first + 256)
+    let pos = first
+    while pos < stop {
+        if pos > first && (pos - first) % 8 == 0 && Platform.millis() >= start + 3 { break }
+        let i = pos
+        let row = s.library.entries[i]
+        pos += 1
+        if row.removed || row.file == 0 || row.links.ready { continue }
+        if file != row.file {
+            file = row.file
+            block = library_read(s.library, MAIL_HEADERS + file.to_i32())
+        }
+        let m = cached_header(block, expand_ref(s.library, i)) ?? continue
+        replace_thread_key(mut s.library, i, thread_key(m))
+        dirty_segment(mut s.library, i)
+    }
+    s.library.thread_scan = if pos >= s.library.entries.len() { 0u64 } else { pos + 1 }
+    note_change(mut s)
+    if s.library.thread_scan > 0 && first / 4096 == pos / 4096 { return false }
+    let anchor = remember_rows(s)
+    s.library.threads.invalid = true
+    filter_mail(mut s)
+    restore_rows(mut s, anchor)
+    true
+}

@@ -1,0 +1,211 @@
+namespace boltmail
+
+test "interface, mail and temporary specimen faces are independent and code stays monospaced" {
+    provide { Window } {
+        let phrase = "iiiiii WWWW 123456"
+        let ui = 400i64
+        let body = 4096 + ui
+        let sample = 8192 + ui
+        let initial = Window.measure(phrase, 15, ui)
+        let mono = Window.measure(phrase, 15, MONO)
+        assert initial > 0 && mono > 0 && initial != mono
+        assert Window.use_font(1, "Geist Mono") == 1
+        assert Window.measure(phrase, 15, body) == mono
+        assert Window.measure(phrase, 15, ui) == initial
+        assert Window.measure(phrase, 15, sample) == initial
+        assert Window.use_font(2, "Geist Mono") == 1
+        assert Window.measure(phrase, 15, sample) == mono
+        assert Window.use_font(1, "") == 1
+        assert Window.measure(phrase, 15, body) == initial
+        assert Window.use_font(0, "Geist Mono") == 1
+        assert Window.measure(phrase, 15, ui) == mono
+        assert Window.measure(phrase, 15, MONO) == mono
+        assert Window.use_font(0, default_font()) == 1 && Window.use_font(2, "") == 1
+        assert Window.measure(phrase, 15, ui) == initial
+    }
+}
+
+test "unknown or malformed family names fall back to the default font" {
+    provide { Window } {
+        let width = Window.measure("Mail", 15, 550)
+        assert Window.use_font(0, "Boltmail missing font 143921") == 0
+        assert Window.measure("Mail", 15, 550) == width
+        assert Window.use_font(0, "Bad\nname") == 0
+        assert Window.use_font(1, "a".repeat(1025)) == 0
+        assert Window.use_font(-1, "Geist Mono") == 0 && Window.use_font(3, "") == 0
+        assert Window.measure("Mail", 15, 550) == width
+    }
+}
+
+test "mail typography reflows the draft, original and parked drafts without editing their text" {
+    provide { Window } {
+        let s = App { store: sample_account(29001080), w: 1140, h: 708 }
+        let host = FontHost {}
+        rebuild_mail(mut s)
+        read_message(mut s, 2)
+        write_message(mut s, .Reply)
+        expand_sheet(mut s)
+        focus_field(mut s.form, 4, false)
+        let text = "iiiiiiiiiiiii ".repeat(20)
+        let _ = replace_selection(mut s.form, text)
+        prepare_layout(mut s)
+        let old = s.form.lines.len()
+        assert old > 0 && s.form.paragraph_weight == mail_weight(400)
+        assert s.aid.reference.paragraph_weight == s.form.paragraph_weight
+        let pos = s.form.pos
+        let step = s.form.step
+        park_compose(mut s)
+        assert s.tabs[0].form.width > 0
+        s.prefs.ui_font = "Geist Mono"
+        s.chat.entry.width = 300
+        sync_fonts(mut s, mut host)
+        assert !host.ui_missing && s.chat.entry.width == 0 && s.tabs[0].form.width > 0
+        s.prefs.mail_font = "Geist Mono"
+        sync_fonts(mut s, mut host)
+        assert s.tabs[0].form.width == 0 && !host.body_missing
+        resume_compose(mut s, 0)
+        prepare_layout(mut s)
+        assert s.form.lines.len() > old && s.form.fields[4] == text
+        assert s.form.pos == pos && s.form.step == step
+        let measured = s.form.width
+        sync_fonts(mut s, mut host)
+        assert measured > 0 && s.form.width == measured
+        s.prefs = Preferences {}
+        sync_fonts(mut s, mut host)
+        prepare_layout(mut s)
+        assert s.form.lines.len() == old && s.form.fields[4] == text
+    }
+}
+
+test "font preferences round trip independently, default old settings and preserve code" {
+    let old = std.json.decode<Preferences>(r#"{"accent":3}"#) ?? return assert_failed()
+    assert old.accent == 3 && old.ui_font.is_empty() && old.mail_font.is_empty()
+    old.ui_font = "Avenir Next"
+    old.mail_font = "ヒラギノ明朝 ProN"
+    let restored = std.json.decode<Preferences>(std.json.encode(old)) ?? return assert_failed()
+    assert restored.ui_font == old.ui_font && restored.mail_font == old.mail_font
+    assert reading_font(0) == (16i64, mail_weight(400))
+    assert reading_font(CODE_TEXT) == (14i64, MONO) && reading_font(BLOCK_TEXT) == (13i64, MONO)
+    assert reading_font(BOLD_TEXT) == (16i64, mail_weight(620))
+    assert mail_weight(MONO) == MONO
+}
+
+priv fn picker_fixture() -> App {
+    let s = App { page: .Settings, w: 1140, h: 708 }
+    install_families(mut s.typefaces, "Avenir Next\nCharter\nMono Sans\nNew York\nNoto Sans\nSF Pro\nSource Serif\nヒラギノ明朝 ProN\n")
+    s.typefaces.refresh_at = 60
+    s
+}
+
+test "font search handles spacing, prefixes, native names and empty results without leaking into mail" {
+    provide { Window, Platform } {
+        let s = picker_fixture()
+        font_action(mut s, .ChooseFont(.Mail))
+        let text = Input { kind: TEXT }
+        assert s.popup == .Fonts && s.typefaces.results.len() == 10 && !s.typefaces.loading
+        assert typing(mut s, text, "mono") == .None
+        assert s.typefaces.results.len() == 2 && s.typefaces.results[0] == 4 && s.typefaces.results[1] == 1
+        assert typing(mut s, Input { kind: KEY, mods: CTRL, key: 97 }, "") == .None
+        let _ = typing(mut s, text, "AVENIR-next")
+        assert s.typefaces.results.len() == 1 && s.typefaces.results[0] == 2
+        let _ = typing(mut s, text, "zzz")
+        assert s.typefaces.results.is_empty()
+        assert typing(mut s, Input { kind: KEY, key: 13 }, "") == .None
+        assert typing(mut s, Input { kind: KEY, key: 27 }, "") == .Dismiss
+        font_action(mut s, .ClearFontSearch)
+        let _ = typing(mut s, text, "明朝")
+        assert s.typefaces.results.len() == 1 && s.typefaces.results[0] == 9
+        dismiss(mut s)
+        assert s.prefs.mail_font.is_empty() && s.prefs.ui_font.is_empty()
+        assert s.typefaces.search.fields[0].is_empty() && !s.sync.dirty
+        assert s.typefaces.families.len() == 10 && s.typefaces.results.is_empty()
+    }
+}
+
+test "font selection and reset change only the requested preference and reuse the catalog" {
+    provide { Window, Platform } {
+        let s = picker_fixture()
+        s.sample = false
+        s.prefs.ui_font = "Charter"
+        s.prefs.mail_font = "New York"
+        s.settings_tab = .Shortcuts
+        font_action(mut s, .ChooseFont(.Mail))
+        assert s.settings_tab == .General && s.typefaces.focus == 5
+        let _ = font_input(mut s, Input { kind: TEXT }, "GEISTmono")
+        let pick = font_input(mut s, Input { kind: KEY, key: 13 }, "")
+        assert pick == .SelectFont(1)
+        font_action(mut s, pick)
+        assert s.popup == .None && s.prefs.mail_font == "Geist Mono" && s.prefs.ui_font == "Charter"
+        assert s.sync.dirty
+        font_action(mut s, .ChooseFont(.Interface))
+        assert s.typefaces.focus == 3 && !s.typefaces.loading
+        font_action(mut s, .SelectFont(1000))
+        assert s.popup == .Fonts && s.prefs.ui_font == "Charter"
+        font_action(mut s, .SelectFont(0))
+        assert s.prefs.ui_font.is_empty() && s.prefs.mail_font == "Geist Mono"
+        assert font_name(s.prefs, .Interface) == default_font()
+        font_action(mut s, .SelectFont(3))
+        assert s.prefs.ui_font.is_empty()
+    }
+}
+
+test "font lists scroll by pixels, never leave the window and support paging while focused" {
+    provide { Window, Platform } {
+        let s = picker_fixture()
+        for size in [(560i64, 420i64), (849, 615), (850, 420), (1140, 708), (1440, 900)] {
+            s.w = size.0
+            s.h = size.1
+            for field in [FontTarget.Interface, FontTarget.Mail] {
+                s.scroll = 0
+                font_action(mut s, .ChooseFont(field))
+                let menu = font_layout(s)
+                let r = menu.r
+                let button = font_trigger(s, field)
+                assert button.y >= settings_top(s.w) && button.y + button.h <= s.h - 19
+                assert r.x >= 0 && r.y >= 0 && r.x + r.w <= s.w && r.y + r.h <= s.h
+                assert menu.rows >= 3 && menu.rows <= 7 && menu.top == 0
+                assert !scroll_fonts(mut s, Input { x: 0, y: 0, delta: 56 })
+                assert scroll_fonts(mut s, Input { x: r.x + 30, y: r.y + FONT_HEADER, delta: 1 })
+                assert s.typefaces.top == 1 && s.typefaces.focus == 0
+                assert visible_families(font_layout(s), 10).1 == menu.rows.to_u64() + 1
+                let _ = font_input(mut s, Input { key: PAGE_DOWN }, "")
+                assert s.typefaces.focus == menu.rows
+                let _ = font_input(mut s, Input { key: END }, "")
+                assert s.typefaces.focus == 9 && font_layout(s).top == (10 - menu.rows) * FONT_ROW
+                assert font_candidate(s, .None) == .Some(9)
+                let _ = font_input(mut s, Input { key: UP }, "")
+                assert s.typefaces.focus == 8
+                let _ = font_input(mut s, Input { key: HOME }, "")
+                assert s.typefaces.focus == 0 && font_layout(s).top == 0
+                let _ = font_input(mut s, Input { key: 9 }, "")
+                assert s.typefaces.focus == 1
+                dismiss(mut s)
+            }
+        }
+    }
+}
+
+test "one delayed specimen is released on close and never leaves an idle animation deadline" {
+    provide { Window, Platform } {
+        let s = picker_fixture()
+        let f = Frame { p: palette(true), dark: true, w: 1140, h: 708, side: 0 }
+        font_action(mut s, .ChooseFont(.Interface))
+        f.hover = .SelectFont(2)
+        f.motion.clock.now = 10
+        sync_font_sample(s, mut f)
+        assert f.fonts.preview.is_empty() && f.fonts.pending == "Avenir Next" && f.motion.clock.next == 85
+        f.hover = .SelectFont(1)
+        f.motion.clock = MotionClock { now: 65 }
+        sync_font_sample(s, mut f)
+        assert f.fonts.preview.is_empty() && f.fonts.pending == "Geist Mono" && f.motion.clock.next == 140
+        f.motion.clock = MotionClock { now: 141 }
+        sync_font_sample(s, mut f)
+        assert f.fonts.preview == "Geist Mono" && f.motion.clock.next == 0
+        sync_font_sample(s, mut f)
+        assert f.motion.clock.next == 0
+        dismiss(mut s)
+        sync_font_sample(s, mut f)
+        assert f.fonts.preview.is_empty() && f.fonts.pending.is_empty() && f.motion.clock.next == 0
+        assert Window.measure("iii", 14, SAMPLE_FACE | 440) == Window.measure("iii", 14, BUNDLED_FACE | 440)
+    }
+}

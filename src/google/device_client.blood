@@ -1,0 +1,66 @@
+namespace boltmail
+
+// Independent of the mailbox login, offline index key and account roster.
+// Never store a Google grant, email address, OAuth URL or imported file here.
+@derive(std.Json)
+priv struct DeviceClient { client: Client, contacts: bool = true }
+
+priv fn client_ready(s: App) -> bool {
+    (s.sync.saved_client || s.sync.once) && usable_client(s.sync.client)
+}
+
+priv fn stored_desktop_client(raw: str) -> Option<DeviceClient> {
+    let saved = std.json.decode<DeviceClient>(raw) ?? return .None
+    if external_client(saved.client) || !usable_client(saved.client) { return .None }
+    .Some(move saved)
+}
+
+// A fresh install has no marker and never touches an existing keyring.
+priv fn load_device_client(mut s: App) needs { Platform } {
+    if !s.sample || s.demo_only || !s.bound.is_empty() { return }
+    let empty: Vec<u8> = []
+    s.sync.saved_client = Platform.read(CLIENT_MARKER, mut empty) > 0
+    if !s.sync.saved_client { return }
+    let saved = stored_desktop_client(read_vault(6)) ?? {
+        s.sync.client = Client {}
+        s.error = "Unlock your credential store to use your saved Google client."
+        return
+    }
+    s.sync.client = move saved.client
+    s.photos.ask_contacts = saved.contacts
+    s.error = ""
+}
+
+priv fn save_device_client(mut s: App, client: Client) -> bool needs { Platform } {
+    if !s.sample || s.demo_only || !s.bound.is_empty() || !usable_client(client) { return false }
+    let record = DeviceClient { client: client.clone(), contacts: s.photos.ask_contacts }
+    let empty: Vec<u8> = []
+    if Platform.vault(7, std.json.encode(record), mut empty) != 1 { return false }
+    if !s.sync.saved_client && !save_slot(CLIENT_MARKER, "saved") {
+        let _ = Platform.vault(8, "", mut empty)
+        return false
+    }
+    s.sync.saved_client = true
+    s.sync.client = client.clone()
+    true
+}
+
+priv fn forget_device_client(mut s: App) needs { Platform } {
+    if s.popup != .GoogleClient || s.oauth.page != .Forget || !s.sample ||
+        !s.sync.saved_client || s.sync.once || s.sync.validating || !s.bound.is_empty() { return }
+    let empty: Vec<u8> = []
+    if Platform.vault(8, "", mut empty) != 1 {
+        s.error = "Unlock your credential store and try again."
+        return
+    }
+    s.sync.candidate = .None
+    s.sync.client = Client {}
+    if !save_slot(CLIENT_MARKER, "") {
+        s.error = "Client removed. Check disk access to finish cleanup."
+        return
+    }
+    s.sync.saved_client = false
+    s.sync.once = false
+    s.photos.ask_contacts = s.prefs.contact_photos
+    go_welcome(mut s, .Main)
+}

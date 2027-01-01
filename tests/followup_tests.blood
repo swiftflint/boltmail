@@ -1,0 +1,182 @@
+namespace boltmail
+
+priv fn waiting_ids(s: App, days: i64) -> Vec<str> needs { Platform } {
+    let q = begin_scan(s, .Waiting, days, WAIT_LIMIT)
+    scan_mail(s, mut q, 0)
+    let ids: Vec<str> = []
+    for row in q.rows { ids.push(row.mail.id.clone()) }
+    move ids
+}
+
+test "the waiting list follows the chosen days and remembers dismissed mail" {
+    provide { Window, Platform, Network } {
+        let now = 20000 * DAY + 600
+        let store = Store { account: "alex@example.com" }
+        store.mail.push(promise_note("quiet", "Sharing the quote.", now - 6 * DAY, true))
+        store.mail.push(promise_note("recent", "A note.", now - 2 * DAY, true))
+        store.mail.push(promise_note("robot", "Unsubscribe me.", now - 9 * DAY, true))
+        store.mail[2].recipient = "no-reply@example.com"
+        store.mail.push(promise_note("self", "A note to myself.", now - 9 * DAY, true))
+        store.mail[3].recipient = "alex@example.com"
+        store.mail.push(promise_note("ancient", "An old note.", now - 120 * DAY, true))
+        let s = App { store, now, seconds: now * 60 }
+        rebuild_mail(mut s)
+        s.review_tab = .Waiting
+        show_page(mut s, .Review)
+        assert waiting_step(mut s) && s.waiting.rows.len() == 1 && s.waiting.rows[0].id == "quiet"
+        assert !waiting_step(mut s)
+        followup_action(mut s, .WaitDays(0))
+        assert waiting_step(mut s) && s.waiting.rows.len() == 2 && s.waiting.rows[0].id == "recent"
+        followup_action(mut s, .DismissWaiting(0))
+        followup_action(mut s, .DismissWaiting(40))
+        assert waiting_ids(s, 1) == ["quiet"] && s.prefs.waiting_done == ["recent"]
+        let saved = std.json.decode<Preferences>(std.json.encode(s.prefs))?
+        assert saved.waiting_days == 1 && saved.waiting_done == ["recent"]
+        assert s.queue.is_empty() && s.sync.pending.is_empty()
+    }
+}
+
+test "scans find mail that is only in the local index and bring back just the chosen message" {
+    provide { Platform } {
+        let s = indexed_fixture(300)
+        s.now = 90000 + 6 * DAY
+        s.seconds = s.now * 60
+        for i in [7u64, 250u64] {
+            s.library.entries[i].flags.inbox = false
+            s.library.entries[i].flags.sent = true
+        }
+        rebuild_mail(mut s)
+        assert s.store.mail.is_empty() && s.library.threads.indexed && !s.library.threads.invalid
+        let q = begin_scan(s, .Important, 0, REPLY_COUNT)
+        let turns = 0u64
+        while q.active && turns < 5000 { scan_mail(s, mut q, Platform.millis() + 4); turns += 1 }
+        assert !q.active && !q.incomplete && q.rows.len() == 10
+        for row in q.rows { assert !row.mail.flags.sent && row.score > 0 }
+        assert bring_in(mut s, "id250").is_some() && s.store.mail.len() == 1
+        assert bring_in(mut s, "id250").is_some() && s.store.mail.len() == 1
+        assert bring_in(mut s, "missing").is_none() && s.sync.pending.is_empty()
+    }
+}
+
+test "automated, private, answered and already drafted mail is never picked for a reply" {
+    let s = chat_fixture()
+    s.now = 90000 + DAY
+    s.store.mail[0].flags.inbox = true
+    rebuild_mail(mut s)
+    let good = s.store.mail[0].clone()
+    assert reply_score(s, good) > 0
+    for change in 0..7 {
+        let m = good.clone()
+        match change {
+            0 => m.bulk = true, 1 => m.address = "noreply@example.test", 2 => m.list_id = "list.example.test",
+            3 => m.snippet = "Reset your password with this link", 4 => m.auth_failed = true, 5 => m.automated = true,
+            _ => m.address = ""
+        }
+        assert reply_score(s, m) == 0
+    }
+    s.prefs.replies.push(ready_reply(good, "Thanks!"))
+    assert reply_score(s, good) == 0
+}
+
+test "a finished batch only stores text and the person opens, edits and sends each reply" {
+    provide { Window, Platform, Network } {
+        let s = chat_fixture()
+        s.now = 90000 + DAY
+        s.seconds = s.now * 60
+        s.store.account = s.bound.clone()
+        s.store.mail[0].flags.inbox = true
+        s.store.mail[0].thread = "a"
+        s.store.mail[0].message_id = "<pages.1@example.test>"
+        s.prefs.signature = "Alex"
+        rebuild_mail(mut s)
+        start_replies(mut s)
+        assert s.replies.active && batch_step(mut s) && s.replies.queue == ["m123"] && s.replies.total == 1
+        let job = reply_context(s, 0, s.replies.engine, s.replies.serial) ?? return assert_failed()
+        job.unattended = true
+        assert !job.data.contains("@") && job.purpose == .DraftReply
+        s.replies.current = "m123"
+        let late = AnalysisRequest { id: "m123", engine: job.engine, serial: 999, purpose: .DraftReply, unattended: true }
+        assert !batch_result(mut s, late, reply_fixture_result()) && s.prefs.replies.is_empty()
+        assert finish_analysis(mut s, job, reply_fixture_result())
+        assert s.prefs.replies.len() == 1 && s.prefs.replies[0].text == "Thanks for the prints.\n\nWhich studio?"
+        assert batch_step(mut s) && !s.replies.active
+        assert s.queue.is_empty() && s.sync.pending.is_empty() && s.tabs.is_empty()
+        open_ready_reply(mut s, 0)
+        assert s.page == .Compose && s.form.fields[4] == "Thanks for the prints.\n\nWhich studio?\n\nAlex"
+        assert s.form.fields[0] == "jamie@example.test" && s.draft.thread == "a" && s.draft.in_reply_to == "<pages.1@example.test>"
+        assert s.form.dirty && s.queue.is_empty() && s.sync.pending.is_empty()
+        open_ready_reply(mut s, 0)
+        assert s.tabs.len() == 1
+        // Once an answer is queued by the person, the stored text goes away.
+        s.queue.push(Queued { id: "q", when: s.seconds + 60, draft: Draft { thread: "a" } })
+        prune_replies(mut s)
+        assert s.prefs.replies.is_empty()
+    }
+}
+
+test "a failed, cancelled or switched model stops the batch without repeating a request" {
+    provide { Platform, Network } {
+        for change in 0..4 {
+            let s = chat_fixture()
+            s.now = 90000 + DAY
+            s.store.mail[0].flags.inbox = true
+            rebuild_mail(mut s)
+            start_replies(mut s)
+            assert batch_step(mut s)
+            s.replies.current = "m123"
+            let job = AnalysisRequest { id: "m123", engine: s.replies.engine, serial: s.replies.serial, purpose: .DraftReply, unattended: true }
+            if change == 0 {
+                assert batch_result(mut s, job, Reply { status: 429, data: "" }) && !s.replies.active && !s.replies.issue.is_empty()
+            } else if change == 1 {
+                // The request disappeared. It counts as failed and isn't sent again.
+                assert batch_step(mut s) && s.replies.failed == 1 && s.replies.queue.is_empty()
+                assert batch_step(mut s) && !s.replies.active && s.replies.issue.starts_with("1 ")
+            } else if change == 2 {
+                s.ai.settings.provider = "gemini"
+                assert batch_step(mut s) && !s.replies.active
+            } else {
+                stop_replies(mut s, "Stopped.")
+                assert !batch_result(mut s, job, reply_fixture_result())
+            }
+            assert s.prefs.replies.is_empty() && s.queue.is_empty() && s.sync.pending.is_empty()
+        }
+        let s = App { sample: false }
+        start_replies(mut s)
+        assert !s.replies.active
+    }
+}
+
+test "every design keeps text and buttons readable in light and dark" {
+    for design in 0..DESIGN_NAMES.len() {
+        for dark in [false, true] {
+            let p = design_palette(dark, 0, design)
+            assert light_paper(p) != dark
+            for surface in [p.paper, p.chrome, p.raised, p.hover] {
+                assert readable_ink(p.ink, paper_luma(surface), 70)
+                assert readable_ink(p.secondary, paper_luma(surface), 45)
+                assert readable_ink(p.muted, paper_luma(surface), 45)
+            }
+            assert readable_ink(p.ink, paper_luma(p.shade), 70) && readable_ink(p.ink, paper_luma(p.selected), 70)
+            assert readable_ink(p.on_button, paper_luma(p.button), 45) && readable_ink(p.action_ink, paper_luma(p.current), 45)
+            for end in [p.rail, p.rail_end] {
+                assert readable_ink(p.rail_ink, paper_luma(end), 70) && readable_ink(p.rail_dim, paper_luma(end), 45)
+            }
+            assert readable_ink(p.rail_on_ink, paper_luma(p.rail_on), 45)
+            let side = rail_palette(p)
+            assert readable_ink(side.red, paper_luma(p.rail), 45)
+            assert readable_ink(side.button, paper_luma(p.rail), 22) && readable_ink(side.on_button, paper_luma(side.button), 45)
+            for accent in 1..ACCENT_NAMES.len() {
+                let tinted = design_palette(dark, accent, design)
+                assert tinted.button == ACCENT_FILLS[accent] && tinted.paper == p.paper
+            }
+        }
+    }
+    let old = std.json.decode<Preferences>(r#"{"appearance":"dark","accent":2}"#)?
+    assert old.design == 0 && old.waiting_days == 5 && old.replies.is_empty()
+    provide { Platform } {
+        let s = App {}
+        settings_action(mut s, .Design(2))
+        settings_action(mut s, .Design(99))
+        assert s.prefs.design == 2 && app_palette(s).paper == design_base(is_dark(s), 2).paper
+    }
+}

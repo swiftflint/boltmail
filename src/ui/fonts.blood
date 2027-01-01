@@ -1,0 +1,45 @@
+namespace boltmail
+
+// The native renderer interprets the high bits alongside the weight, so
+// measuring, drawing and caret hit-testing all resolve the same face.
+priv const MAIL_FACE: i64 = 4096
+priv const SAMPLE_FACE: i64 = 8192
+priv const BUNDLED_FACE: i64 = 12288
+
+priv fn mail_weight(weight: i64) -> i64 {
+    if weight == MONO { MONO } else { MAIL_FACE | weight }
+}
+
+priv struct FontHost {
+    ui: str = "", body: str = "", ui_missing: bool = false, body_missing: bool = false,
+    catalog: i64 = 0, preview: str = "", pending: str = "", due: i64 = 0, preview_missing: bool = false
+}
+
+// Only invalidate widths that depend on the changed family. Parked drafts
+// rewrap lazily on resume, without losing the selection, text or undo stack.
+priv fn sync_fonts(mut s: App, mut host: FontHost) needs { Window } {
+    let refreshed = host.catalog != s.typefaces.refresh_at
+    host.catalog = s.typefaces.refresh_at
+    if host.ui != s.prefs.ui_font || refreshed && host.ui_missing {
+        host.ui = s.prefs.ui_font.clone()
+        host.ui_missing = Window.use_font(0, host.ui) == 0
+        s.chat.entry.width = 0
+        for turn in mut s.chat.turns { turn.width = 0 }
+        s.reader.brief.width = 0
+        if s.form.paragraph_weight < MAIL_FACE { s.form.width = 0 }
+    }
+    if host.body != s.prefs.mail_font || refreshed && host.body_missing {
+        host.body = s.prefs.mail_font.clone()
+        host.body_missing = Window.use_font(1, host.body) == 0
+        s.form.width = 0
+        s.sheet.form.width = 0
+        for tab in mut s.tabs { tab.form.width = 0 }
+        s.conversation.flow.width = 0
+        s.reader.layout.width = 0
+        s.reader.layout.reflow = true
+        s.aid.reference.width = 0
+        s.aid.article.width = 0
+        s.sheet.prior_aid.reference.width = 0
+        s.sheet.prior_aid.article.width = 0
+    }
+}

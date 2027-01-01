@@ -1,0 +1,183 @@
+namespace boltmail
+
+priv const FONT_ROW: i64 = 32
+priv const FONT_HEADER: i64 = 48
+priv const FONT_FOOTER: i64 = 54
+
+@derive(Copy)
+priv struct FontLayout { r: Rect, rows: i64, top: i64, above: bool }
+
+priv fn font_trigger(s: App, target: FontTarget) -> Rect {
+    let end = s.w - settings_margin(s.w)
+    let top = settings_top(s.w) - s.scroll + DESIGN_SPACE + (if target == .Mail { 260 } else { 195 })
+    rect(end - 210, top + 15, 210, 34)
+}
+
+priv fn font_layout(s: App) -> FontLayout {
+    let button = font_trigger(s, s.typefaces.target)
+    let below = s.h - button.y - button.h - 18
+    let over = button.y - 62
+    let bars = FONT_HEADER + FONT_FOOTER
+    let above = below < bars + 4 * FONT_ROW && over > below
+    let room = if above { over } else { below }
+    let count = s.typefaces.results.len().to_i64()
+    let capacity = std.num.clamp((room - bars) / FONT_ROW, 3, 7)
+    let rows = if s.typefaces.loading { capacity } else { std.num.min(capacity, std.num.max(1, count)) }
+    let h = if count == 0 { FONT_HEADER + 58 } else { rows * FONT_ROW + bars }
+    let w = std.num.min(304, s.w - 24)
+    let y = if above { button.y - 6 - h } else { button.y + button.h + 6 }
+    let r = rect(std.num.max(12, button.x + button.w - w), std.num.clamp(y, 8, std.num.max(8, s.h - h - 10)), w, h)
+    let top = std.num.clamp(s.typefaces.top, 0, std.num.max(0, count - rows) * FONT_ROW)
+    FontLayout { r, rows, top, above }
+}
+
+priv fn visible_families(menu: FontLayout, count: u64) -> (u64, u64) {
+    let first = menu.top / FONT_ROW
+    let last = (menu.top + FONT_ROW - 1) / FONT_ROW + menu.rows
+    (first.to_u64(), std.num.min(count, last.to_u64()))
+}
+
+priv fn font_setting(s: App, mut f: Frame, x: i64, y: i64, end: i64, target: FontTarget) needs { Window } {
+    let body = target == .Mail
+    let name = font_name(s.prefs, target)
+    let missing = if body { f.fonts.body_missing } else { f.fonts.ui_missing }
+    let note = if missing { "${name} is unavailable. Using ${default_font()}." }
+        else if body { "Read and compose on this device." } else { "Menus, tabs and controls." }
+    setting_text(f, x, y, end, if body { "envelope-open" } else { "" },
+        if body { "Email body font" } else { "Interface font" }, note, 222)
+    if !body { center("Aa", x, y + 32, 24, 16, BUNDLED_FACE | 550, f.p.icon) }
+    let r = font_trigger(s, target)
+    let action = Action.ChooseFont(target)
+    let opened = s.popup == .Fonts && s.typefaces.target == target
+    let p = f.p
+    let heat = warmth(f, action)
+    let face = blend(p.paper, p.ink, ((if f.dark { 6 } else { 2 }) + tween(0, 4, heat) + tween(0, 5, pressure(f, action))).to_u32())
+    fill(r, 10, if opened { p.action_ink } else { blend(face, p.ink, tween(10, 19, heat).to_u32()) })
+    fill(rect(r.x + 1, r.y + 1, r.w - 2, r.h - 2), 9, face)
+    label(if missing { default_font() } else { name }, r.x + 13, y + 32, r.w - 85, 13, BUNDLED_FACE | 500, p.ink)
+    center("Aa", end - 65, y + 32, 28, 15, if body { mail_weight(500) } else { 500 }, p.secondary)
+    let flip = opened && font_layout(s).above
+    Window.icon("chevron-down", end - 23, y + 26, 12, if opened { p.action_ink } else { p.icon },
+        if flip { -1.0 } else { 1.0 }, 0.0)
+    hit(mut f, r, action)
+}
+
+priv fn font_candidate(s: App, hover: Action) -> Option<u64> {
+    let menu = font_layout(s)
+    if hover is .SelectFont(i) {
+        let (first, last) = visible_families(menu, s.typefaces.results.len())
+        for row in first..last {
+            if s.typefaces.results[row] == i { return .Some(i) }
+        }
+    }
+    let focus = s.typefaces.focus.to_u64()
+    if focus < s.typefaces.results.len() { return .Some(s.typefaces.results[focus]) }
+    .None
+}
+
+// Fast movement through a large catalog only moves the highlight. Wait for
+// the pointer or key repeat to settle before asking the OS for one sample.
+priv fn sync_font_sample(s: App, mut f: Frame) needs { Window } {
+    if s.popup != .Fonts {
+        if !f.fonts.preview.is_empty() {
+            let _ = Window.use_font(2, "")
+            f.fonts.preview = ""
+            f.fonts.preview_missing = false
+        }
+        if !f.fonts.pending.is_empty() { f.fonts.pending = "" }
+        return
+    }
+    let i = font_candidate(s, f.hover) ?? return
+    let name = s.typefaces.families[i].name
+    if name == f.fonts.preview || name == default_font() || name == f.fonts.ui || name == f.fonts.body {
+        f.fonts.pending = ""
+        return
+    }
+    let now = f.motion.clock.now
+    if f.fonts.pending != name {
+        f.fonts.pending = name.clone()
+        f.fonts.due = now + 75
+    }
+    if now < f.fonts.due {
+        if f.motion.clock.next == 0 || f.motion.clock.next > f.fonts.due { f.motion.clock.next = f.fonts.due }
+        return
+    }
+    f.fonts.preview_missing = Window.use_font(2, name) == 0
+    f.fonts.preview = name.clone()
+    f.fonts.pending = ""
+}
+
+priv fn draw_font_sample(s: App, f: Frame, r: Rect, i: u64) needs { Window } {
+    let name = s.typefaces.families[i].name
+    let weight = if name == default_font() { BUNDLED_FACE | 460 } else if name == f.fonts.ui { 460 }
+        else if name == f.fonts.body { mail_weight(460) } else { SAMPLE_FACE | 460 }
+    let cy = r.y + r.h - 24
+    line(r.x + 15, r.y + r.h - 48, r.w - 30, blend(f.p.raised, f.p.ink, 10))
+    if weight == (SAMPLE_FACE | 460) && f.fonts.preview_missing && f.fonts.preview == name {
+        center("Preview unavailable", r.x + 12, cy, r.w - 24, 13, BUNDLED_FACE | 430, f.p.muted)
+    } else {
+        center("A quick note at 9:41", r.x + 12, cy, r.w - 24, 18, weight, f.p.ink)
+    }
+}
+
+priv fn draw_font_picker(s: App, mut f: Frame) needs { Window } {
+    let menu = font_layout(s)
+    let r = menu.r
+    let progress = motion_progress(mut f.motion.clock, s.typefaces.opened, 142)
+    r.y += tween(if menu.above { 6 } else { -6 }, 0, progress)
+    let p = f.p
+    let count = s.typefaces.results.len().to_i64()
+    let end = r.x + r.w
+    let cy = r.y + 21
+    overlay(mut f, r)
+    let native = floating(mut f, r, 14, true)
+    hit(mut f, rect(r.x + 6, r.y + 4, r.w - 12, 36), .FontSearch)
+    glyph("magnifier", r.x + 21, cy, 15, p.icon)
+    let searching = !s.typefaces.search.fields[0].is_empty()
+    entry(mut f, s.typefaces.search, 0, rect(r.x + 37, cy - 16, r.w - (if searching { 72 } else { 94 }), 32),
+        "Search fonts", 14, BUNDLED_FACE | 430, true)
+    if searching { tool(mut f, end - 20, cy, "x", "Clear search", .ClearFontSearch, p.icon) }
+    else if font_name(s.prefs, s.typefaces.target) != "Boltmail Sans" {
+        let reset = rect(end - 62, cy - 13, 54, 26)
+        let heat = warmth(f, .SelectFont(0))
+        if heat > 0 { tint(reset, 8, p.action_ink, tween(0, 20, heat)) }
+        center("Reset", reset.x, cy, reset.w, 12, BUNDLED_FACE | 500, p.action_ink)
+        hit(mut f, reset, .SelectFont(0))
+    } else if !s.typefaces.loading { right("${count}", end - 57, cy, 41, 12, BUNDLED_FACE | 440, p.muted) }
+    line(r.x + 15, r.y + 41, r.w - 30, blend(p.raised, p.ink, 10))
+    if count == 0 {
+        center(if s.typefaces.loading { "Loading fonts…" } else { "No matching fonts" },
+            r.x + 12, r.y + 73, r.w - 24, 14, BUNDLED_FACE | 460, p.secondary)
+        finish_glass(native)
+        return
+    }
+    let selected = font_name(s.prefs, s.typefaces.target)
+    let candidate = font_candidate(s, f.hover) ?? 0
+    let (first, last) = visible_families(menu, s.typefaces.results.len())
+    let list = rect(r.x + 6, r.y + FONT_HEADER, r.w - 12, menu.rows * FONT_ROW)
+    clip(list)
+    for pos in first..last {
+        let i = s.typefaces.results[pos]
+        let name = s.typefaces.families[i].name
+        let current = name == selected
+        let area = rect(list.x, list.y + pos.to_i64() * FONT_ROW - menu.top, list.w, FONT_ROW)
+        let at = area.y + area.h / 2
+        if candidate == i { fill(area, 8, blend(p.raised, p.action_ink, if f.dark { 12 } else { 8 })) }
+        let color = if current { p.action_ink } else { p.ink }
+        label(name, r.x + 17, at, r.w - (if i == 0 { 116 } else { 57 }), 14, BUNDLED_FACE | (if current { 550 } else { 440 }), color)
+        if i == 0 { right("Default", end - 98, at, 56, 12, BUNDLED_FACE | 430, p.muted) }
+        if current { glyph("check", end - 23, at, 14, color) }
+        let y = std.num.max(area.y, list.y)
+        let bottom = std.num.min(area.y + area.h, list.y + list.h)
+        hit(mut f, rect(list.x, y, list.w, bottom - y), .SelectFont(i))
+    }
+    unclip()
+    if menu.rows < count {
+        let track = menu.rows * FONT_ROW - 6
+        let thumb = std.num.max(18, track * menu.rows / count)
+        let offset = (track - thumb) * menu.top / ((count - menu.rows) * FONT_ROW)
+        box(end - 5, r.y + FONT_HEADER + 3 + offset, 3, thumb, 2, blend(p.raised, p.ink, 24))
+    }
+    draw_font_sample(s, f, r, candidate)
+    finish_glass(native)
+}

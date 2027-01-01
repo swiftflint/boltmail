@@ -1,0 +1,109 @@
+namespace boltmail
+
+priv fn dav_child(origin: str, base: str, href: str) -> str fails { WireError } {
+    let path = if href.starts_with(origin) { href[origin.len()..].clone() } else { href.clone() }
+    if !base.ends_with("/") || !path.starts_with(base) || path.starts_with("//") || !safe_header(path) ||
+        path.contains("#") || path.contains("?") || path.contains("\\") || path.contains(" ") { fail WireError { code: 400 } }
+    let bytes = std.enc.percent_decode_bytes(path) ?? fail WireError { code: 400 }
+    let decoded = std.Vec.into_str(move bytes) ?? fail WireError { code: 400 }
+    if !safe_header(decoded) || decoded.contains("\\") { fail WireError { code: 400 } }
+    for p in decoded.split("/") { if p == "." || p == ".." { fail WireError { code: 400 } } }
+    move path
+}
+
+priv fn dav_card(data: str) -> str {
+    let name = ""
+    let addresses: Vec<str> = []
+    for line in dav_unfold(data).lines() {
+        let (key,_,value) = ics_property(line) ?? continue
+        if key == "fn" { name = dav_plain(value) }
+        if key == "email" || key.ends_with(".email") { addresses.push("{\"value\":${quote(value)}}") }
+    }
+    "{\"names\":[{\"displayName\":${quote(name)}}],\"emailAddresses\":[${std.text.join(addresses,",")}]}"
+}
+
+priv fn dav_query(url: str, people: bool) -> str fails { WireError } {
+    if people { return r#"<addressbook-query xmlns="urn:ietf:params:xml:ns:carddav" xmlns:d="DAV:"><d:prop><address-data/></d:prop></addressbook-query>"# }
+    let lo = parameter(url,"timeMin").replace("-","").replace(":","")
+    let hi = parameter(url,"timeMax").replace("-","").replace(":","")
+    if !lo.ends_with("Z") || !hi.ends_with("Z") || ics_wall(lo).is_none() || ics_wall(hi).is_none() { fail WireError { code: 400 } }
+    let body = "<calendar-query xmlns=\"urn:ietf:params:xml:ns:caldav\" xmlns:d=\"DAV:\"><d:prop><d:getetag/>"
+    body.push("<calendar-data><expand start=\"$lo\" end=\"$hi\"/></calendar-data></d:prop>")
+    body.push("<filter><comp-filter name=\"VCALENDAR\"><comp-filter name=\"VEVENT\"><time-range start=\"$lo\" end=\"$hi\"/>")
+    body.push("</comp-filter></comp-filter></filter></calendar-query>")
+    move body
+}
+
+priv fn dav_results(data: [u8], origin: str, base: str, people: bool) -> str fails { WireError } {
+    let nodes = wire_xml(data,250000)?
+    if nodes[0].name != "multistatus" { fail WireError { code: 422 } }
+    let items: Vec<str> = []
+    for i in 0..nodes.len() {
+        if nodes[i].name != "response" { continue }
+        if people {
+            let raw = xml_field(nodes,i,"address-data",false)
+            if !raw.is_empty() { items.push(dav_card(raw)) }
+        } else {
+            let raw = xml_field(nodes,i,"calendar-data",false)
+            if raw.is_empty() { continue }
+            let href = dav_child(origin,base,xml_field(nodes,i,"href",true))?
+            let etag = xml_field(nodes,i,"getetag",false)
+            if (try dav_events(raw,href,etag)) is .Ok(events) {
+                for event in move events { items.push(move event) }
+            }
+        }
+    }
+    let rows = std.text.join(items,",")
+    if people { "{\"connections\":[$rows],\"totalItems\":${items.len()}}" } else { "{\"items\":[$rows]}" }
+}
+
+priv fn dav_call(r: ProviderCall) -> str needs { WireIO,Platform } fails { WireError } {
+    let session = HttpSession {}
+    defer { close_session(mut session) }
+    let people = r.path == "contacts"
+    let url = if people { r.client.carddav.clone() } else { r.client.caldav.clone() }
+    if !dav_collection(url) { fail WireError { code: 400 } }
+    if r.path == "users/me/calendarList" {
+        if url.is_empty() { return "{\"items\":[]}" }
+        return r#"{"items":[{"id":"dav","summary":"Calendar","accessRole":"writer","primary":true}]}"#
+    }
+    let collection = secure_endpoint(url)?
+    let origin = "https://${collection.authority}"
+    let base = collection.path
+    if !base.ends_with("/") { fail WireError { code: 400 } }
+    let login = "${imap_user(r.client)}:${r.secret}"
+    let auth = "Basic ${std.enc.base64_str(login,.Standard)}"
+    if r.method == "GET" {
+        let body = dav_query(r.url,people)?
+        let reply = wire_http(mut session, r.job,"REPORT",url,WireHeaders { auth, mime:"application/xml; charset=utf-8",report:true },body)?
+        return dav_results(reply.data,origin,base,people)?
+    }
+    let fresh = r.method == "POST"
+    let uid = "${random_key() ?? fail WireError { code: -1 }}@boltmail"
+    let prefix = "calendars/dav/events/"
+    let path = if fresh && r.path == "calendars/dav/events" { "$base$uid.ics" }
+        else if !fresh && r.path.starts_with(prefix) { wire_decode(r.path[prefix.len()..].clone())? }
+        else { fail WireError { code: 400 } }
+    if path == base || path.contains("\n") || !fresh && r.etag.is_empty() { fail WireError { code: 409 } }
+    let target = "$origin${dav_child(origin,base,path)?}"
+    let headers = WireHeaders { auth, etag: if fresh { "" } else { r.etag.clone() }, create: fresh }
+    let source = ""
+    if !fresh {
+        source = http_text(wire_http(mut session, r.job,"GET",target,headers,"")?)?
+        if source.is_empty() { fail WireError { code: 409 } }
+        if r.method == "DELETE" {
+            let _ = dav_editable(source)?
+            let _ = wire_http(mut session, r.job,"DELETE",target,headers,"")?
+            return "{}"
+        }
+        if r.method != "PATCH" { fail WireError { code: 400 } }
+    }
+    let data = std.json.Cursor.new(r.body)
+    let guests = sub(data,"attendees")
+    if !valid_document(r.body) || (guests.next_elem() ?? .None).is_some() { fail WireError { code: 400 } }
+    let ical = dav_ics(source,data,uid,Platform.now())?
+    headers.mime = "text/calendar; charset=utf-8"
+    let saved = wire_http(mut session, r.job,"PUT",target,headers,ical)?
+    let events = dav_events(ical,path,saved.etag)?
+    events.get_cloned(0) ?? fail WireError { code: -1 }
+}

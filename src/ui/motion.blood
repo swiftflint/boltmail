@@ -1,0 +1,353 @@
+namespace boltmail
+
+// All timings use the same monotonic timestamp for one paint. Only a
+// transition that still has work to do may request another frame.
+@derive(Copy)
+priv struct MotionClock {
+    now: i64 = 0, next: i64 = 0, enabled: bool = false
+}
+
+priv fn motion_progress(mut clock: MotionClock, start: i64, duration: i64) -> i64 {
+    if !clock.enabled || start < 0 || duration <= 0 || clock.now >= start + duration { return 1000 }
+    let next = std.num.min(start + duration, clock.now + 16)
+    if clock.next == 0 || next < clock.next { clock.next = next }
+    let rest = 1000 - 1000 * std.num.max(0, clock.now - start) / duration
+    // Cubic ease-out. Movement starts immediately, then settles without overshoot.
+    1000 - (rest * rest * rest + 500000) / 1000000
+}
+
+// A linear light pass shares the frame deadline and stops at rest.
+priv fn light_pass(mut clock: MotionClock, start: i64, duration: i64) -> i64 {
+    if !clock.enabled || start < 0 || duration <= 0 || clock.now >= start + duration { return 1000 }
+    let next = std.num.min(start + duration, clock.now + 16)
+    if clock.next == 0 || next < clock.next { clock.next = next }
+    std.num.clamp((clock.now - start) * 1000 / duration, 0, 1000)
+}
+
+priv fn tween(a: i64, b: i64, t: i64) -> i64 {
+    let delta = (b - a) * t
+    a + (delta + (if delta < 0 { -500 } else { 500 })) / 1000
+}
+
+priv struct Slide {
+    origin: Rect = Rect { x: 0, y: 0, w: 0, h: 0 },
+    value: Rect = Rect { x: 0, y: 0, w: 0, h: 0 },
+    goal: Rect = Rect { x: 0, y: 0, w: 0, h: 0 },
+    start: i64 = -1
+}
+
+priv fn slide(mut clock: MotionClock, mut state: Slide, goal: Rect, duration: i64) {
+    if !clock.enabled || state.value.w == 0 || state.value == goal {
+        state.value = goal
+        state.goal = goal
+        state.start = -1
+        return
+    }
+    if goal != state.goal {
+        state.origin = state.value
+        state.goal = goal
+        state.start = clock.now
+    }
+    let t = motion_progress(mut clock, state.start, duration)
+    let a = state.origin
+    state.value = rect(tween(a.x, goal.x, t), tween(a.y, goal.y, t), tween(a.w, goal.w, t), tween(a.h, goal.h, t))
+}
+
+priv struct SwitchPosition { action: Action, position: Slide }
+
+priv struct Motion {
+    keys_version: u64 = 0, keys_at: i64 = -1,
+    chat: bool = false, chat_start: i64 = -1,
+    contact_progress: bool = false,
+    clock: MotionClock = MotionClock {}, reduced: bool = false, ready: bool = false,
+    letter_at: i64 = -1, letter: i64 = 1000,
+    section_at: i64 = -1, section_version: u64 = 0, section: i64 = 1000,
+    event_card: Slide = Slide {}, response: Slide = Slide {},
+    replies: Slide = Slide {}, receipts: Slide = Slide {}, highlights: Slide = Slide {}, progress: Slide = Slide {}, sync_card: Slide = Slide {},
+    brief_at: i64 = -1, brief_light: i64 = 1000, brief_revision: u64 = 0, disclosing: bool = false,
+    brief_wait_at: i64 = -1, brief_mix_at: i64 = -1, brief_mix: i64 = 1000,
+    panel: Slide = Slide {}, tab: Slide = Slide {}, nav: Slide = Slide {},
+    segment: Slide = Slide {}, switches: Vec<SwitchPosition> = [], seen: u64 = 0,
+    page: Page = .Mail, popup: Popup = .None, setup: SetupPage = .Credentials, message: u64 = 0, notice_end: i64 = 0,
+    writing: WritingStage = .People, page_start: i64 = -1, popup_start: i64 = -1, notice_start: i64 = -1,
+    welcome: Welcome = .Off, welcome_at: i64 = -1, reveal: i64 = 1000,
+    last_input: i64 = -1,
+    banner: BannerMotion = BannerMotion {}, sheet: SheetMotion = SheetMotion {},
+    digit: i64 = 0, digit_at: i64 = -1, roll: i64 = 1000,
+    workspace_at: i64 = -1, workspace: i64 = 1000, travel: i64 = 0,
+    account_direction: i64 = 0, account_source: u64 = 0,
+    entry: i64 = 0, rise: i64 = 0, notice: i64 = 0,
+    hot: Action = .None, cool: Action = .None, hot_at: i64 = -1,
+    hover_in: i64 = 1000, hover_out: i64 = 0, from: i64 = 0,
+    turn_at: i64 = -1, turn: i64 = 1000,
+    pressed: Action = .None, pressed_at: i64 = -1, pressure: i64 = 0
+}
+
+priv fn interactive(action: Action) -> bool {
+    !(action is .None | .Background | .EventHint(_) | .Drag | .Dismiss | .ChatText(_) | .ChatResize | .EditText(_, _) | .Field(_) | .ResizeEvent(_, _))
+}
+
+priv fn press_feedback(mut m: Motion, action: Action, now: i64) {
+    if !interactive(action) { return }
+    // A single turn acknowledges a manual refresh. Network latency never
+    // starts a perpetual animation, and repeated taps do not reset its angle.
+    if action == .Refresh && m.turn == 1000 { m.turn_at = now }
+    m.pressed = action
+    m.pressed_at = now
+}
+
+priv fn hover_motion(mut m: Motion, action: Action) {
+    if !m.clock.enabled {
+        m.hot = action
+        m.cool = .None
+        m.hot_at = -1
+        m.hover_in = 1000
+        m.hover_out = 0
+        return
+    }
+    if action != m.hot {
+        m.cool = m.hot
+        m.from = m.hover_in
+        m.hot = action
+        m.hot_at = if interactive(action) || interactive(m.cool) { m.clock.now } else { -1 }
+    }
+    let t = motion_progress(mut m.clock, m.hot_at, 102)
+    m.hover_in = tween(220, 1000, t)
+    m.hover_out = tween(m.from, 0, t)
+    if t == 1000 { m.cool = .None }
+}
+
+priv fn warmth(f: Frame, action: Action) -> i64 {
+    if action == f.hover { f.motion.hover_in }
+    else if action == f.motion.cool { f.motion.hover_out } else { 0 }
+}
+
+priv fn pressure(f: Frame, action: Action) -> i64 {
+    if action == f.motion.pressed { f.motion.pressure } else { 0 }
+}
+
+priv fn switch_position(mut m: Motion, action: Action, on: bool) -> i64 {
+    let i = m.seen
+    if i == m.switches.len() {
+        m.switches.push(SwitchPosition { action, position: Slide {} })
+    } else if m.switches[i].action != action {
+        m.switches[i] = SwitchPosition { action, position: Slide {} }
+    }
+    let dest = rect(if on { 1000 } else { 0 }, 0, 1, 1)
+    slide(mut m.clock, mut m.switches[i].position, dest, 145)
+    m.seen += 1
+    m.switches[i].position.value.x
+}
+
+// Paint the selection underneath all segment labels. Text and click targets
+// remain in their final positions even when direction changes mid-flight.
+priv fn segment_selection(mut f: Frame, r: Rect) needs { Window } {
+    if f.motion.segment.goal.y != r.y { f.motion.segment = Slide {} }
+    slide(mut f.motion.clock, mut f.motion.segment, r, 154)
+    action_face(mut f, f.motion.segment.value, 8, f.p.button, 0, 0, .None)
+}
+
+// Only the portion of a label under the moving selection uses the inverted
+// foreground. At rest each caption needs a single draw and no clipping.
+priv fn segment_caption(f: Frame, r: Rect, text: str, size: i64, weight: i64, idle: u32, view: Option<Rect>) needs { Window } {
+    let face = f.motion.segment.value
+    let cy = r.y + r.h / 2
+    if r == face {
+        center(text, r.x, cy, r.w, size, weight, f.p.on_button)
+        return
+    }
+    center(text, r.x, cy, r.w, size, weight, idle)
+    let overlap = intersect(r, face)
+    if view is .Some(bounds) { overlap = intersect(overlap, bounds) }
+    if overlap.w <= 0 || overlap.h <= 0 { return }
+    clip(overlap)
+    center(text, r.x, cy, r.w, size, weight, f.p.on_button)
+    if view is .Some(bounds) { clip(bounds) } else { unclip() }
+}
+
+// A fresh clock intentionally drops the old hover, selection and message
+// geometry. Only the direction survives the account boundary.
+priv fn account_motion(s: App, previous: u64, now: i64, reduced: bool) -> Motion {
+    let entered = !s.sample && !onboarding(s)
+    let direction = if s.accounts.book.current < previous { -1i64 } else { 1i64 }
+    Motion { reduced, ready: entered, page: s.page,
+        workspace_at: if entered { now } else { -1 },
+        account_direction: if entered { direction } else { 0 }, account_source: previous }
+}
+
+// Offset only the contents of visible rows. Give the first few rows a
+// short stagger and leave the hit areas in their final positions.
+priv fn inbox_travel(mut m: Motion, y: i64) -> i64 {
+    if m.account_direction == 0 { return m.travel }
+    let delay = std.num.clamp((y - 100) / 9, 0, 40)
+    let phase = motion_progress(mut m.clock, m.workspace_at + delay, 180)
+    tween(11 * m.account_direction, 0, phase)
+}
+
+// Trade the calendar and mailbox in one frame. Only the incoming view
+// moves. Preserve the active hit map and never snapshot an email or a draft.
+priv fn workspace_motion(mut m: Motion, s: App, changed: bool) {
+    if !m.clock.enabled || s.popup != .None || s.sheet.open || m.welcome != .Off { m.workspace_at = -1 }
+    else if changed {
+        let from_mail = m.page is .Mail | .Reader | .Lists | .Review | .Deliveries
+        let swap = (from_mail && s.page == .Calendar) || (m.page == .Calendar && s.page == .Mail)
+        m.workspace_at = if swap { m.clock.now } else { -1 }
+    }
+    if changed || m.workspace_at < 0 { m.account_direction = 0 }
+    m.workspace = motion_progress(mut m.clock, m.workspace_at, if m.account_direction != 0 { 220 } else { 184 })
+    if m.workspace == 1000 { m.account_direction = 0 }
+    let distance = if m.account_direction != 0 { 11 * m.account_direction } else if s.page == .Calendar { 8 } else { -8 }
+    m.travel = tween(distance, 0, m.workspace)
+}
+
+priv fn workspace_fade(f: Frame) needs { Window } {
+    if f.motion.workspace == 1000 { return }
+    let account = f.motion.account_direction != 0
+    let veil = tween(if account { 100 } else { 66 }, 0, f.motion.workspace)
+    if veil == 0 { return }
+    tint(rect(f.side, 48, f.w - f.side, f.h - 48), 0, f.p.paper, veil)
+    if !account && f.side > 8 { tint(rect(0, 48, f.side, f.h - 48), 0, rail_palette(f.p).chrome, veil) }
+}
+
+priv fn animate_brief(mut m: Motion, s: App) {
+    let open = !s.reader.collapsed && brief_visible(s)
+    let waiting = open && s.reader.waiting_brief
+    let arrived = m.brief_wait_at >= 0 && open && !waiting
+    let changed = s.reader.revision != m.brief_revision
+    if waiting && m.brief_wait_at < 0 { m.brief_wait_at = m.clock.now }
+    if !waiting { m.brief_wait_at = -1 }
+    if !open || waiting || !m.clock.enabled || s.scroll > 0 {
+        m.brief_at = -1
+        m.brief_mix_at = -1
+    } else if arrived || !m.disclosing || changed {
+        if s.reader.saved_brief && (arrived || m.highlights.value.w == 0 || changed) {
+            m.brief_at = -1
+            m.brief_mix_at = -1
+            m.highlights = Slide {}
+        } else {
+            m.brief_at = m.clock.now
+            m.brief_mix_at = if arrived { m.clock.now } else { -1 }
+            if m.highlights.value.w == 0 { m.highlights.value = rect(0, 0, 1, 1) }
+        }
+    }
+    m.disclosing = open
+    m.brief_revision = s.reader.revision
+    m.brief_mix = motion_progress(mut m.clock, m.brief_mix_at, 245)
+    m.brief_light = light_pass(mut m.clock, m.brief_at, 510)
+    slide(mut m.clock, mut m.highlights, rect(if open { 1000 } else { 0 }, 0, 1, 1), 195)
+}
+
+priv fn begin_motion(mut m: Motion, s: App, hover: Action, now: i64, resized: bool) {
+    let stage = welcome_screen(s)
+    if m.last_input < 0 || stage != m.welcome { m.last_input = now }
+    // The host reports the initial measured window as a resize. Only
+    // resizes of a previously presented frame interrupt the entrance.
+    let can_move = !(resized && m.ready) && !m.reduced && !s.prefs.reduce_motion && s.grid.mode == .Idle
+    let animate = (m.ready || stage != .Off) && s.foreground && can_move
+    m.clock = MotionClock { now, enabled: animate }
+    // A window manager may deliver FocusOut/FocusIn immediately after the
+    // first paint. Keep the entrance time through that handoff, without
+    // scheduling frames while inactive or replaying it on a later focus.
+    let suspended = can_move && !s.foreground && m.ready && stage == m.welcome && m.welcome_at >= 0
+    if !suspended {
+        if !animate || stage == .Off { m.welcome_at = -1 }
+        else if stage != m.welcome { m.welcome_at = now }
+        m.reveal = motion_progress(mut m.clock, m.welcome_at, 230)
+    }
+    let changed = s.page != m.page || stage != m.welcome
+    workspace_motion(mut m, s, changed)
+    m.welcome = stage
+    move_sheet(mut m.clock, mut m.sheet, s)
+    if !animate {
+        m.page_start = -1
+        m.popup_start = -1
+        m.notice_start = -1
+        m.pressed_at = -1
+        m.turn_at = -1
+        m.nav = Slide {}
+        m.segment = Slide {}
+    }
+    if changed || s.popup != m.popup {
+        m.hot = .None
+        m.cool = .None
+        m.hot_at = -1
+    }
+    if changed {
+        m.switches.clear()
+        m.segment = Slide {}
+        if !is_mail(s) { m.nav = Slide {} }
+    }
+    m.seen = 0
+    let writing = if s.page == .Compose { compose_stage(s) } else { WritingStage.People }
+    let progressed = writing != m.writing
+    m.writing = writing
+    if animate && (changed || s.current != m.message && !thread_mode(s) || progressed) {
+        m.page_start = if (s.page is .Reader | .Edit) || (s.page == .Compose && !beside_thread(s)) { now } else { -1 }
+    }
+    let setup_changed = s.popup == .GoogleClient && m.setup != s.oauth.page
+    m.setup = s.oauth.page
+    if s.popup != m.popup { m.event_card = Slide {}; m.response = Slide {} }
+    if animate && (s.popup != m.popup || setup_changed) {
+        m.popup_start = if is_menu(s.popup) || (s.popup is .Preview | .Shortcut | .Provider | .MeetLink | .SyncDetails | .Find | .ReadAll | .Discard | .ConfirmGuests | .Connect | .GoogleClient | .Schedule | .Order | .Appointment) { now } else { -1 }
+    }
+    if animate && s.toast_end != m.notice_end && s.toast_end > s.seconds { m.notice_start = now }
+    let digit = if s.popup == .None { countdown(s) } else { 0i64 }
+    if !animate || digit == 0 || s.toast_end != m.notice_end { m.digit_at = -1 }
+    else if digit != m.digit {
+        // Skip missed digits after sleep. Only the numeral rolls.
+        m.digit_at = if m.digit == digit + 1 { now } else { -1 }
+    }
+    m.digit = digit
+    m.roll = motion_progress(mut m.clock, m.digit_at, 210)
+    m.entry = tween(8, 0, motion_progress(mut m.clock, m.page_start, 155))
+    m.rise = tween(5, 0, motion_progress(mut m.clock, m.popup_start, 126))
+    m.notice = tween(9, 0, motion_progress(mut m.clock, m.notice_start, 170))
+    m.turn = motion_progress(mut m.clock, m.turn_at, 380)
+    m.pressure = 1000 - motion_progress(mut m.clock, m.pressed_at, 135)
+    hover_motion(mut m, hover)
+    let side = rect(0, 0, sidebar(s), 1)
+    if changed || (s.page is .Compose | .Reader) { m.panel = Slide {} }
+    slide(mut m.clock, mut m.panel, side, 182)
+    if !animate || changed || !thread_mode(s) { m.letter_at = -1 }
+    else if s.current != m.message { m.letter_at = now }
+    m.letter = motion_progress(mut m.clock, m.letter_at, 202)
+    if changed || s.conversation.flow.version != m.section_version {
+        m.section_at = if animate && !changed && !s.conversation.flow.folding.is_empty() { now } else { -1 }
+        m.section_version = s.conversation.flow.version
+    }
+    m.section = motion_progress(mut m.clock, m.section_at, 174)
+    if changed || s.current != m.message {
+        m.replies = Slide {}
+        m.highlights = Slide {}
+        m.receipts = Slide {}
+        m.disclosing = false
+        m.brief_at = -1
+        m.brief_wait_at = -1
+        m.brief_mix_at = -1
+    }
+    if s.page == .Reader {
+        slide(mut m.clock, mut m.replies, rect(if s.conversation.expanded { 1000 } else { 0 }, 0, 1, 1), 172)
+        slide(mut m.clock, mut m.receipts, rect(if s.reader.receipts { 1000 } else { 0 }, 0, 1, 1), 165)
+        animate_brief(mut m, s)
+    }
+    if sync_active(s) {
+        let contacts = showing_contacts(s)
+        if contacts != m.contact_progress {
+            m.progress = Slide {}
+            m.contact_progress = contacts
+        }
+        // A static progress indicator has no animation timer. Interpolate
+        // only actual changes to the fill or the card's presentation.
+        slide(mut m.clock, mut m.progress, rect(progress_value(s), 0, 1, 1), 180)
+        let shown = if sync_sidebar(s) { 0i64 } else { 8i64 }
+        slide(mut m.clock, mut m.sync_card, rect(0, shown, 1, 1), 165)
+    } else {
+        m.sync_card.value = rect(0, 8, 1, 1)
+        m.progress = Slide {}
+    }
+    m.page = s.page
+    m.message = s.current
+    m.popup = s.popup
+    m.notice_end = s.toast_end
+    m.ready = true
+}

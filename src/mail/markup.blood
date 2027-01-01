@@ -1,0 +1,351 @@
+namespace boltmail
+
+priv const BOLD_TEXT: u64 = 1
+priv const TITLE_TEXT: u64 = 2
+priv const QUOTED_TEXT: u64 = 4
+priv const CODE_TEXT: u64 = 8
+priv const EMPHASIS: u64 = 16
+priv const MAX_PICTURES: u64 = 32
+
+// A small set of native typography cues. No sender styles, destinations or
+// attributes are passed to a browser. Unknown elements leave readable text.
+priv struct Markup {
+    style: u64 = 0, link: u64 = 0, caption: u64 = 0,
+    space: bool = false, lines: u64 = 0, pre_start: bool = false,
+    marker: str = "", lists: Vec<u64> = [], language: u64 = 0
+}
+
+priv struct FormatTag { name: str, previous: u64 }
+
+priv fn add_link(mut links: Vec<str>, url: str) -> u64 {
+    if url.is_empty() || https_host(url).is_none() { return 0 }
+    for i in 0..links.len() { if links[i] == url { return i + 1 } }
+    if links.len() >= 96 { return 0 }
+    links.push(url.clone())
+    links.len()
+}
+
+priv fn record_span(mut spans: Vec<MailSpan>, start: u64, end: u64, style: u64, link: u64) {
+    if end <= start || (style == 0 && link == 0) { return }
+    if !spans.is_empty() {
+        let i = spans.len() - 1
+        if spans[i].end == start && spans[i].style == style && spans[i].link == link {
+            spans[i].end = end
+            return
+        }
+    }
+    if spans.len() < 4096 { spans.push(MailSpan { start, end, style, link }) }
+}
+
+priv fn plain_links(body: str, mut links: Vec<str>, mut spans: Vec<MailSpan>) {
+    link_range(body, 0, mut links, mut spans)
+}
+
+priv fn link_range(body: str, offset: u64, mut links: Vec<str>, mut spans: Vec<MailSpan>) {
+    let i = offset
+    while i < body.len() && links.len() < 96 {
+        let begin = body.find_from("https://", i) ?? break
+        let end = begin + 8
+        let depth: i64 = 0
+        while end < body.len() {
+            let b = body.byte(end)
+            if b <= 32 || b == 62 || b == 60 || b == 34 { break }
+            if b == 40 { depth += 1 }
+            if b == 41 { if depth == 0 { break }; depth -= 1 }
+            end += 1
+        }
+        i = end
+        while end > begin && (body.byte(end - 1) == 46 || body.byte(end - 1) == 44 || body.byte(end - 1) == 59) { end -= 1 }
+        let link = add_link(mut links, body[begin..end].clone())
+        record_span(mut spans, begin, end, 0, link)
+    }
+}
+
+priv fn close_caption(mut mark: Markup, text: str, mut content: Content) {
+    if mark.link > 0 && text.len() >= mark.caption && text.len() - mark.caption < 2048 &&
+        misleading_link(content.links[mark.link - 1], text[mark.caption..text.len()].clone().trim()) {
+        content.misleading_link = true
+    }
+    mark.link = 0
+}
+
+priv fn markup_space(mut text: str, mut mark: Markup) {
+    if !text.is_empty() {
+        let trailing = if text.ends_with("\n\n") { 2u64 } else if text.ends_with("\n") { 1u64 } else { 0u64 }
+        if mark.lines > trailing {
+            if mark.lines - trailing > 1 { text.push("\n\n") }
+            else { text.push("\n") }
+        } else if mark.space && trailing == 0 { text.push(" ") }
+    }
+    mark.lines = 0
+    mark.space = false
+}
+
+priv fn begin_piece(mut text: str, mut mark: Markup, mut spans: Vec<MailSpan>) {
+    markup_space(mut text, mut mark)
+    if !mark.marker.is_empty() {
+        let at = text.len()
+        text.push(mark.marker)
+        record_span(mut spans, at, text.len(), LIST_MARK, 0)
+        mark.marker = ""
+    }
+}
+
+priv fn preformatted(mut text: str, mut mark: Markup, raw: str, mut spans: Vec<MailSpan>) {
+    let value = code_text(raw)
+    if mark.pre_start {
+        if value.starts_with("\n") { value = value[1..value.len()].clone() }
+        mark.marker = ""
+        begin_piece(mut text, mut mark, mut spans)
+        mark.pre_start = false
+    }
+    let at = text.len()
+    text.push(value)
+    record_span(mut spans, at, text.len(), mark.style, mark.link)
+}
+
+priv fn markup_text(mut text: str, mut mark: Markup, piece: str, mut spans: Vec<MailSpan>) {
+    if piece.is_empty() { return }
+    let raw = if piece.contains("&") { html.decode_entities(piece.clone()) } else { piece.clone() }
+    if raw.is_empty() { return }
+    if mark.style & BLOCK_TEXT != 0 { preformatted(mut text, mut mark, raw, mut spans); return }
+    if raw.byte(0) <= 32 || raw.starts_with("\u{a0}") { mark.space = true }
+    let value = clean_line(raw)
+    if !value.is_empty() {
+        begin_piece(mut text, mut mark, mut spans)
+        let at = text.len()
+        text.push(value)
+        record_span(mut spans, at, text.len(), mark.style, mark.link)
+    }
+    if raw.byte(raw.len() - 1) <= 32 || raw.ends_with("\u{a0}") { mark.space = true }
+}
+
+priv fn element_format(name: str, css: str) -> u64 {
+    match name {
+        "h1" | "h2" => TITLE_TEXT, "h3" => SUMMARY_TEXT | BOLD_TEXT,
+        "b" | "strong" | "h4" | "h5" | "h6" | "th" => BOLD_TEXT,
+        "i" | "em" => EMPHASIS, "code" | "kbd" | "samp" => CODE_TEXT,
+        "pre" => CODE_TEXT | BLOCK_TEXT, "summary" => SUMMARY_TEXT,
+        "blockquote" => QUOTED_TEXT,
+        _ if css.contains("font-weight:bold") || css.contains("font-weight:700") || css.contains("font-weight:600") => BOLD_TEXT,
+        _ => 0
+    }
+}
+
+priv fn pixel_size(raw: str) -> u64 {
+    let size = raw.trim().ascii_lower_str()
+    if size.ends_with("!important") { size = size[0..size.len() - 10].clone() }
+    if size.ends_with("px") { size = size[0..size.len() - 2].clone() }
+    let n = std.num.parse_u64(size) ?? 0
+    if n > 8192 { 0 } else { n }
+}
+
+priv fn image_dimension(tag: str, style: str, key: str) -> u64 {
+    let raw = attr(tag, key)
+    let size = pixel_size(raw)
+    if raw == "0" || raw == "0px" { return 1 }
+    if size > 0 && size <= 2 { return size }
+    for property in style.split(";") {
+        if property.starts_with("$key:") || property.starts_with("max-$key:") {
+            let at = (property.find(":") ?? continue) + 1
+            let value = property[at..property.len()].clone()
+            if value == "0px" || value == "0" { return 1 }
+            let px = pixel_size(value)
+            if px > 0 && (size == 0 || px < size) { size = px }
+        }
+    }
+    size
+}
+
+priv fn html_picture(tag: str, style: str, at: u64, link: u64, mut c: Content) -> bool {
+    let src = attr(tag, "src").trim()
+    if src.is_empty() { src = attr(tag, "data-src").trim() }
+    if src.is_empty() {
+        let set = attr(tag, "srcset").trim()
+        if set.starts_with("https://") || set.starts_with("//") {
+            let end = std.num.min(set.find(",") ?? set.len(), set.find(" ") ?? set.len())
+            src = set[0..end].clone()
+        }
+    }
+    if src.starts_with("//") { src = "https:$src" }
+    if src.starts_with("https://") || src.starts_with("http://") { c.blocked += 1 }
+    // Never cause our own open signal, including when a forwarder strips
+    // image dimensions or when the reader explicitly loads other images.
+    if src.ends_with(".gif") && signed_image_url(src) { return false }
+    if c.pictures.len() >= MAX_PICTURES { return false }
+    if !src.starts_with("cid:") && !src.starts_with("data:image/png;base64,") &&
+        !src.starts_with("data:image/jpeg;base64,") && !src.starts_with("data:image/gif;base64,") &&
+        !src.starts_with("data:image/webp;base64,") && !src.starts_with("data:image/avif;base64,") && https_host(src).is_none() { return false }
+    if style.contains("opacity:0;") || style.ends_with("opacity:0") || style.contains("opacity:0!important") { return false }
+    let width = image_dimension(tag, style, "width")
+    let height = image_dimension(tag, style, "height")
+    if (width > 0 && width <= 2) || (height > 0 && height <= 2) { return false }
+    let alt = bounded(clean_line(attr(tag, "alt")), 200)
+    c.pictures.push(MailPicture { at, link, source: move src, alt, width, height })
+    true
+}
+
+priv fn read_html(source: str, mut content: Content) {
+    let i: u64 = 0
+    let text = ""
+    let mark = Markup {}
+    let sheet = PaperBuilder { enabled: paper_candidate(source) }
+    let stack: Vec<FormatTag> = []
+    while i < source.len() && text.len() < 262144 {
+        let start = source.find_from("<", i) ?? source.len()
+        if start > i {
+            let stop = source.floor_char_boundary(std.num.min(start, i + 262144 - text.len()))
+            if stop == i { break }
+            let before = text.len()
+            markup_text(mut text, mut mark, source[i..stop], mut content.spans)
+            paper_text(mut sheet, text, before, mark.link)
+            if stop != start { break }
+        }
+        if start == source.len() { break }
+        if source[start..source.len()].starts_with("<!--") {
+            let end = source.find_from("-->", start + 4) ?? break
+            i = end + 3
+            continue
+        }
+        let end = tag_end(source, start + 1) ?? break
+        i = end + 1
+        let tag = source[start + 1..end]
+        let p: u64 = 0
+        while p < tag.len() && tag.byte(p) > 32 { p += 1 }
+        if p == 0 || p > 32 { continue }
+        let closing = tag.byte(0) == 47
+        let name = tag[0..p].clone().ascii_lower_str().trim_matches("/")
+        if name.is_empty() { continue }
+        if !closing && (name == "style" || name == "script" || name == "svg" || name == "noscript" ||
+            name == "iframe" || name == "title" || name == "template") {
+            if tag.ends_with("/") { continue }
+            let close = closing_tag(source, name, i) ?? break
+            if sheet.enabled && name == "style" && close - i <= 98304 { paper_styles(mut sheet, source[i..close].clone()) }
+            if name == "script" && close - i <= 131072 && content.schema.len() < 8 &&
+                attr(tag, "type").eq_ignore_ascii_case("application/ld+json") {
+                content.schema.push(source[i..close].clone().trim())
+            }
+            i = close
+            continue
+        }
+        let inline = if !closing && tag.len() < 16384 && tag.contains("=") {
+            attr(tag, "style").ascii_lower_str()
+        } else { "" }
+        let styles = if !closing { paper_css(mut sheet, tag, name, inline) } else { "" }
+        let css = styles.replace(" ", "").replace("\t", "").replace("\r", "").replace("\n", "")
+        if css.contains("display:none") || css.contains("visibility:hidden") {
+            if name != "img" && name != "br" && name != "hr" && !tag.ends_with("/") {
+                if closing_tag(source, name, i) is .Some(close) { i = (tag_end(source, close + 2) ?? break) + 1 }
+            }
+            continue
+        }
+        if name == "img" {
+            if mark.style & BLOCK_TEXT != 0 { continue }
+            if !closing && html_picture(tag, css, text.len(), mark.link, mut content) {
+                paper_tag(mut sheet, name, tag, styles, mark.link, content.pictures.len() - 1)
+                mark.lines = 1
+            }
+            continue
+        }
+        if name == "a" {
+            close_caption(mut mark, text, mut content)
+            if !closing {
+                mark.link = add_link(mut content.links, attr(tag, "href").trim())
+                mark.caption = text.len()
+            }
+        }
+        if sheet.enabled {
+            if closing { paper_close(mut sheet, name) }
+            else { paper_tag(mut sheet, name, tag, styles, mark.link, 0) }
+        }
+        if mark.style & BLOCK_TEXT != 0 {
+            if name == "br" { preformatted(mut text, mut mark, "\n", mut content.spans); continue }
+            if name != "pre" && name != "code" { continue }
+        }
+        if name == "ol" || name == "ul" {
+            if closing { let _ = mark.lists.pop() ?? 0 }
+            else if mark.lists.len() < 24 {
+                let initial = if name == "ul" { 0u64 } else { std.num.clamp(std.num.parse_u64(attr(tag, "start")) ?? 1, 1, 99999) }
+                mark.lists.push(initial)
+            }
+        }
+        if name == "br" { mark.lines = std.num.min(2, mark.lines + 1) }
+        else if name == "p" || name == "hr" || name == "blockquote" || name == "pre" ||
+            name == "h1" || name == "h2" || name == "h3" { mark.lines = 2 }
+        else if name == "div" || name == "tr" || name == "li" || name == "section" || name == "summary" || name == "details" {
+            mark.lines = std.num.max(1, mark.lines)
+            if name == "li" {
+                mark.marker = ""
+                if !closing {
+                    let len = mark.lists.len()
+                    if len > 0 && mark.lists[len - 1] > 0 {
+                        mark.marker = "${mark.lists[len - 1]}. "
+                        mark.lists[len - 1] += 1
+                    } else { mark.marker = "• " }
+                }
+            }
+            if name == "div" { mark.language = if !closing && tag.contains("highlight") { tag_language(tag) } else { 0u64 } }
+        } else if closing && (name == "td" || name == "th") { mark.space = true }
+        if closing {
+            let n = stack.len()
+            while n > 0 {
+                n -= 1
+                if stack[n].name == name {
+                    mark.style = stack[n].previous
+                    stack.truncate(n)
+                    break
+                }
+            }
+        } else if stack.len() < 32 && !tag.ends_with("/") {
+            let style = element_format(name, css)
+            if name == "pre" {
+                mark.pre_start = true
+                let syntax = tag_language(tag)
+                style = style | (if syntax != 0 { syntax } else { mark.language })
+                mark.language = 0
+            } else if name == "code" && mark.style < LANGUAGE { style = style | tag_language(tag) }
+            if style != 0 {
+                stack.push(FormatTag { name, previous: mark.style })
+                mark.style = mark.style | style
+            }
+        }
+    }
+    close_caption(mut mark, text, mut content)
+    content.rich = move text
+    finish_paper(mut sheet, mut content)
+}
+
+priv fn photo_mime(mime: str) -> bool {
+    mime == "image/jpeg" || mime == "image/png" || mime == "image/gif" || mime == "image/webp" || mime == "image/avif"
+}
+
+priv fn content_id(part: std.json.Cursor) -> str {
+    let headers = sub(part, "headers")
+    while (headers.next_elem() ?? .None) is .Some(header) {
+        if field(header, "name").eq_ignore_ascii_case("content-id") {
+            return bounded(clean_line(field(header, "value")).trim_matches("<").trim_matches(">"), 512)
+        }
+    }
+    ""
+}
+
+// Resolve CID references after walking the whole multipart tree, including
+// siblings that appear before the HTML. Never treat a CID as a URL.
+priv fn bind_pictures(mut parts: Content, tail: u64) {
+    for i in 0..parts.attachments.len() {
+        let a = parts.attachments[i]
+        if !photo_mime(a.mime) { continue }
+        let matched = false
+        if !a.cid.is_empty() {
+            for pic in mut parts.pictures {
+                if pic.source == "cid:${a.cid}" {
+                    pic.part = i + 1
+                    matched = true
+                }
+            }
+        }
+        if !matched && parts.pictures.len() < MAX_PICTURES {
+            parts.pictures.push(MailPicture { at: tail, alt: a.name.clone(), part: i + 1 })
+        }
+    }
+}

@@ -1,0 +1,136 @@
+namespace boltmail
+
+// The titlebar is shared by the calendar, reader and compact layouts.
+// AppKit reports the actual trailing edge of the traffic lights.
+priv fn account_control_bounds(s: App, mac: bool) -> Rect {
+    let cx = if mac { s.control_right + 23 } else { 27i64 }
+    rect(cx - 16, s.header_y - 16, 32, 32)
+}
+
+priv fn title_account(s: App, mut f: Frame, mac: bool) needs { Window } {
+    let r = account_control_bounds(s, mac)
+    let cx = r.x + 16
+    let cy = r.y + 16
+    let name = account_name(s)
+    let open = s.popup == .Account && !settings_account_anchor(s)
+    let heat = if open { 1000i64 } else { warmth(f, .Account) }
+    let settle = if f.motion.account_direction != 0 { f.motion.workspace } else { 1000i64 }
+    let size = tween(21, 24, settle) + tween(0, 1, heat) - tween(0, 2, pressure(f, .Account))
+    let halo = if open { f.p.accent } else { f.p.ink }
+    if heat > 0 { tint(rect(cx-15,cy-15,30,30),15,halo,tween(0,36,heat)) }
+    if settle < 1000 { tint(r, 16, f.p.accent, tween(60,0,settle)) }
+    // The badge keeps its page colors, so initials stay clear on any sidebar.
+    let rail = f.p
+    f.p = app_palette(s)
+    person_avatar(s, mut f, name, s.store.account, false, cx, cy, size)
+    f.p = rail
+    if !s.sample && s.sync.paused {
+        circle(cx+9,cy+9,10,f.p.chrome)
+        circle(cx+9,cy+9,6,f.p.yellow)
+    }
+    hit(mut f, r, .Account)
+    if f.hover == .Account && !open {
+        let detail = connection_label(s)
+        hint(mut f, "$name  ·  $detail", cx, cy)
+    }
+}
+
+@derive(Copy, Eq)
+priv struct DotRange { first: u64, count: u64, x: i64, y: i64 }
+priv const DOT_STEP: i64 = 16
+
+// A moving window keeps the current account and its neighbors reachable
+// without laying out a dot for every saved login.
+priv fn account_dots(side: i64, h: i64, count: u64, current: u64) -> DotRange {
+    let limit = if side >= 154 { 7u64 } else { 3u64 }
+    let n = if side < 50 || count < 2 || current >= count { 0u64 } else { std.num.min(limit, count) }
+    let first = std.num.min(current - std.num.min(current, n/2), count - n)
+    DotRange { first, count: n, x: (side - n.to_i64()*DOT_STEP)/2, y: h - 26 }
+}
+
+priv fn draw_account_dots(s: App, mut f: Frame) needs { Window } {
+    let count = account_total(s)
+    let current = s.accounts.book.current
+    let dots = account_dots(f.side, f.h, count, current)
+    if dots.count == 0 { return }
+    let y = dots.y
+    let p = f.p
+    for slot in 0..dots.count {
+        let i = dots.first + slot
+        let cx = dots.x + slot.to_i64()*DOT_STEP + DOT_STEP/2
+        let action = Action.UseAccount(i)
+        let active = i == current
+        let heat = warmth(f, action)
+        let overflow = !active && (slot == 0 && i > 0 || slot+1 == dots.count && i+1 < count)
+        let size = if overflow { 3i64 } else { 5i64 }
+        let color = hover_color(blend(p.chrome,p.ink,31),p.secondary,heat)
+        if !active || f.motion.account_direction != 0 || f.swipe.dragging {
+            circle(cx, y, size + tween(0, 2, heat), color)
+        }
+        hit(mut f, rect(cx-DOT_STEP/2, y-15, DOT_STEP, 30), action)
+        if f.hover == action && !f.swipe.dragging {
+            hint(mut f, account_email(s, i), cx, y-7)
+        }
+    }
+    let x = dots.x + (current-dots.first).to_i64()*DOT_STEP + DOT_STEP/2
+    let shift = if f.motion.account_direction != 0 {
+        let source = std.num.clamp(f.motion.account_source,dots.first,dots.first+dots.count-1)
+        tween((source.to_i64()-current.to_i64())*DOT_STEP,0,f.motion.workspace)
+    } else if f.swipe.dragging && f.motion.clock.enabled { std.num.clamp(f.swipe.travel/3,-14,14) } else { 0i64 }
+    let cx = std.num.clamp(x+shift, dots.x+DOT_STEP/2, dots.x+dots.count.to_i64()*DOT_STEP-DOT_STEP/2)
+    circle(cx,y,7,p.action_ink)
+}
+
+// Gesture state belongs to the window. It survives the mailbox handoff
+// long enough to reject momentum from the gesture that caused the switch.
+priv struct AccountSwipe {
+    last: i64 = 0, accumulated: i64 = 0, latched: bool = false, phased: bool = false,
+    dragging: bool = false, x: i64 = 0, y: i64 = 0, travel: i64 = 0, pressed: Action = .None
+}
+
+priv fn can_swipe_account(s: App) -> bool {
+    account_total(s) > 1 && s.foreground && !onboarding(s) && s.popup == .None &&
+        !s.sheet.open && !s.saving && !s.sync.validating && !s.accounts.adding.active &&
+        !s.selecting && s.grid.mode == .Idle && !s.chat.dragging && sidebar(s) >= 50
+}
+
+priv fn over_account_sidebar(s: App, input: Input) -> bool {
+    input.x >= 0 && input.x < sidebar(s) && input.y >= 48 && input.y < s.h-4
+}
+
+// Key 1 begins a native gesture, 2 ends it, 3 cancels and 4 is a
+// discrete horizontal wheel notch. Unphased trackpads use a short gap.
+priv fn swipe_account(s: App, mut swipe: AccountSwipe, input: Input, now: i64) -> Action {
+    if input.key == 2 || input.key == 3 { swipe = AccountSwipe {}; return .None }
+    if input.key == 1 || input.key == 4 || now < swipe.last || (!swipe.phased && now-swipe.last > 210) {
+        swipe = AccountSwipe { phased: input.key == 1 }
+    }
+    swipe.last = now
+    if !can_swipe_account(s) || !over_account_sidebar(s,input) || input.mods & (ALT | CTRL | BUTTON) != 0 {
+        swipe.latched = true
+        return .None
+    }
+    if swipe.latched || input.delta == 0 { return .None }
+    swipe.accumulated += std.num.clamp(input.delta,-120,120)
+    if std.i64.abs(swipe.accumulated) < 48 && input.key != 4 { return .None }
+    swipe.latched = true
+    cycle_account(s, swipe.accumulated < 0)
+}
+
+priv fn start_account_drag(s: App, mut swipe: AccountSwipe, input: Input, action: Action) -> bool {
+    if (input.kind != CLICK && input.kind != DOUBLE) || !can_swipe_account(s) ||
+        !over_account_sidebar(s,input) || input.y < s.h-44 { return false }
+    if !(action is .UseAccount(_) | .None | .Background) { return false }
+    swipe = AccountSwipe { dragging: true, x: input.x, y: input.y, pressed: action }
+    true
+}
+
+priv fn end_account_drag(s: App, mut swipe: AccountSwipe, input: Input, under: Action) -> Action {
+    let drag = std.mem.replace(mut swipe, AccountSwipe {})
+    if !drag.dragging || !can_swipe_account(s) { return .None }
+    let dx = drag.x-input.x
+    let dy = std.i64.abs(drag.y-input.y)
+    if std.i64.abs(dx) >= 24 && dy*2 < std.i64.abs(dx) { return cycle_account(s,dx < 0) }
+    if std.i64.abs(dx) <= 6 && dy <= 6 && drag.pressed == under && under is .UseAccount(_) { return under }
+    .None
+}

@@ -1,0 +1,34 @@
+namespace boltmail
+
+test "text notifications create timed windows only with a date and two clear clocks" {
+    let m = example_mail()
+    m.subject = "Order #ABC123 arriving tomorrow"
+    m.body = "Delivery between 2:30 PM and 4:30 PM."
+    let o = extract_order(m, [], 0) ?? return assert_failed()
+    assert !o.all_day && o.start == DAY + 870 && o.end == DAY + 990
+    m.body = "Delivery between 07:10 and 10:45 UTC"
+    let ambiguous = extract_order(m, [], 0) ?? return assert_failed()
+    assert ambiguous.all_day && ambiguous.start == DAY
+    m.body = "Delivery window: 18:00–20:00"
+    let evening = extract_order(m, [], 0) ?? return assert_failed()
+    assert !evening.all_day && time_of(evening.start) == 1080
+    assert tracking_url(Order { domain: "amazon.example.net", number: "123456" }).is_empty()
+}
+
+test "third-party tracking is per order, requires approval and stops on request" {
+    let s = App { sample: false, seconds: 200, popup: .Order }
+    s.sync.shippo = "test"
+    s.store.orders.push(Order { key: "t", tracking: "1Z9999999999999999", verified: true, carrier: "ups" })
+    check_carriers(mut s)
+    assert s.sync.background.is_empty()
+    live_consent(mut s, false)
+    assert s.popup == .ConfirmCarrier && s.sync.pending.is_empty()
+    live_consent(mut s, true)
+    assert s.store.orders[0].live && s.sync.pending.len() == 1
+    assert s.sync.pending[0].task == .Carrier && s.sync.pending[0].request.body.is_empty()
+    live_consent(mut s, false)
+    assert !s.store.orders[0].live && s.sync.pending.is_empty()
+    s.store.orders[0].carrier = "amazon"
+    live_consent(mut s, false)
+    assert s.popup != .ConfirmCarrier && s.sync.pending.is_empty()
+}

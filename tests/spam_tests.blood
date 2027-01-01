@@ -1,0 +1,113 @@
+namespace boltmail
+
+priv fn spam_state(engine: Engine) -> App {
+    let s = App { sample: false, bound: "alex@example.test", seconds: 1000 }
+    s.sync.verified = true
+    s.ai.settings.provider = engine_id(engine)
+    s.ai.apple = .Ready
+    let m = example_mail()
+    m.address = "junk@example.test"
+    m.subject = "A free casino bonus is waiting"
+    s.store.mail.push(move m)
+    rebuild_mail(mut s)
+    move s
+}
+
+priv fn model_fixture(engine: Engine, note: str) -> Reply {
+    let data = match engine {
+        .OpenAI => "{\"output\":[{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":${quote(note)}}]}]}",
+        .Gemini => "{\"status\":\"completed\",\"steps\":[{\"type\":\"model_output\",\"content\":[{\"type\":\"text\",\"text\":${quote(note)}}]}]}",
+        .Anthropic => "{\"content\":[{\"type\":\"text\",\"text\":${quote(note)}}]}",
+        _ => note.clone()
+    }
+    Reply { status: 200, data }
+}
+
+priv fn junk_response(engine: Engine) -> Reply {
+    model_fixture(engine, r#"{"category":"spam","summary":"An unsolicited gambling offer."}"#)
+}
+
+test "Apple Intelligence, MCP, OpenAI, Gemini and Anthropic use identical spam checks, Gmail confirmation and undo" {
+    provide { Platform, Network, std.sys.Host } {
+        for engine in [Engine.Automatic, Engine.Mcp, Engine.OpenAI, Engine.Gemini, Engine.Anthropic] {
+            let s = spam_state(engine)
+            let job = AnalysisRequest { id: "p1", engine }
+            let reply = junk_response(engine)
+            assert !s.prefs.auto_spam
+            settings_action(mut s, .SpamRouting)
+            assert s.popup == .AllowSpam && !s.prefs.auto_spam
+            settings_action(mut s, .AllowSpam)
+            assert finish_analysis(mut s, job, reply)
+            assert s.insights[0].group == .Review && !s.store.mail[0].flags.spam
+            let write = next_request(mut s) ?? return assert_failed()
+            assert write.automatic_spam && write.model_spam && write.task == .Modify
+            assert write.request.url.ends_with("/messages/p1/modify")
+            assert write.request.body == r#"{"addLabelIds":["SPAM"],"removeLabelIds":["INBOX"]}"#
+            successful_job(mut s, write, r#"{"id":"p1","labelIds":["SPAM","UNREAD"]}"#)
+            assert s.store.mail[0].flags.spam && !s.store.mail[0].flags.inbox && s.undo_filter
+            undo_change(mut s)
+            assert s.store.mail[0].flags.inbox && !s.store.mail[0].flags.spam && kept(s.prefs, "p1")
+            let undo = next_request(mut s) ?? return assert_failed()
+            assert undo.request.body == r#"{"addLabelIds":["INBOX"],"removeLabelIds":["SPAM"]}"#
+        }
+    }
+}
+
+test "no automatic move for an old message, a standalone model verdict or after a user intervenes" {
+    provide { Platform, Network } {
+        for n in 0..10 {
+            let s = spam_state(.Mcp)
+            s.prefs.auto_spam = n != 0
+            let job = AnalysisRequest { id: "p1", engine: .Mcp, history: n == 1, detail: n == 2 }
+            if n == 3 { s.store.mail[0].subject = "Unrelated personal message" }
+            if n == 4 { s.store.mail[0].in_reply_to = "<previous@mail.test>" }
+            if n == 5 { s.store.mail[0].flags.starred = true }
+            if n == 6 { s.store.mail[0].one_click = true }
+            if n == 7 { s.store.mail[0].labels.push("Label_kept") }
+            if n == 8 { s.store.mail[0].opened = true }
+            let _ = finish_analysis(mut s, job, junk_response(.Mcp))
+            if n == 9 { s.store.mail[0].flags.unread = false }
+            assert next_request(mut s).is_none() && !s.store.mail[0].flags.spam
+        }
+    }
+    assert model_category("spam").is_none()
+}
+
+test "strong local evidence can filter an unauthenticated scam, rejection leaves local flags alone" {
+    let s = spam_state(.Rules)
+    s.prefs.auto_spam = true
+    let m = example_mail()
+    m.id = "new123"
+    m.address = "fake@example.test"
+    m.auth_failed = true
+    m.subject = "Claim your prize and pay a processing fee"
+    let job = Job { task: .Batch, request: pending_batch(), id: "history" }
+    let i = upsert_mail(mut s, move m, job, [])
+    update_insight(mut s, i)
+    let write = next_request(mut s) ?? return assert_failed()
+    assert write.automatic_spam && !write.model_spam
+    reject_job(mut s, write, 403)
+    assert !s.store.mail[i].flags.spam && s.store.mail[i].flags.inbox
+    assert s.ai.queue.is_empty() && s.insights[i].group == .Review
+}
+
+test "a generic no-reply address can be corrected by each classifier while misinformation warnings stay safe" {
+    provide { Platform, Network } {
+        for engine in [Engine.Automatic, Engine.Mcp, Engine.OpenAI, Engine.Gemini, Engine.Anthropic] {
+            let s = spam_state(engine)
+            s.prefs.auto_spam = true
+            let job = AnalysisRequest { id: "p1", engine }
+            s.store.mail[0].address = "no-reply@promos.example"
+            s.store.mail[0].subject = "Instant loan with guaranteed approval"
+            assert classify(s.store.mail[0], []).group == .Updates
+            assert finish_analysis(mut s, job, junk_response(engine))
+            assert s.insights[0].group == .Review
+            let write = next_request(mut s) ?? return assert_failed()
+            assert write.model_spam && write.automatic_spam
+            let m = example_mail()
+            m.address = "notifications@bank.test"
+            m.subject = "Fraud warning. How to avoid an instant loan with guaranteed approval"
+            assert !spam_evidence(m, true)
+        }
+    }
+}

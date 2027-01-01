@@ -1,0 +1,220 @@
+namespace boltmail
+
+test "IMAP matches API IDs, Unicode labels and dates without relying on the envelope Date field" {
+    assert (gmail_hex("1278455344230334865") ?? "") == "11bdfc5cae0c8191"
+    assert (gmail_hex("18446744073709551615") ?? "") == "ffffffffffffffff"
+    assert gmail_hex("18446744073709551616").is_none() && gmail_hex("0").is_none()
+    assert (imap_label_text("P&APo-blico &- &2D3eAA-") ?? "") == "Público & 😀"
+    assert imap_label_text("bad&2D0-").is_none()
+    assert imap_tag("My &- Yours", [Label { id: "Label_5", name: "My & Yours" }]) == "Label_5"
+    assert imap_tag("\\Inbox", []) == "INBOX"
+    assert imap_tag("Inbox", []) == ""
+    assert imap_minutes(" 1-Jan-1970 05:30:59 +0530", 0) == .Some(0)
+    assert imap_minutes("31-Dec-1969 23:00:00 -0100", 120) == .Some(120)
+    assert imap_minutes("30-Feb-2026 12:00:00 +0000", 0).is_none()
+}
+
+priv fn imap_example(header: str) -> str {
+    "* 200 FETCH (X-GM-MSGID 1048575 X-GM-THRID 123 X-GM-LABELS (\\Inbox \"My Project\" \\Important) BODY[HEADER.FIELDS (FROM TO SUBJECT)] {${header.len()}}\r\n$header INTERNALDATE \" 1-Jan-1970 05:30:59 +0530\" UID 123 FLAGS (\\Flagged))\r\n"
+}
+
+test "IMAP handles folded and encoded headers, tagged lines inside literals and fields after the literal" {
+    let s = App {}
+    s.store.labels.push(Label { id: "Label_4", name: "My Project" })
+    let head = "From: =?utf-8?Q?R=C3=A9mi?= <reader@example.com>\r\nSubject: Our new\r\n\tworkflow\r\nTo: me@example.com\r\nAuthentication-Results: mx.google.com; dmarc=pass\r\n* 4 FETCH (x)\r\nA4 OK text\r\n\r\n"
+    let record = imap_example(head)
+    let data = "${record}* 215 EXISTS\r\nA4 OK success\r\n"
+    let spans = imap_records(data, 10) ?? return assert_failed()
+    assert spans.len() == 3 && spans[0].last == record.len() - 2
+    let m = imap_mail(s, data[0..spans[0].last], 0) ?? return assert_failed()
+    assert m.id == "fffff" && m.thread == "7b" && m.when == s.offset
+    assert m.subject == "Our new workflow" && m.sender == "Rémi" && m.address == "reader@example.com"
+    assert m.recipient == "me@example.com" && m.verified && m.flags.important && m.flags.starred && m.flags.inbox
+    assert m.labels.contains("Label_4") && m.flags.unread && !m.loaded && !m.flags.spam
+    assert imap_records(record[0..record.len()-3], 10).is_none()
+    assert imap_records("* 1 FETCH (BODY[] {99999999999}\r\nx)\r\n", 10).is_none()
+    assert imap_records("* 1 FETCH (BODY[] {1}\r\nä)\r\n", 10).is_none()
+    assert imap_records(data, 2).is_none()
+    let no_flags = record.replace("FLAGS (\\Flagged)", "FLAGS (\\Seen)")
+    let draft = imap_mail(s, no_flags[0..no_flags.len() - 2], 2) ?? return assert_failed()
+    assert !draft.flags.unread && !draft.flags.starred && draft.flags.trash
+}
+
+test "IMAP honors localized special-use folders, a hidden mailbox and UID validity" {
+    let folders = "* LIST (\\HasNoChildren \\All) \"/\" \"[Gmail]/Alle Nachrichten\"\r\n* LIST (\\Junk) \"/\" {12}\r\n[Gmail]/Spam\r\nA2 OK done\r\n"
+    let names = imap_folders(folders) ?? return assert_failed()
+    assert names == ["[Gmail]/Alle Nachrichten", "[Gmail]/Spam", ""]
+    assert imap_folders("* LIST () \"/\" \"[Gmail]/All Mail\"\r\n").is_none()
+    let snap = imap_snapshot("* FLAGS (\\Seen)\r\n* 12345 EXISTS\r\n* OK [UIDVALIDITY 117] valid\r\nA3 OK [READ-ONLY] ready\r\n") ?? return assert_failed()
+    assert snap == (12345u64, 117u64)
+    assert imap_snapshot("* 0 EXISTS\r\nA3 OK done\r\n").is_none()
+}
+
+test "IMAP preserves draft handles and verifies list headers with the ordinary Gmail checks" {
+    let s = App {}
+    s.seed.drafts.put("fffff", "draft_token")
+    let head = "From: Weekly <weekly@example.org>\r\nSubject: Highlights\r\nList-Unsubscribe: <https://example.org/list/leave>\r\nList-Unsubscribe-Post: List-Unsubscribe=One-Click\r\nAuthentication-Results: mx.google.com; dkim=pass header.i=@example.org header.s=post header.b=QbcdefgH;\r\n dmarc=pass\r\nDKIM-Signature: v=1; d=example.org; s=post; h=from:list-unsubscribe:list-unsubscribe-post; b=QbcdefgH12\r\n\r\n"
+    let record = imap_example(head)
+    let m = imap_mail(s, record[0..record.len()-2], 0) ?? return assert_failed()
+    assert m.bulk && m.verified && m.one_click && m.flags.draft && m.draft_id == "draft_token"
+    let duplicate = imap_example("From: Someone <other@example.net>\r\n$head")
+    let bad = imap_mail(s, duplicate[0..duplicate.len()-2], 1) ?? return assert_failed()
+    assert !bad.verified && !bad.one_click && bad.flags.spam
+}
+
+priv fn imap_ready() -> App needs { Platform, Network } {
+    let s = early_inbox()
+    s.sync.background.clear()
+    s.sync.imap = true
+    let _ = start_bulk_import(mut s)
+    move s
+}
+
+priv fn imap_select(mut s: App, count: u64, validity: u64) needs { Platform } {
+    bulk_result(mut s, 200, "* LIST (\\All) \"/\" \"All Mail\"\r\n")
+    bulk_result(mut s, 200, "* $count EXISTS\r\n* OK [UIDVALIDITY $validity] valid\r\n")
+}
+
+test "IMAP resume narrows the newest range and restarts only a changed folder" {
+    provide { Platform, Network } {
+        let s = imap_ready()
+        assert s.seed.bulk.phase == .List
+        s.library.book.bulk_next = 1444
+        s.library.book.bulk_validity = 47
+        imap_select(mut s, 5000, 47)
+        assert s.seed.bulk.low == 1189 && s.seed.bulk.high == 1444
+        bulk_result(mut s, -1, "")
+        assert s.seed.bulk.phase == .List && s.library.book.bulk_next == 1444
+        imap_select(mut s, 1030, 47)
+        assert s.seed.bulk.high == 1030
+        bulk_result(mut s, -3, "")
+        imap_select(mut s, 2000, 50)
+        assert s.seed.bulk.high == 2000 && s.seed.bulk.low == 1873
+        bulk_result(mut s, 403, "")
+        assert s.seed.bulk_fallback && s.seed.bulk.phase == .Idle && !s.library.book.complete
+        let ordinary = next_seed(mut s) ?? return assert_failed()
+        assert ordinary.request.url.contains("includeSpamTrash=true")
+    }
+}
+
+test "IMAP never finishes before verifying API IDs, even with partial cached and overlapping folders" {
+    provide { Platform, Network } {
+        let s = imap_ready()
+        s.library.book.remaining = ["fffff","123","missing"]
+        s.library.book.following = "next"
+        bulk_result(mut s, 200, "* LIST (\\All) \"/\" \"All mail\"\r\n* LIST (\\Junk) \"/\" \"Spam\"\r\n* LIST (\\Trash) \"/\" \"Trash\"\r\n")
+        bulk_result(mut s, 200, "* 1 EXISTS\r\n* OK [UIDVALIDITY 13] valid\r\n")
+        let fixture = imap_example("From: A <a@example.org>\r\nSubject: New mail\r\n\r\n")
+        bulk_result(mut s, 200, fixture.clone())
+        assert s.library.book.count == 2 && s.seed.bulk.phase == .Examine && s.library.book.bulk_folder == 1
+        bulk_result(mut s, 200, "* 2 EXISTS\r\n* OK [UIDVALIDITY 3] valid\r\n")
+        let next = fixture.replace("1048575", "291").replace("\\Inbox", "\\Spam")
+        bulk_result(mut s, 200, "$fixture$next")
+        // A busy desktop can yield between these two records.
+        while s.seed.bulk.window.left > 0 { bulk_slice(mut s) }
+        assert s.library.book.count == 3 && s.counts.spam == 1
+        bulk_result(mut s, 200, "* 0 EXISTS\r\n* OK [UIDVALIDITY 9] valid\r\n")
+        assert s.library.book.bulk_folder == 3 && !s.library.book.complete && s.seed.bulk.phase == .Idle
+        let gap = next_seed(mut s) ?? return assert_failed()
+        assert gap.ids == ["missing"] && gap.query == "header"
+        import_response(mut s, gap, multipart_message(server_message("missing", "Hidden from IMAP")))
+        let final = next_seed(mut s) ?? return assert_failed()
+        assert final.request.url.ends_with("pageToken=next")
+        import_response(mut s, final, r#"{"messages":[{"id":"fffff"},{"id":"front"},{"id":"123"}]}"#)
+        assert s.library.book.complete && s.library.book.count == 4 && s.counts.spam == 1
+    }
+}
+
+test "IMAP is opt-in and rejected access returns immediately to ordinary Gmail" {
+    provide { Platform, Network } {
+        let s = early_inbox()
+        s.sync.background.clear()
+        assert !start_bulk_import(mut s)
+        s.sync.imap = true
+        s.library.book.total = 90
+        assert !start_bulk_import(mut s)
+        s.library.book.total = 100000
+        assert start_bulk_import(mut s)
+        bulk_result(mut s, 403, "")
+        assert s.seed.bulk_fallback && !s.sync.paused && s.seed.issue.is_empty()
+        let list = next_seed(mut s) ?? return assert_failed()
+        assert list.task == .Folder && !s.library.book.complete
+    }
+}
+
+test "IMAP work yields without advancing the checkpoint and preserves mail opened during the slice" {
+    provide { Platform, Network } {
+        let s = imap_ready()
+        imap_select(mut s, 400, 18)
+        let data = ""
+        for id in 1u64..257 {
+            data.push(imap_example("From: A <a@example.org>\r\nSubject: Mail $id\r\n\r\n").replace("1048575", "$id"))
+        }
+        bulk_result(mut s, 200, move data)
+        assert s.library.book.bulk_next == 400 && s.library.book.count == 1
+        assert s.seed.bulk.window.left >= 221 && s.seed.bulk.window.left < 256
+        let live = Mail { id: "100", sender: "A", address: "a@example.org", subject: "Current", when: 42 }
+        let block = MailBlock {}
+        assert pack_mail(mut block, live, mail_insight(s, live).group, "ready")
+        assert publish_block(mut s.library, move block)
+        while s.seed.bulk.window.left > 0 { bulk_slice(mut s) }
+        assert s.library.book.bulk_next == 144 && s.library.book.count == 257
+        let index = s.library.lookup.get_str("100")?
+        assert s.library.entries[index].body > 0 && s.library.entries[index].when == 42
+        assert s.seed.bulk.window.wire.is_empty()
+    }
+}
+
+test "IMAP invalid legacy bytes leave healthy UTF8 literals intact for independent indexing" {
+    provide { Platform, Network } {
+        let s = imap_ready()
+        imap_select(mut s, 2, 20)
+        let bad = imap_example("Subject: Damage!\r\n\r\n")
+        let good = imap_example("Subject: Café € 📧\r\n\r\n").replace("1048575", "291")
+        let raw = "$bad$good"
+        let bytes: Vec<u8> = []
+        for i in 0u64..raw.len() { bytes.push(if raw.byte(i) == 33 { 255 } else { raw.byte(i) }) }
+        let data = bulk_text(move bytes) ?? return assert_failed()
+        assert data.len() == raw.len() && data.ends_with(good)
+        bulk_result(mut s, 200, move data)
+        while s.seed.bulk.window.left > 0 { bulk_slice(mut s) }
+        assert s.library.lookup.contains("123") && !s.library.lookup.contains("fffff")
+        assert !s.seed.bulk_fallback && s.library.book.bulk_folder == 3
+    }
+}
+
+test "IMAP splits a short remaining range, recovers its width and leaves oversized mail for verification" {
+    provide { Platform, Network } {
+        let s = imap_ready()
+        imap_select(mut s, 9, 20)
+        bulk_result(mut s, -3, "")
+        imap_select(mut s, 9, 20)
+        assert s.seed.bulk.low == 6 && s.seed.bulk.width == 4
+        let records = ""
+        for id in 6u64..10 {
+            records.push(imap_example("Subject: Mail $id\r\n\r\n").replace("1048575", "$id"))
+        }
+        bulk_result(mut s, 200, move records)
+        while s.seed.bulk.window.left > 0 { bulk_slice(mut s) }
+        assert s.seed.bulk.width == 8 && s.seed.bulk.high == 5 && s.seed.bulk.low == 1
+        for width in [2u64, 1, 256] {
+            bulk_result(mut s, -3, "")
+            assert s.seed.bulk.phase == .List
+            imap_select(mut s, 9, 20)
+            assert s.seed.bulk.width == width
+        }
+        assert s.seed.bulk.high == 4 && s.seed.bulk.skipped
+        let tail = ""
+        for id in 1u64..5 {
+            tail.push(imap_example("Subject: Mail $id\r\n\r\n").replace("1048575", "$id"))
+        }
+        bulk_result(mut s, 200, move tail)
+        while s.seed.bulk.window.left > 0 { bulk_slice(mut s) }
+        let listing = next_seed(mut s) ?? return assert_failed()
+        import_response(mut s, listing, r#"{"messages":[{"id":"4"},{"id":"5"},{"id":"6"}]}"#)
+        let repair = next_seed(mut s) ?? return assert_failed()
+        assert repair.ids == ["5"] && repair.query == "header" && !s.library.book.complete
+        import_response(mut s, repair, multipart_message(server_message("5", "Recovered")))
+        assert s.library.book.complete && s.library.book.count == 10 && s.library.lookup.contains("5")
+    }
+}

@@ -1,0 +1,264 @@
+namespace boltmail
+
+@derive(Copy, Eq)
+priv enum Period { Day, Week, Month, Agenda }
+
+priv const PERIODS: [Period; 4] = [.Day, .Week, .Month, .Agenda]
+
+priv fn period_name(p: Period) -> str {
+    match p { .Day => "Day", .Week => "Week", .Month => "Month", .Agenda => "Agenda" }
+}
+
+priv fn bounds(day: i64, period: Period) -> (i64, i64) {
+    match period {
+        .Day => (day, day + 1),
+        .Week => (week_start(day), week_start(day) + 7),
+        .Month => {
+            let start = week_start(month_start(day))
+            (start, start + 42)
+        },
+        .Agenda => (day, day + 30)
+    }
+}
+
+priv fn shift_day(day: i64, period: Period, by: i64) -> i64 {
+    match period {
+        .Day => day + by, .Week => day + by * 7,
+        .Month => shift_month(day, by), .Agenda => day + by * 30
+    }
+}
+
+@derive(std.Json)
+priv struct Calendar {
+    id: str, name: str, primary: bool = false, writable: bool = false,
+    visible: bool = true, color: str = "", zone: str = "", meet_allowed: bool = false, reminders: Vec<i64> = []
+}
+
+// Companion metadata for the comma-separated guest emails that the editor
+// already uses. Older cached events can omit both arrays.
+@derive(std.Json)
+priv struct EventGuest {
+    name: str = "", status: str = "", resource: bool = false
+}
+
+@derive(std.Json)
+priv struct EventFile {
+    title: str, url: str, mime: str = ""
+}
+
+@derive(std.Json)
+priv struct Event {
+    id: str = "", calendar: str = "primary", etag: str = "",
+    title: str = "", start: i64 = 0, end: i64 = 0, all_day: bool = false,
+    location: str = "", notes: str = "", guests: str = "", response: str = "",
+    guest_info: Vec<EventGuest> = [], guests_omitted: bool = false, files: Vec<EventFile> = [],
+    organizer: str = "", url: str = "", meet: str = "", conference: bool = false, meet_pending: bool = false, uid: str = "", recurring: str = "",
+    repeat: str = "", reminder: i64 = -1, additional_alerts: Vec<i64> = [], utc_start: i64 = 0, color: u64 = 0, editable: bool = true,
+    declined: bool = false, restricted: bool = false, free: bool = false, source_order: str = ""
+}
+
+priv fn overlaps(e: Event, lo: i64, hi: i64) -> bool { e.start < hi && e.end > lo }
+
+priv fn time_range(e: Event) -> str {
+    if e.all_day {
+        if day_of(e.end) == day_of(e.start) + 1 { return "All day" }
+        return "${date_short(day_of(e.start))} – ${date_short(day_of(e.end) - 1)}"
+    }
+    if day_of(e.start) != day_of(e.end) {
+        return "${clock_text(e.start)} – ${date_short(day_of(e.end))}, ${clock_text(e.end)}"
+    }
+    "${clock_text(e.start)}–${clock_text(e.end)}"
+}
+
+priv fn validate_event(e: Event) -> str {
+    if e.title.trim().is_empty() { return "Give this event a title." }
+    if e.title.len() > 1024 || e.notes.len() > 65536 || e.location.len() > 1024 { return "The event details are too long." }
+    if e.end <= e.start { return "End time must follow the start." }
+    if e.all_day && (time_of(e.start) != 0 || time_of(e.end) != 0) { return "Check all-day dates." }
+    if !e.guests.is_empty() && !addresses(e.guests) { return "Use comma-separated guest emails." }
+    if e.reminder < -2 || e.reminder > 40320 { return "Reminders can be up to four weeks early." }
+    if !e.repeat.is_empty() && e.repeat != "DAILY" && e.repeat != "WEEKLY" &&
+        e.repeat != "MONTHLY" && e.repeat != "YEARLY" { return "Choose a repeat interval." }
+    ""
+}
+
+// Timed appointments in one connected overlap group share its column count.
+// The source order is never mutated. Overnight events are clipped per day.
+@derive(Copy)
+priv struct Slot {
+    index: u64, first: i64, last: i64, col: i64 = 0, columns: i64 = 1, bars: i64 = 0
+}
+
+priv struct CalendarDay {
+    cards: Vec<u64> = [], count: i64 = 0, timed: Vec<Slot> = []
+}
+
+// The layout is kept current as sync, invitations, delivery windows and
+// edits arrive. Re-entering the same tab should not expand every occurrence
+// or reschedule the system's reminders a second time.
+priv struct ScheduleView {
+    ready: bool = false, day: i64 = 0, period: Period = .Week, scroll: i64 = 0
+}
+
+priv fn open_calendar(mut s: App) {
+    show_page(mut s, .Calendar)
+    if !s.view_cache.ready || s.sync.calendar_changed || s.view_cache.day != s.day || s.view_cache.period != s.period {
+        rebuild_calendar(mut s)
+        if s.period == .Agenda { s.scroll = s.view_cache.scroll }
+    }
+}
+
+// Navigate once, never reposition a schedule the user is already reading.
+// A remote range may still be arriving. A scroll or drag cancels the intent.
+priv fn navigate_calendar(mut s: App) {
+    s.scroll = 0
+    s.reveal_day = if s.page == .Calendar && s.period == .Day { .Some(s.day) } else { .None }
+    rebuild_calendar(mut s)
+}
+
+priv fn reveal_day_events(mut s: App) {
+    let target = std.mem.replace(mut s.reveal_day, .None) ?? return
+    if target != s.day || s.period != .Day || s.page != .Calendar || s.calendar_days.is_empty() { return }
+    let slots = s.calendar_days[0].timed
+    if slots.is_empty() {
+        if !s.sample && !s.sync.paused && !covered_span(s, target, target + 1) { s.reveal_day = .Some(target) }
+        return
+    }
+    let visible = DAY - grid_extent(s.h)
+    let bottom = s.cal_scroll + visible
+    for slot in slots {
+        let span = std.num.min(30, slot.last - slot.first)
+        if std.num.min(slot.last, bottom) - std.num.max(slot.first, s.cal_scroll) >= span { return }
+    }
+    let lead = std.num.min(120, visible / 3)
+    s.cal_scroll = std.num.clamp(slots[0].first - lead, 0, grid_extent(s.h))
+}
+
+priv fn index_calendar(events: Vec<Event>, day: i64, period: Period) -> Vec<CalendarDay> {
+    let output: Vec<CalendarDay> = []
+    if period == .Agenda { return output }
+    let (a, b) = bounds(day, period)
+    for i in 0..(b - a).to_u64() {
+        let date = a + i.to_i64()
+        let row = CalendarDay {}
+        if period != .Month { row.timed = day_slots(events, date) }
+        output.push(move row)
+    }
+    for i in 0..events.len() {
+        let e = events[i]
+        if (period != .Month && !e.all_day) || e.declined || e.end <= e.start { continue }
+        let start = std.num.max(day_of(e.start), a)
+        let end = std.num.min(day_of(e.end - 1) + 1, b)
+        if end <= start { continue }
+        for j in (start - a).to_u64()..(end - a).to_u64() {
+            output[j].count += 1
+            if period != .Month || output[j].cards.len() < 36 { output[j].cards.push(i) }
+        }
+    }
+    move output
+}
+
+priv fn free_column(mut columns: Vec<i64>, start: i64, end: i64) -> i64 {
+    for i in 0..columns.len() {
+        if columns[i] <= start { columns[i] = end; return i.to_i64() }
+    }
+    columns.push(end)
+    columns.len().to_i64() - 1
+}
+
+priv fn assign_group(mut list: Vec<Slot>, first: u64, end: u64, columns: u64, bars: u64) {
+    for j in first..end {
+        list[j].columns = (columns + bars).to_i64()
+        list[j].bars = bars.to_i64()
+    }
+}
+
+priv fn day_slots(events: Vec<Event>, day: i64) -> Vec<Slot> {
+    let list: Vec<Slot> = []
+    let base = day * DAY
+    for i in 0..events.len() {
+        let e = events[i]
+        if e.all_day || e.declined || !overlaps(e, base, base + DAY) { continue }
+        list.push(Slot { index: i, first: std.num.max(e.start - base, 0), last: std.num.min(e.end - base, DAY) })
+    }
+    list.sort_by { a, b => if a.first == b.first { b.last.cmp(a.last) } else { a.first.cmp(b.first) } }
+    let columns: Vec<i64> = []
+    let bars: Vec<i64> = []
+    let group: u64 = 0
+    let through: i64 = 0
+    for i in 0..list.len() {
+        if list[i].first >= through {
+            assign_group(mut list, group, i, columns.len(), bars.len())
+            columns.clear()
+            bars.clear()
+            group = i
+        }
+        let start = list[i].first
+        let end = list[i].last
+        list[i].col = if events[list[i].index].source_order.is_empty() { free_column(mut columns, start, end) }
+            else { free_column(mut bars, start, end) }
+        through = std.num.max(through, end)
+    }
+    let count = list.len()
+    assign_group(mut list, group, count, columns.len(), bars.len())
+    move list
+}
+
+priv fn delivery_event(o: Order) -> Event {
+    let title = "${o.vendor} delivery"
+    if !o.items.is_empty() && !o.items[0].name.is_empty() {
+        title.push(" · ")
+        title.push(bounded(clean_line(o.items[0].name), 120))
+    }
+    Event { id: "order:${o.key}", calendar: "deliveries", title: move title, start: o.start,
+        end: o.end, all_day: o.all_day, color: 2, editable: false, free: o.all_day, source_order: o.key.clone() }
+}
+
+priv fn calendar_visible(calendars: Vec<Calendar>, key: str) -> bool {
+    for cal in calendars { if cal.id == key || (key == "primary" && cal.primary) { return cal.visible } }
+    true
+}
+
+priv fn appointments(events: Vec<Event>, orders: Vec<Order>, calendars: Vec<Calendar>, day: i64, period: Period) -> Vec<Event> {
+    let (a, b) = bounds(day, period)
+    let out: Vec<Event> = []
+    for e in events {
+        if !calendar_visible(calendars, e.calendar) || e.declined { continue }
+        if overlaps(e, a * DAY, b * DAY) { out.push(e.clone()) }
+        if e.repeat.is_empty() || e.start >= b * DAY { continue }
+        // Local sample events use the same calendar math as navigation.
+        // Google expands real recurring series, including exceptions, itself.
+        let step: i64 = 1
+        if e.repeat == "DAILY" { step = std.num.max(1, a - day_of(e.start) - 1) }
+        if e.repeat == "WEEKLY" { step = std.num.max(1, (a - day_of(e.start)) / 7 - 1) }
+        if e.repeat == "MONTHLY" || e.repeat == "YEARLY" {
+            let origin = std.time.civil_from_days(day_of(e.start))
+            let show = std.time.civil_from_days(a)
+            let months = (show.year.to_i64() - origin.year.to_i64()) * 12 + show.month.to_i64() - origin.month.to_i64()
+            step = std.num.max(1, if e.repeat == "YEARLY" { months / 12 - 1 } else { months - 1 })
+        }
+        for i in 0..48 {
+            let n = step + i.to_i64()
+            let next_day = match e.repeat {
+                "DAILY" => day_of(e.start) + n, "WEEKLY" => day_of(e.start) + 7 * n,
+                "MONTHLY" => shift_month(day_of(e.start), n), "YEARLY" => shift_month(day_of(e.start), 12 * n),
+                _ => break
+            }
+            if next_day >= b { break }
+            let start = next_day * DAY + time_of(e.start)
+            let end = start + e.end - e.start
+            if end <= a * DAY { continue }
+            let copy = e.clone()
+            copy.start = start
+            copy.end = end
+            out.push(move copy)
+        }
+    }
+    if calendar_visible(calendars, "deliveries") {
+        for o in orders {
+            if o.start != 0 && pending_delivery(o) && o.end > a * DAY && o.start < b * DAY { out.push(delivery_event(o)) }
+        }
+    }
+    out.sort_by { x, y => x.start.cmp(y.start) }
+    move out
+}

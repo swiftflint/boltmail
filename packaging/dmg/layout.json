@@ -1,0 +1,16 @@
+{
+  "title": "Boltmail",
+  "format": "UDZO",
+  "icon": "assets/Boltmail.icns",
+  "background": "packaging/dmg/install.png",
+  "icon-size": 116,
+  "text-size": 13,
+  "window": {
+    "position": { "x": 240, "y": 180 },
+    "size": { "width": 580, "height": 320 }
+  },
+  "contents": [
+    { "type": "file", "path": "dist/Boltmail.app", "x": 142, "y": 129 },
+    { "type": "link", "path": "/Applications", "x": 438, "y": 129 }
+  ]
+}

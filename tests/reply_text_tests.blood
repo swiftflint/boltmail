@@ -1,0 +1,126 @@
+namespace boltmail
+
+priv fn personal_reply(body: str) -> Mail {
+    Mail { id: "p1", loaded: true, when: 1, sender: "Sam Rivers", address: "sam@example.test",
+        recipient: "Alex <alex@example.test>", subject: "Re: Studio pass", body: body.clone() }
+}
+
+priv fn relay_reply() -> Mail {
+    let c = Content {}
+    read_html(r##"<table style="background-color:#f6f6f6"><tr><td style="padding:10px">
+        <a href="https://duckduckgo.com/email/report?id=sample">Report Spam</a></td></tr></table>
+        <div>Sent you a DM</div><br><div>Sam</div><div class="gmail_quote"><div class="gmail_attr">
+        On Mon, 28 Dec 2026, 12:00 , &lt;<a href="mailto:private@duck.com">private@duck.com</a>&gt; wrote:</div>
+        <blockquote>Chat works for me.<br>On Mon, Dec 28, 2026, Sam &lt;<br>sam_at_example.test_private@duck.com&gt; wrote:<br>Are you free?</blockquote></div>"##, mut c)
+    Mail { id: "p2", loaded: true, when: 2, sender: "Sam Rivers", address: "sam_at_example.test_private@duck.com",
+        recipient: "private@duck.com", subject: "Re: Studio pass", body: move c.rich, spans: move c.spans, links: move c.links,
+        snippet: "Report Spam Sent you a DM Sam On Mon, 28 Dec 2026, 12:00 , <private@duck.com> wrote: Chat works for me.",
+        pictures: move c.pictures, paper: move c.paper }
+}
+
+test "relay headers and nested replies do not drown the current reply" {
+    let m = relay_reply()
+    let part = reply_slice(m)
+    assert part.history && part.start > 0 && !part.open
+    assert m.body[part.start..part.end].trim().starts_with("Sent you a DM")
+    assert m.body[part.start..part.end].trim().ends_with("Sam")
+    assert m.body[0..part.start].contains("Report Spam") && m.body[part.end..].starts_with("On Mon")
+    assert m.body.contains("Are you free?") && m.links.len() >= 1
+    assert thread_part(m).preview == "Sent you a DM"
+    m.snippet = "Sure, let's meet on Friday. On Fri, 21 Dec 2026, Sam <sam@example.test> wrote: Can we meet?"
+    assert thread_part(m).preview == "Sure, let's meet on Friday."
+}
+
+test "a long wrapped attribution is one boundary even without explicit quote markers" {
+    let lead = "Sure — let's meet. 📩\r\n\r\nSam\r\n"
+    for attribution in ["On Mon, 28 Dec 2026 at 11:59 AM, Sam Rivers <\r\nsam_at_example.test_studio@duck.com> wrote:",
+        "On Mon, 28 Dec 2026 at 11:59 AM,\nSam Rivers <sam@example.test>\nwrote:",
+        "On 28 Dec 2026 at 11:59, Sam wrote:", "Le 28 déc. 2026, Sam <sam@example.test> a écrit :",
+        "El 28/12/2026, Sam <sam@example.test> escribió:", "Am 28.12.2026 schrieb Sam <sam@example.test>:"] {
+        let m = personal_reply("$lead$attribution\nA previous question.\nOn Tue, 1 Jan 2024, Sam <sam@example.test> wrote:\nEarlier again")
+        let part = reply_slice(m)
+        assert part.history && part.end == lead.len() && m.body[0..part.end] == lead
+    }
+}
+
+test "replies keep bottom posting and inline answers, and hide only the final quote" {
+    for body in ["> Did it work?\nYes, it did.", "> Quote only", "Done.\nOn Fri, 1 Nov 2024, Sam wrote:\n> Question\nAlso, I have a question.",
+        "On Tuesday I wrote:\nNothing else.", "I am ready.\nOn our whiteboard Sam wrote:\nHave a great day!",
+        "I am ready.\nOn Mon, 28 Dec 2026, Sam wrote:\n", "No history."] {
+        assert !folded_reply(reply_slice(personal_reply(body)))
+    }
+    let body = "Confirmed.\nOn Monday I can meet.\nOn Mon, 28 Dec 2026, Sam wrote:\n> What time?\nAt 10.\n> Old note"
+    let part = reply_slice(personal_reply(body))
+    assert part.history && body[part.end..] == "> Old note"
+    let another = "Confirmed.\nOn Monday I can meet.\nOn Mon, 28 Dec 2026, Sam wrote:\nWhat time?"
+    let tail = reply_slice(personal_reply(another))
+    assert tail.history && another[tail.end..].starts_with("On Mon,")
+}
+
+test "only verified relay controls can be tucked away on their own" {
+    let m = relay_reply()
+    m.links[0] = "https://duckduckgo.com.example.test/report"
+    assert reply_slice(m).start == 0
+    m.links[0] = "https://duckduckgo.com/example"
+    m.address = "sam@example.test"
+    m.recipient = "alex@example.test"
+    assert reply_slice(m).start == 0
+    let report = personal_reply("Report Spam\nCan you help me locate the button?")
+    report.recipient = "private@duck.com"
+    assert !folded_reply(reply_slice(report))
+}
+
+test "do not collapse forwarded content, lists, suspicious mail, samples of code, or a stand-alone quote" {
+    let m = personal_reply("Hello.\nOn Mon, 28 Dec 2026, Sam wrote:\nAre you free?")
+    m.subject = "Fwd: Studio pass"
+    assert !folded_reply(reply_slice(m))
+    m.subject = "Re: Studio pass"
+    m.bulk = true
+    assert !folded_reply(reply_slice(m))
+    m.bulk = false
+    m.auth_failed = true
+    assert !folded_reply(reply_slice(m))
+    m.auth_failed = false
+    m.spans = [MailSpan { start: 7, end: m.body.len(), style: BLOCK_TEXT, link: 0 }]
+    assert !folded_reply(reply_slice(m))
+    let news = personal_reply("Quote of the day\n> Good morning!")
+    news.subject = "Today in history"
+    assert !folded_reply(reply_slice(news))
+}
+
+test "an Outlook reply needs a complete header block" {
+    let m = personal_reply("Thanks so much!\n\nFrom: Sam\nSent: Monday\nTo: Alex\nSubject: Studio pass\nYou are invited")
+    let part = reply_slice(m)
+    assert part.history && m.body[0..part.end].trim() == "Thanks so much!"
+    assert !folded_reply(reply_slice(personal_reply("Summary\nFrom: Sam\nTo: Alex\nI am writing to you today.")))
+}
+
+
+test "the reader and AI see the authored response while copy and forward keep the complete message" {
+    let m = relay_reply()
+    let state = reader_state(m)
+    assert state.simplified && state.reply.history && state.summary.is_empty() && state.quotes.is_empty()
+    let evidence = assistant_excerpt(m, 1200)
+    assert evidence == "Sent you a DM Sam"
+    let prompt = model_input(m, true)
+    assert prompt.contains("Sent you a DM Sam") && !prompt.contains("Are you free") && !prompt.contains("Report Spam")
+    let form = message_form(m)
+    assert form.fields[0] == m.body && form.fields[0].contains("Are you free?")
+    let wrapped = personal_reply("Sure.\n\nOn 28 Dec 2026 at 12:00,\nSam <\nsam@example.test> wrote:\nMeet tomorrow?")
+    assert assistant_excerpt(wrapped, 1200) == "Sure."
+    assert !model_input(wrapped, true).contains("Meet tomorrow")
+}
+
+test "folding history hides its images without disturbing authored image indices" {
+    let m = relay_reply()
+    let reader = reader_state(m)
+    m.pictures = [MailPicture { at: reader.reply.end + 1, source: "https://example.test/old.png" }]
+    assert !displayed_remote(reader, m)
+    assert folded_image(reader, m, 0) && !folded_image(reader, m, reader.reply.start)
+    reader.reply.open = true
+    assert displayed_remote(reader, m)
+    reader.reply.open = false
+    reader.simplified = false
+    assert displayed_remote(reader, m)
+    assert !folded_image(reader, m, 0)
+}

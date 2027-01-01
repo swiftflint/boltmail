@@ -1,0 +1,206 @@
+namespace boltmail
+
+priv const MAIL_FILE_BYTES: u64 = 25 * 1024 * 1024
+priv const MAIL_UPLOAD_BYTES: u64 = 35 * 1024 * 1024
+priv const MAIL_SIZE_ERROR: str = "Message too large for Gmail. Shorten it or remove a file."
+
+@derive(std.Json)
+priv struct Draft {
+    to: str = "", cc: str = "", bcc: str = "", subject: str = "", text: str = "",
+    draft_id: str = "", thread: str = "", in_reply_to: str = "", references: str = "",
+    attachments: Vec<Attachment> = [], outgoing_mid: str = "", remind: i64 = 0
+}
+
+priv fn valid_mid(value: str) -> bool {
+    if value.len() < 5 || value.len() > 900 || !value.starts_with("<") || !value.ends_with(">") { return false }
+    let inside = value[1..value.len() - 1]
+    if !inside.contains("@") || inside.starts_with("@") || inside.ends_with("@") { return false }
+    for cp in inside.chars() { if cp <= 32 || cp >= 127 || cp == 60 || cp == 62 { return false } }
+    true
+}
+
+priv fn reply_headers(d: Draft) -> str {
+    if !valid_mid(d.in_reply_to) { return "" }
+    let ids: Vec<str> = []
+    for value in d.references.split_whitespace() {
+        if valid_mid(value) && value != d.in_reply_to && !ids.contains(value) { ids.push(value.clone()) }
+    }
+    ids.push(d.in_reply_to.clone())
+    let headers = "In-Reply-To: ${d.in_reply_to}\r\nReferences:"
+    let column: u64 = 11
+    for id in ids {
+        if column + 1 + id.len() > 78 { headers.push("\r\n"); column = 0 }
+        headers.push(" $id")
+        column += 1 + id.len()
+    }
+    headers.push("\r\n")
+    headers
+}
+
+priv fn reply_draft(m: Mail, forward: bool) -> Draft {
+    let prefix = if forward { "Fwd:" } else { "Re:" }
+    let subject = if m.subject.ascii_lower_str().starts_with(prefix.ascii_lower_str()) {
+        m.subject.clone()
+    } else { "$prefix ${m.subject}" }
+    if forward {
+        return Draft { subject, text: "\n\n---------- Forwarded message ----------\nFrom: ${m.sender} <${m.address}>\nSubject: ${m.subject}\n\n${m.body}" }
+    }
+    let to = if email_address(m.reply_to) { m.reply_to.clone() } else { m.address.clone() }
+    let references = if m.references.is_empty() && valid_mid(m.in_reply_to) { m.in_reply_to.clone() } else { m.references.clone() }
+    Draft { to, subject, thread: m.thread.clone(), in_reply_to: m.message_id.clone(), references }
+}
+
+priv fn draft_error(d: Draft, sending: bool) -> str {
+    if (sending || !d.to.is_empty()) && !addresses(d.to) { return "Enter a valid recipient address." }
+    if !d.cc.is_empty() && !addresses(d.cc) { return "Check the Cc addresses." }
+    if !d.bcc.is_empty() && !addresses(d.bcc) { return "Check the Bcc addresses." }
+    if !safe_header(d.subject) || d.subject.len() > 900 { return "Check the subject line." }
+    if !safe_header(d.in_reply_to) || d.in_reply_to.len() > 940 || !safe_header(d.references) || d.references.len() > 8192 {
+        return "Invalid reply header."
+    }
+    if d.text.len() > 1048576 { return "Message exceeds the 1 MiB editor limit." }
+    if sending && d.text.trim().is_empty() && d.attachments.is_empty() { return "Write a message or attach a file." }
+    attachment_issue(d)
+}
+
+priv fn attachment_issue(d: Draft) -> str {
+    let size: u64 = 0
+    for a in d.attachments {
+        if a.name.is_empty() || !safe_header(a.name) || a.name.len() > 240 { return "Check the attachment." }
+        if a.size > MAIL_FILE_BYTES - size { return "Attachments exceed 25 MB." }
+        size += a.size
+        if !a.staged.is_empty() {
+            if !a.data.is_empty() || a.size == 0 || a.staged.len() != 43 || !valid_id(a.staged) {
+                return "Check the attachment."
+            }
+        } else if a.data.is_empty() || a.data.len() != (a.size + 2) / 3 * 4 {
+            return "Check the attachment."
+        }
+    }
+    ""
+}
+
+// Split before encoding so each RFC 2047 word fits within 75 bytes, even
+// when the split falls in a multi-byte UTF-8 character.
+priv fn encoded_subject(s: str) -> str {
+    if s.is_ascii() && s.len() < 68 && !s.contains("=?") { return s.clone() }
+    let out = ""
+    let i: u64 = 0
+    while i < s.len() {
+        let end = s.floor_char_boundary(std.num.min(s.len(), i + 42))
+        if i > 0 { out.push("\r\n ") }
+        out.push("=?UTF-8?B?")
+        out.push(std.enc.base64_str(s[i..end], .Standard))
+        out.push("?=")
+        i = end
+    }
+    move out
+}
+
+priv fn wrap64(mut out: str, encoded: str) {
+    let i: u64 = 0
+    while i < encoded.len() {
+        let end = std.num.min(i + 76, encoded.len())
+        out.push(encoded[i..end])
+        out.push("\r\n")
+        i = end
+    }
+}
+
+priv fn mime(d: Draft, from: str) -> Option<str> { wire_mime(d, from, false, "") }
+
+// A tracking image is prepared only when releasing a real send. Neither
+// draft recovery nor Gmail draft saves can contain a live link.
+priv fn wire_mime(d: Draft, from: str, send: bool, pixel: str) -> Option<str> {
+    if !draft_error(d, false).is_empty() || !email_address(from) { return .None }
+    let out = "From: $from\r\nTo: ${d.to}\r\n"
+    if !d.cc.is_empty() { out.push("Cc: ${d.cc}\r\n") }
+    if !d.bcc.is_empty() { out.push("Bcc: ${d.bcc}\r\n") }
+    out.push("Subject: ${encoded_subject(d.subject)}\r\n")
+    if send && valid_mid(d.outgoing_mid) { out.push("Message-ID: ${d.outgoing_mid}\r\n") }
+    out.push(reply_headers(d))
+    out.push("MIME-Version: 1.0\r\n")
+    // '-' and '_' cannot appear in the standard Base64 parts.
+    let boundary = "boltmail_part_01"
+    if !d.attachments.is_empty() {
+        out.push("Content-Type: multipart/mixed; boundary=\"$boundary\"\r\n\r\n--$boundary\r\n")
+    }
+    if send && !pixel.is_empty() {
+        if !signed_image_url(pixel) { return .None }
+        out.push("Content-Type: multipart/alternative; boundary=\"boltmail_alt_01\"\r\n\r\n--boltmail_alt_01\r\n")
+    }
+    out.push("Content-Type: text/plain; charset=UTF-8\r\nContent-Transfer-Encoding: base64\r\n\r\n")
+    let plain = d.text.replace("\r\n", "\n").replace("\r", "\n").replace("\n", "\r\n")
+    wrap64(mut out, std.enc.base64_str(plain, .Standard))
+    if send && !pixel.is_empty() { append_alternative(mut out, plain, pixel) }
+    for file in d.attachments {
+        if !file.data.is_ascii() { return .None }
+        out.push("\r\n--$boundary\r\nContent-Type: application/octet-stream\r\n")
+        out.push("Content-Disposition: attachment; filename*=UTF-8''${encode(file.name)}\r\n")
+        out.push("Content-Transfer-Encoding: base64\r\n\r\n")
+        if file.staged.is_empty() {
+            if file.data.contains("\u{0}") { return .None }
+            wrap64(mut out, file.data)
+        } else {
+            // The streaming transport expands this internal marker into
+            // wrapped Base64. Neither the marker nor its ID goes on the wire.
+            out.push("\u{0}${file.staged}:${file.size}\u{0}")
+        }
+    }
+    if !d.attachments.is_empty() { out.push("\r\n--$boundary--\r\n") }
+    .Some(move out)
+}
+
+priv fn compose_request(d: Draft, from: str, send: bool) -> Option<Request> {
+    message_request(d, from, send, "")
+}
+
+priv fn message_request(d: Draft, from: str, send: bool, pixel: str) -> Option<Request> {
+    if !draft_error(d, send).is_empty() { return .None }
+    for file in d.attachments {
+        if !file.staged.is_empty() { return multipart_request(d, from, send, pixel) }
+    }
+    let raw = std.enc.base64_str(wire_mime(d, from, send, pixel)?, .UrlNoPad)
+    let thread = if valid_id(d.thread) { ",\"threadId\":${quote(d.thread)}" } else { "" }
+    let message = "{\"raw\":\"$raw\"$thread}"
+    if d.draft_id.is_empty() {
+        if send { return .Some(Request { url: "$GMAIL/messages/send", method: "POST", body: message }) }
+        return .Some(Request { url: "$GMAIL/drafts", method: "POST", body: "{\"message\":$message}" })
+    }
+    if !valid_id(d.draft_id) { return .None }
+    if send {
+        .Some(Request { url: "$GMAIL/drafts/send", method: "POST",
+            body: "{\"id\":${quote(d.draft_id)},\"message\":$message}" })
+    } else {
+        .Some(Request { url: "$GMAIL/drafts/${d.draft_id}", method: "PUT", body: "{\"message\":$message}" })
+    }
+}
+
+// Gmail's multipart media upload carries a JSON metadata part followed by
+// message/rfc822. No outer Base64 copy of the complete message is required.
+priv fn multipart_request(d: Draft, from: str, send: bool, pixel: str) -> Option<Request> {
+    let existing = !d.draft_id.is_empty()
+    if existing && !valid_id(d.draft_id) { return .None }
+    let message = if valid_id(d.thread) { "{\"threadId\":${quote(d.thread)}}" } else { "{}" }
+    let meta = if !existing && send { message.clone() }
+        else if existing && send { "{\"id\":${quote(d.draft_id)},\"message\":$message}" }
+        else { "{\"message\":$message}" }
+    let route = if send { if existing { "drafts/send" } else { "messages/send" } }
+        else if existing { "drafts/${d.draft_id}" } else { "drafts" }
+    let method = if existing && !send { "PUT" } else { "POST" }
+    let body = "--boltmail_upload_01\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n$meta\r\n"
+    body.push("--boltmail_upload_01\r\nContent-Type: message/rfc822\r\n\r\n")
+    body.push(wire_mime(d, from, send, pixel)?)
+    body.push("\r\n--boltmail_upload_01--\r\n")
+    // Count the bytes that the upload worker will emit in place of each
+    // marker. A very long message can exceed Gmail's media limit even when
+    // its attachments fit. Never allocate a Base64 copy of a staged file.
+    let bytes = body.len()
+    for a in d.attachments {
+        if a.staged.is_empty() { continue }
+        bytes -= a.staged.len() + 3 + std.text.show(a.size).len()
+        bytes += (a.size + 2) / 3 * 4 + (a.size + 56) / 57 * 2
+    }
+    if bytes > MAIL_UPLOAD_BYTES { return .None }
+    .Some(Request { url: "$UPLOAD/$route?uploadType=multipart", method, body, streaming: true })
+}

@@ -1,0 +1,282 @@
+namespace boltmail
+
+@derive(Copy)
+priv struct ReadingRow { y: i64, natural: i64, height: i64, first: u64, end: u64, quote: bool, history: bool = false, face: u8 = 0, group: u32 = 0, code: u32 = 0, number: u32 = 0, change: u8 = 0 }
+
+@derive(Copy)
+priv struct Fragment { range: TextLine, style: u64, link: u64, x: i64, width: i64 }
+
+@derive(Copy)
+priv struct PlacedImage { index: u64, x: i64 = 0, caption: bool = false, placeholder: bool = false, y: i64, w: i64, h: i64, decoded: bool }
+
+priv struct ReadingLayout {
+    printed: Vec<PaperRun> = [], metrics: Vec<i64> = [],
+    blocks: Vec<CodeBlock> = [], expanded: Vec<u64> = [],
+    groups: Vec<InlineGroup> = [], rows: Vec<ReadingRow> = [], fragments: Vec<Fragment> = [],
+    height: i64 = 0, width: i64 = 0, reflow: bool = true, images: Vec<PlacedImage> = []
+}
+
+priv fn reading_font(style: u64) -> (i64, i64) {
+    let (size, weight) = reading_style(style)
+    (size, mail_weight(weight))
+}
+
+priv fn reading_style(style: u64) -> (i64, i64) {
+    if style == PROFILE_DETAIL { return (14, 420) }
+    if style & BLOCK_TEXT != 0 { return (13, MONO) }
+    if style & TITLE_TEXT != 0 { return (20, 610) }
+    if style & SUMMARY_TEXT != 0 && style & CODE_TEXT == 0 { return (15, 560) }
+    if style & CODE_TEXT != 0 { return (14, MONO) }
+    if style & BOLD_TEXT != 0 { return (16, 620) }
+    if style & EMPHASIS != 0 { return (16, 530) }
+    (16, 400)
+}
+
+priv fn history_row(mut form: Form, mut layout: ReadingLayout, at: u64) {
+    let at_run = layout.fragments.len()
+    form.lines.push(TextLine { start: at, end: at })
+    layout.height += 6
+    layout.rows.push(ReadingRow { y: layout.height, natural: layout.height, height: 32, first: at_run, end: at_run,
+        quote: false, history: true })
+    layout.height += 32
+}
+
+// Cache measured glyph runs across scroll and hover. A change to the
+// message, reading width or text face invalidates the layout.
+priv fn layout_reader(mut form: Form, mut layout: ReadingLayout, m: Mail, part: ReplyText, width: i64) needs { Window } {
+    if width < 32 || form.fields.is_empty() || layout.width == width && layout.printed.is_empty() { return }
+    layout.printed = []
+    layout.metrics = []
+    form.lines.clear()
+    layout.blocks.clear()
+    layout.rows.clear()
+    layout.groups.clear()
+    layout.fragments.clear()
+    layout.width = width
+    layout.height = 0
+    layout.reflow = true
+    let limit = if part.history && !part.open { std.num.min(part.end, form.fields[0].len()) } else { form.fields[0].len() }
+    let text = form.fields[0]
+    let start = std.num.min(reply_begin(part, !m.paper.is_empty()), limit)
+    let offered = false
+    let span: u64 = 0
+    let picture: u64 = 0
+    while picture < m.pictures.len() && m.pictures[picture].at < start { picture += 1 }
+    let profile_end = 0u64
+    let indent: i64 = 0
+    let after_code = false
+    let review = text.contains("· 1") && (text_match(text, "inline comments") || text_match(text, "review comments"))
+    let guess = std.num.clamp(width / 3 + 32, 64, 768).to_u64()
+    while start < limit {
+        let blank: u64 = 0
+        while start < limit && text.byte(start) == 10 { start += 1; blank += 1 }
+        if start == limit { break }
+        if part.history && !offered && start >= part.end {
+            history_row(mut form, mut layout, start)
+            offered = true
+            blank = 1
+        }
+        // Some review generators send an empty summary containing only the
+        // count before each single-item list. Keep the original in Copy All.
+        if review && text[start..limit].starts_with("· 1\n") {
+            let at = start + "· 1\n".len()
+            while at < limit && text.byte(at) == 10 { at += 1 }
+            if text[at..limit].starts_with("• ") { start = at }
+        }
+        let next_item = indent > 0 && text[start..limit].starts_with("• ")
+        if (blank > 1 || after_code) && layout.height > 0 { layout.height += if next_item { 4 } else { 13 } }
+        if blank > 0 || after_code { indent = 0 }
+        after_code = false
+        while span < m.spans.len() && m.spans[span].end <= start { span += 1 }
+        if (start == 0 || blank > 0) && layout.groups.len() < 12 {
+            if inline_group(m, start, span) is .Some(group) && group.until <= limit {
+                let end = group.until
+                measure_inline_group(mut group, width)
+                layout.groups.push(move group)
+                form.lines.push(TextLine { start, end })
+                let k = layout.fragments.len()
+                layout.rows.push(ReadingRow { y: layout.height, natural: layout.height, height: 40, first: k, end: k,
+                    quote: false, group: layout.groups.len().to_u32() })
+                layout.height += 40
+                start = end
+                indent = 0
+                continue
+            }
+        }
+        if span < m.spans.len() && m.spans[span].start <= start {
+            let item = m.spans[span]
+            if item.start == start || item.style & BLOCK_TEXT != 0 {
+                if block_at(m, span) is .Some(block) && block.range.end <= limit {
+                    if layout.height > 0 && blank < 2 { layout.height += 6 }
+                    layout_source(mut form, mut layout, m, block, span)
+                    start = block.range.end
+                    after_code = true
+                    continue
+                }
+            }
+        }
+        let first = layout.fragments.len()
+        let row_start = start
+        let height: i64 = 26
+        let x = indent
+        let face = 0u8
+        while picture < m.pictures.len() && m.pictures[picture].at <= start {
+            if m.pictures[picture].echo && !m.pictures[picture].portrait.is_empty() {
+                let next = text.find_from("\n", start) ?? limit
+                profile_end = profile_description(m, next, span, picture)
+                face = (picture + 1).to_u8()
+                if profile_end <= next { height = 48 }
+                x = 56
+            }
+            picture += 1
+        }
+        let bio = face == 0 && start < profile_end
+        if bio { x = 56; height = 23 }
+        let quote = text.byte(start) == 62 || part.history && start >= part.end
+        while start < limit && text.byte(start) != 10 && x < width - 1 {
+            while span < m.spans.len() && m.spans[span].end <= start { span += 1 }
+            let style: u64 = 0
+            let link: u64 = 0
+            let last = text.floor_char_boundary(std.num.min(limit, start + guess))
+            if span < m.spans.len() {
+                let item = m.spans[span]
+                if item.start <= start {
+                    last = std.num.min(last, item.end)
+                    style = item.style
+                    link = item.link
+                } else { last = std.num.min(last, item.start) }
+            }
+            if last <= start || !text.is_char_boundary(last) { last = std.text.next_grapheme(text, start) }
+            if style & QUOTED_TEXT != 0 { quote = true }
+            if quote && x == 0 { x = 16 }
+            if bio && style == 0 { style = PROFILE_DETAIL }
+            let inline = style & CODE_TEXT != 0 && style & BLOCK_TEXT == 0
+            let pad = if inline { 5i64 } else { 0i64 }
+            let (size, weight) = reading_font(style)
+            let lf = text[start..last].find("\n") ?? last - start
+            let stop = start + lf
+            let end = fit_offset(text, TextLine { start, end: stop }, width - x - 2 * pad - 1, size, weight)
+            if end < stop {
+                let split = end
+                while split > start && text.byte(split - 1) != 32 { split -= 1 }
+                if split > start { end = split }
+                else if start != row_start { break }
+                if end == start { end = std.num.min(stop, std.text.next_grapheme(text, start)) }
+            }
+            let length = Window.measure(text[start..end], size, weight)
+            let range = TextLine { start, end }
+            layout.fragments.push(Fragment { range, style, link, x: x + pad, width: length })
+            height = std.num.max(height, size + 10)
+            start = end
+            x += length + 2 * pad
+            if style & LIST_MARK != 0 { indent = std.num.min(42, x) }
+            if end < stop { break }
+        }
+        form.lines.push(TextLine { start: row_start, end: start })
+        layout.rows.push(ReadingRow { y: layout.height, natural: layout.height, height, first, end: layout.fragments.len(), quote, face })
+        layout.height += height
+    }
+    if folded_reply(part) && !offered { history_row(mut form, mut layout, limit) }
+    if text.is_empty() { layout.height = 26 }
+}
+
+priv fn visible_row(rows: Vec<ReadingRow>, offset: i64) -> u64 {
+    let first: u64 = 0
+    let end = rows.len()
+    while first < end {
+        let i = (first + end) / 2
+        if rows[i].y + rows[i].height <= offset { first = i + 1 }
+        else { end = i }
+    }
+    first
+}
+
+priv fn inline_link(mut f: Frame, m: Mail, link: u64, r: Rect, view: Rect, underline: bool) needs { Window } {
+    if link == 0 || link > m.links.len() { return }
+    let action = Action.Link(link - 1)
+    let target = intersect(r, view)
+    if target.w <= 0 || target.h <= 0 { return }
+    hit(mut f, target, action)
+    if f.hover == action {
+        if underline { line(r.x, r.y + r.h / 2 + 10, r.w, f.p.blue) }
+        hint(mut f, https_host(m.links[link - 1]) ?? "", target.x + target.w / 2, target.y + target.h)
+    }
+}
+
+priv fn letter_disclosure(mut f: Frame, action: Action, open: bool, title: str, x: i64, y: i64, width: i64) needs { Window } {
+    let heat = warmth(f, action)
+    let reveal = if open || f.control == action { 1000i64 } else { heat }
+    let length = std.num.min(width, Window.measure(title, 12, 480) + 36)
+    hit(mut f, rect(x - 4, y + 2, 34 + tween(0, length - 32, reveal), 28), action)
+    let ink = hover_color(f.p.muted, f.p.action_ink, heat)
+    box(x, y + 8, 24, 16, 8, hover_color(f.p.shade, f.p.selected, heat))
+    if open { Window.icon("chevron-down", x + 6, y + 10, 12, ink, -1.0, 0.0) }
+    else { for i in 0i64..3i64 { circle(x + 7 + 5 * i, y + 16, 3, ink) } }
+    if reveal > 0 { label(title, x + tween(26, 31, reveal), y + 16, length - 33, 12, 480, hover_color(f.p.paper, ink, reveal)) }
+}
+
+priv fn quoted_text_control(mut f: Frame, part: ReplyText, x: i64, y: i64, width: i64, thread: bool) needs { Window } {
+    let title = if part.history {
+        if part.open { "Hide quoted text" } else { "Show quoted text" }
+    } else if part.open { "Hide relay details" } else { "Show relay details" }
+    if thread { letter_disclosure(mut f, .ShowHistory, part.open, title, x, y, width); return }
+    let w = std.num.min(width, Window.measure(title, 12, 480) + 43)
+    let target = rect(x - 4, y + 2, w, 28)
+    hit(mut f, target, .ShowHistory)
+    let heat = warmth(f, .ShowHistory)
+    let ink = hover_color(f.p.muted, f.p.action_ink, heat)
+    if heat > 0 { tint(target, 7, f.p.action_ink, tween(0, 15, heat)) }
+    box(x, y + 8, 24, 16, 5, f.p.shade)
+    if part.open { Window.icon("chevron-down", x + 6, y + 10, 12, ink, -1.0, 0.0) }
+    else { for i in 0i64..3i64 { circle(x + 7 + 5 * i, y + 16, 3, ink) } }
+    label(title, x + 30, y + 16, w - 35, 12, 480, ink)
+}
+
+priv fn draw_body(s: App, mut f: Frame, m: Mail, x: i64, y: i64, width: i64, view: Rect) -> i64 needs { Window } {
+    if s.form.fields.is_empty() { return y }
+    let layout = s.reader.layout
+    if !layout.printed.is_empty() { return draw_paper(s, mut f, m, s.form, layout, x, y, width, view) }
+    let p = f.p
+    let text_color = if f.dark { 0xe7e7e7u32 } else { 0x242424u32 }
+    let link_color = if f.dark { 0x79abffu32 } else { 0x185acau32 }
+    let first = visible_row(layout.rows, view.y - y)
+    draw_pictures(s, mut f, m, x, y, width, view)
+    if layout.rows.is_empty() && layout.images.is_empty() && m.pictures.is_empty() {
+        label("No readable text in this message.", x, y + 13, width, 15, 420, p.muted)
+    }
+    for i in first..layout.rows.len() {
+        let row = layout.rows[i]
+        let top = y + row.y
+        if top >= view.y + view.h { break }
+        if row.history {
+            quoted_text_control(mut f, s.reader.reply, x, top, width, thread_mode(s))
+            continue
+        }
+        if row.group > 0 {
+            draw_inline_group(s, mut f, m, layout.groups[row.group.to_u64() - 1], x, top, width, view)
+            continue
+        }
+        if row.code > 0 {
+            draw_source(s, mut f, i, first, x, y, width, view, m)
+            continue
+        }
+        if row.quote { box(x, top, 2, row.height, 1, p.line) }
+        for j in row.first..row.end {
+            let item = layout.fragments[j]
+            let (size, weight) = reading_font(item.style)
+            let ink = if item.link != 0 { link_color } else if item.style & LIST_MARK != 0 { p.muted } else if row.quote || item.style == PROFILE_DETAIL { p.secondary }
+                else if item.style & (TITLE_TEXT | BOLD_TEXT) != 0 { p.ink } else { text_color }
+            let w = if j + 1 == row.end { width - item.x } else { item.width + 1 }
+            let bounds = rect(x + item.x, top, w, row.height)
+            if item.style & CODE_TEXT != 0 {
+                box(bounds.x - 4, top + (row.height - 21) / 2, item.width + 8, 21, 5, p.hover)
+            }
+            colored_run(mut f, s.form, 0, item.range, bounds, view, size, weight, s.popup == .None, false, ink)
+            if item.link != 0 && !s.selecting {
+                let area = rect(bounds.x, top, item.width, row.height)
+                inline_link(mut f, m, item.link, area, view, true)
+            }
+        }
+    }
+    y + layout.height
+}

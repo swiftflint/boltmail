@@ -1,0 +1,110 @@
+namespace boltmail
+
+// Keep these in sync with native/haptics.h. All feedback is initiated on
+// the window thread. Sound cues also reuse these before/after checks.
+priv const HAPTIC_STATE: i32 = 0
+priv const HAPTIC_ALIGN: i32 = 1
+priv const HAPTIC_LEVEL: i32 = 2
+priv const HAPTIC_CONFIRM: i32 = 3
+priv const HAPTIC_TOGGLE: i32 = 4
+
+@derive(Copy, Eq)
+priv enum Tactile { Quiet, Selection(bool), Level(bool), Confirm(u64) }
+
+// Sample the piece of state the action can change. A blocked send, cancelled
+// file picker, or click on the current selection must not feel like success.
+priv fn haptic_marker(s: App, a: Action) -> Tactile {
+    match a {
+        .ChatApprove(_) | .ChatReject(_) | .ChatEdit(_) => .Level(pending_review(s.chat).is_some()),
+        .ChatPerson(_, _) | .ChatCancel(_) => .Selection(session_wait(s.chat).is_some()),
+        .ChatUndo(_) => .Confirm(s.queue.len()),
+        .Account => .Selection(s.popup == .Account),
+        .Collapse => .Level(if s.page is .Calendar | .Edit { s.prefs.calendar_collapsed }
+            else if s.page == .Compose { s.writing_sidebar } else { s.prefs.collapsed }),
+        .Inbox => .Selection(s.page == .Mail),
+        .Calendar => .Selection(s.page == .Calendar),
+        .Period(p) => .Selection(s.period == p),
+        .ToggleChat | .ChatClose => .Level(s.chat.open),
+        .ExpandComposer => if s.sheet.open { .Selection(true) }
+            else { .Level(s.tab < s.tabs.len() && s.tabs[s.tab].expanded) },
+        .New | .Reply | .Forward | .ReplyAll => .Level(s.page == .Compose),
+        .EventReplies => .Selection(s.appointment.answering),
+        .EventGuests => .Level(s.appointment.guests_open),
+        .EventNotes => .Level(s.appointment.notes_open),
+        .ShowHighlights => .Level(s.reader.collapsed),
+        .ShowHistory => .Level(s.reader.reply.open),
+        .Conversation => .Level(s.conversation.expanded),
+        .FoldPart(i) => .Level(i < s.conversation.flow.rows.len() && s.conversation.flow.rows[i].open),
+        .PeekPart(i) => .Selection(thread_mode(s) && s.conversation.current == i && selected_open(s.conversation)),
+        .Theme => .Level(is_dark(s)),
+        .Design(i) => .Selection(s.prefs.design == i),
+        .Accent(i) => .Selection(s.prefs.accent == i),
+        .ReduceMotion => .Level(s.prefs.reduce_motion),
+        .InteractionSounds => .Level(s.interaction_sounds),
+        .Density => .Level(s.prefs.detailed),
+        .ToggleUnread => .Level(s.unread),
+        .JunkFilter => .Level(s.prefs.separate_spam),
+        .CopyEvents => .Level(s.prefs.copy_events),
+        .DesktopAlerts => .Level(s.prefs.desktop_alerts),
+        .Transparency => .Level(s.prefs.opaque),
+        .AutoEvents => .Level(s.prefs.auto_events),
+        .AutoOrders => .Level(s.prefs.auto_orders),
+        .MailAlerts => .Level(s.prefs.mail_alerts),
+        .EventAlerts => .Level(s.prefs.event_alerts),
+        .MailPreviews => .Level(s.prefs.mail_previews),
+        .RemoteImages => .Level(s.prefs.remote_images),
+        .QuickStar(i) => .Selection(i < s.store.mail.len() && s.store.mail[i].flags.starred),
+        .Change(.Star) | .Change(.Unstar) => .Selection(s.current < s.store.mail.len() && s.store.mail[s.current].flags.starred),
+        .Attach | .Detach(_) => .Confirm(s.draft.attachments.len()),
+        .Send | .SetSchedule | .CancelSend | .Unqueue(_) => .Confirm(s.queue.len()),
+        .ToggleCal(i) => .Selection(if i < s.store.calendars.len() { s.store.calendars[i].visible }
+            else if i == s.store.calendars.len() { !s.prefs.hidden.contains("local_deliveries") }
+            else { !s.prefs.hidden.contains(MAIL_CAL) }),
+        .AllDay => .Level(s.editing.all_day),
+        _ => .Quiet
+    }
+}
+
+priv fn haptic_change(before: Tactile, after: Tactile) -> i32 {
+    if before == after { return 0 }
+    match after {
+        .Selection(_) => HAPTIC_ALIGN, .Level(_) => HAPTIC_LEVEL, .Confirm(_) => HAPTIC_CONFIRM, .Quiet => 0
+    }
+}
+
+priv fn haptic(s: App, pulse: i32) needs { Window } {
+    if std.os.macos() && s.foreground && pulse > 0 { let _ = Window.haptic(pulse) }
+}
+
+priv fn tactile_input(input: Input) -> bool {
+    input.kind == CLICK || input.kind == KEY && input.delta >= 0
+}
+
+priv fn user_action(mut s: App, action: Action, input: Input) needs { Window, Platform, Network, std.sys.Fs } {
+    let tactile = tactile_input(input)
+    let secondary = input.kind == DOUBLE || input.kind == RIGHT_CLICK
+    if action != .InteractionSounds && (!s.foreground || action == .None || !(tactile || secondary)) {
+        activate(mut s, action, input)
+        return
+    }
+    let before = haptic_marker(s, action)
+    let page = s.page
+    let folder = s.folder
+    let day = s.day
+    let popup = s.popup
+    let tabs = s.tabs.len()
+    let clean = s.error.is_empty()
+    activate(mut s, action, input)
+    if action == .InteractionSounds { Window.sound(if s.interaction_sounds { -1 } else { 0 }) }
+    let after = haptic_marker(s, action)
+    if tactile { haptic(s, haptic_change(before, after)) }
+    let navigated = page != s.page || folder != s.folder || day != s.day || popup != s.popup || tabs != s.tabs.len()
+    if !s.foreground || secondary && !navigated && before == after { return }
+    if clean && !s.error.is_empty() { sound(s, CUE_ERROR) }
+    else if s.sound_event == 0 {
+        // A second compose tab can open while the first is already active.
+        // The haptic marker alone cannot distinguish that from a no-op.
+        let prior = if navigated && before == after { Tactile.Quiet } else { before }
+        sound(s, action_cue(s, action, prior, after))
+    }
+}

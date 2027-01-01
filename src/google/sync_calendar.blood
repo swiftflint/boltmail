@@ -1,0 +1,262 @@
+namespace boltmail
+
+// A missing event cannot establish availability. Require a recent, complete
+// result for every visible calendar, including calendars with zero events.
+priv struct CalendarRange { id: str, first: i64, last: i64, synced: i64 }
+
+priv const DEVICE_CAL: str = "boltmail:device"
+priv const UPCOMING_DAYS: i64 = 8
+
+priv fn covered_day(s: App, day: i64) -> bool { covered_span(s, day, day + 1) }
+
+priv fn covered_span(s: App, first: i64, last: i64) -> bool {
+    if s.sample { return true }
+    if !s.sync.verified || s.sync.paused { return false }
+    let any = false
+    for cal in s.store.calendars {
+        if !cal.visible || cal.id == "deliveries" { continue }
+        any = true
+        if cal.id == DEVICE_CAL { continue }
+        let found = false
+        for r in s.sync.covered {
+            if r.id == cal.id && r.first <= first && last <= r.last && s.seconds >= r.synced &&
+                s.seconds - r.synced <= 300 { found = true; break }
+        }
+        if !found { return false }
+    }
+    any
+}
+
+priv fn request_calendars(mut s: App) {
+    if !s.sample && !fetching(s.sync, .Calendars, "") {
+        s.sync.cal_next.clear()
+        enqueue(mut s, Job { task: .Calendars, request: calendar_list(""), background: true })
+    }
+}
+
+priv fn ensure_events(mut s: App) {
+    if s.sample || s.sync.paused { return }
+    let (a, b) = bounds(s.day, s.period)
+    let today = day_of(s.now)
+    let current = covered_span(s, today, today + UPCOMING_DAYS)
+    if current && covered_span(s, a, b) { return }
+    if s.sync.active is .Some(job) && same_calendar_view(s, job) { return }
+    for job in s.sync.background { if same_calendar_view(s, job) { return } }
+    request_windows(mut s, current)
+}
+
+priv fn same_calendar_view(s: App, job: Job) -> bool {
+    job.task == .Events && !archive_job(job) && job.day == s.day && job.period == s.period && job.generation == s.sync.generation
+}
+
+priv fn fetch_calendar_span(mut s: App, first: i64, last: i64) {
+    for i in 0..s.store.calendars.len() {
+        let c = s.store.calendars[i]
+        if !c.visible || c.id == DEVICE_CAL { continue }
+        let job = Job { task: .Events, id: c.id.clone(), day: s.day, period: s.period, first, last,
+            request: calendar_window(c.id, first, last, s.zone, ""), generation: s.sync.generation, background: true }
+        enqueue(mut s, move job)
+    }
+}
+
+priv fn request_events(mut s: App) { request_windows(mut s, false) }
+
+priv fn request_windows(mut s: App, current: bool) {
+    if s.sample { return }
+    s.sync.generation += 1
+    s.sync.background.retain { j => j.task != .Events || archive_job(j) }
+    s.sync.cal_events.clear()
+    s.sync.next_calendar = s.seconds + 300
+    let (a, b) = bounds(s.day, s.period)
+    let today = day_of(s.now)
+    let upcoming = today + UPCOMING_DAYS
+    // Merge adjacent views into one request. A jump far into the future
+    // should never fetch the intervening months or drop this week's meetings.
+    if a <= upcoming + 2 && b >= today - 2 {
+        s.sync.covered.clear()
+        fetch_calendar_span(mut s, std.num.min(a, today), std.num.max(b, upcoming))
+    } else {
+        fetch_calendar_span(mut s, a, b)
+        if current {
+            s.sync.covered.retain { r => r.first <= today && r.last >= upcoming }
+            for span in s.sync.covered { s.sync.next_calendar = std.num.min(s.sync.next_calendar, span.synced + 300) }
+        } else {
+            s.sync.covered.clear()
+            fetch_calendar_span(mut s, today, upcoming)
+        }
+    }
+}
+
+priv fn ingest_calendars(mut s: App, root: std.json.Cursor) {
+    let list = parse_calendars(root)
+    for cal in list {
+        if calendar_index(s.sync.cal_next, cal.id).is_some() { continue }
+        let item = cal.clone()
+        if s.prefs.hidden.contains(item.id) { item.visible = false }
+        else if calendar_index(s.store.calendars, cal.id) is .Some(i) { item.visible = s.store.calendars[i].visible }
+        s.sync.cal_next.push(move item)
+    }
+    let next = field(root, "nextPageToken")
+    if !next.is_empty() && s.sync.cal_next.len() < 500 {
+        enqueue(mut s, Job { task: .Calendars, request: calendar_list(next), background: true })
+        return
+    }
+    if imap_client(s.sync.client) && (s.sync.client.caldav.is_empty() || calendar_index(s.store.calendars, DEVICE_CAL).is_some()) {
+        s.sync.cal_next.push(Calendar { id: DEVICE_CAL, name: "On this device", primary: s.sync.client.caldav.is_empty(),
+            visible: !s.prefs.hidden.contains(DEVICE_CAL), writable: s.prefs.keep_cache && !s.sync.session_only })
+    }
+    if !s.sync.cal_next.is_empty() {
+        // Rechecking the same list on launch, account return or manual
+        // refresh must not restart a running or already completed sweep.
+        if !same_archive_sources(s.store.calendars, s.sync.cal_next) {
+            reset_archive(mut s, s.seconds)
+        } else if !s.sync.archive.loading && s.sync.archive.next == 0 {
+            s.sync.archive.next = s.seconds
+        }
+        s.store.calendars = std.mem.replace(mut s.sync.cal_next, [])
+        if s.sync.detached { return }
+        s.store.events.retain { entry => entry.calendar == MAIL_CAL || calendar_index(s.store.calendars, entry.calendar).is_some() }
+        refresh_calendar_view(mut s)
+        request_events(mut s)
+        note_change(mut s)
+    }
+}
+
+priv fn refresh_calendar_view(mut s: App) {
+    if s.popup is .Appointment | .RemoveEvent {
+        if s.event >= s.shown.len() { dismiss(mut s); rebuild_calendar(mut s); return }
+        let id = s.shown[s.event].id.clone()
+        let cal = s.shown[s.event].calendar.clone()
+        let version = s.shown[s.event].etag.clone()
+        rebuild_calendar(mut s)
+        if event_index(s.shown, cal, id) is .Some(index) {
+            if s.shown[index].etag == version { s.event = index; return }
+        }
+        dismiss(mut s)
+        notice(mut s, "The selected event changed. Please open it again.")
+    } else { rebuild_calendar(mut s) }
+}
+
+priv fn keep_outside_span(e: Event, job: Job, ids: Set<str>, today: i64, a: i64, b: i64) -> bool {
+    if e.calendar == MAIL_CAL { return false }
+    if e.calendar != job.id { return true }
+    if ids.contains(e.id) || overlaps(e, job.first * DAY, job.last * DAY) { return false }
+    overlaps(e, today * DAY, (today + UPCOMING_DAYS) * DAY) || overlaps(e, a * DAY, b * DAY)
+}
+
+priv fn ingest_events(mut s: App, job: Job, root: std.json.Cursor) needs { Platform } {
+    if archive_job(job) { receive_archive(mut s, job, root); return }
+    if job.generation != s.sync.generation || job.period != s.period || job.day != s.day { return }
+    let index = calendar_index(s.store.calendars, job.id) ?? return
+    let entries = sub(root, "items")
+    if (entries.kind() ?? .Null) != .Array { s.sync.cal_events.clear(); return }
+    let truncated = false
+    while (entries.next_elem() ?? .None) is .Some(item) {
+        if field(item, "status") == "cancelled" { continue }
+        let event = display_event(item, s.store.calendars[index], index, utc_view(s)) ?? {
+            s.sync.cal_events.clear()
+            notice(mut s, "A calendar event couldn’t be read. Try refreshing.")
+            return
+        }
+        if s.sync.cal_events.len() >= 1500 { truncated = true; break }
+        s.sync.cal_events.push(move event)
+    }
+    let page = field(root, "nextPageToken")
+    if !page.is_empty() && s.sync.cal_events.len() < 1500 && job.page < 15 {
+        let next = Job { task: .Events, id: job.id.clone(), day: s.day, period: s.period,
+            request: calendar_window(job.id, job.first, job.last, s.zone, page), first: job.first, last: job.last, page: job.page + 1,
+            generation: job.generation, background: true }
+        s.sync.background.insert(0, move next) ?? return
+        return
+    }
+    let today = day_of(s.now)
+    let (a, b) = bounds(job.day, job.period)
+    let ids: Set<str> = []
+    for e in s.sync.cal_events { ids.insert(e.id.clone()) }
+    let kept: u64 = 0
+    for e in s.store.events {
+        if keep_outside_span(e, job, ids, today, a, b) { kept += 1 }
+    }
+    if truncated || !page.is_empty() || kept + s.sync.cal_events.len() > 2000 {
+        s.sync.cal_events.clear()
+        notice(mut s, "Too many events. Try a shorter view or fewer calendars.")
+        return
+    }
+    // Publish a complete range together, leaving the previous range available
+    // while pagination is in flight. Sibling calendars retain their own rows.
+    update_cached_view(mut s, job)
+    s.store.events.retain { event => keep_outside_span(event, job, ids, today, a, b) }
+    let complete = std.mem.replace(mut s.sync.cal_events, [])
+    for event in move complete {
+        if event.calendar == job.id { s.store.events.push(move event) }
+    }
+    s.sync.covered.push(CalendarRange { id: job.id.clone(), first: job.first, last: job.last, synced: s.seconds })
+    refresh_calendar_view(mut s)
+    note_change(mut s)
+}
+
+priv fn ingest_invitation(mut s: App, job: Job, root: std.json.Cursor) {
+    let index = calendar_index(s.store.calendars, "primary") ?? return
+    let items = sub(root, "items")
+    while (items.next_elem() ?? .None) is .Some(item) {
+        let event = parse_event(item, s.store.calendars[index], index) ?? continue
+        if event.uid != job.aux { continue }
+        let id = event.id.clone()
+        let cal = event.calendar.clone()
+        put_event(mut s.store, move event)
+        if s.page == .Reader && s.current < s.store.mail.len() && s.store.mail[s.current].id == job.id {
+            show_appointment(mut s, cal, id)
+            request_events(mut s)
+        }
+        return
+    }
+    notice(mut s, "This invitation isn’t on your primary calendar")
+}
+
+priv fn calendar_write_result(mut s: App, job: Job, root: std.json.Cursor) needs { Platform } {
+    if job.task == .DeleteEvent {
+        let (start, end) = if event_index(s.store.events, job.aux, job.id) is .Some(ei) {
+            (s.store.events[ei].start, s.store.events[ei].end)
+        } else { (0i64, 0i64) }
+        remove_cached_event(mut s, job.aux, job.id, start, end)
+        s.sync.archive.staged.retain { e => !(e.calendar == job.aux && e.id == job.id) }
+        remove_event(mut s.store, job.aux, job.id)
+        notice(mut s, "Event removed")
+    } else {
+        let cal_index = calendar_index(s.store.calendars, job.aux) ?? 0
+        let cal = if cal_index < s.store.calendars.len() { s.store.calendars[cal_index].clone() }
+            else { Calendar { id: job.aux.clone(), name: "Primary calendar", writable: true } }
+        if display_event(root, cal, cal_index, utc_view(s)) is .Some(event) {
+            if event_index(s.sync.archive.staged, event.calendar, event.id) is .Some(si) {
+                s.sync.archive.staged[si] = event.clone()
+            }
+            if job.task == .SaveEvent && (job.chat_turn != 0 || job.agent_write) {
+                // A background create must not dismiss or clear whichever
+                // editor the user opened while waiting for Calendar.
+                let meet = job.request.url.contains("conferenceDataVersion=1")
+                if meet && event.meet_pending { watch_meet(mut s, event) }
+                if meet && event.meet.is_empty() && !event.meet_pending { notice(mut s, "Event saved without a Meet link") }
+                put_event(mut s.store, move event)
+            } else if job.task == .SaveEvent {
+                let requested = !s.meet_request.is_empty()
+                let missing = requested && event.meet.is_empty() && !event.meet_pending
+                if requested { watch_meet(mut s, event) }
+                event_saved(mut s, move event)
+                if missing { notice(mut s, "Event saved without a Meet link") }
+            }
+            else { put_event(mut s.store, move event); notice(mut s, "Response sent") }
+        } else {
+            // A successful HTTP response may have an empty representation.
+            // Re-fetch it instead of submitting create twice.
+            if job.task == .SaveEvent && job.chat_turn == 0 && !job.agent_write {
+                s.saving = false
+                s.form = Form {}
+                show_page(mut s, .Calendar)
+            }
+            notice(mut s, "Saved. Refreshing Calendar…")
+        }
+    }
+    note_change(mut s)
+    refresh_calendar_view(mut s)
+    request_events(mut s)
+}

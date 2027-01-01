@@ -1,0 +1,349 @@
+namespace boltmail
+
+priv const REPEATS: [str; 5] = ["", "DAILY", "WEEKLY", "MONTHLY", "YEARLY"]
+priv const ALERTS: [i64; 10] = [-1, 0, 5, 10, 15, 30, 60, 1440, 10080, -2]
+
+priv fn repeat_title(value: str) -> str {
+    match value {
+        "DAILY" => "Every day", "WEEKLY" => "Every week", "MONTHLY" => "Every month",
+        "YEARLY" => "Every year", _ => "Doesn’t repeat"
+    }
+}
+
+priv fn alert_title(minutes: i64) -> str {
+    match minutes {
+        -2 => "No reminder", -1 => "Calendar default", 0 => "At start", 60 => "1 hour before",
+        1440 => "1 day before", 10080 => "1 week before", _ => "$minutes min before"
+    }
+}
+
+priv fn calendar_index(calendars: Vec<Calendar>, key: str) -> Option<u64> {
+    for i in 0..calendars.len() {
+        if calendars[i].id == key || key == "primary" && calendars[i].primary { return .Some(i) }
+    }
+    .None
+}
+
+priv fn event_index(events: Vec<Event>, cal: str, id: str) -> Option<u64> {
+    for i in 0..events.len() {
+        if events[i].calendar == cal && events[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn put_event(mut store: Store, move e: Event) {
+    if event_index(store.events, e.calendar, e.id) is .Some(i) { store.events[i] = move e }
+    else { store.events.push(move e) }
+}
+
+priv fn remove_event(mut store: Store, cal: str, id: str) {
+    store.events.retain { e => e.calendar != cal || e.id != id }
+}
+
+priv fn show_appointment(mut s: App, cal: str, id: str) {
+    let i = event_index(s.store.events, cal, id) ?? return notice(mut s, "Couldn’t find this event")
+    let start = s.store.events[i].start
+    s.day = day_of(start)
+    s.period = .Week
+    s.cal_scroll = std.num.clamp(time_of(start) - 120, 0, 900)
+    show_page(mut s, .Calendar)
+    rebuild_calendar(mut s)
+    let j = event_index(s.shown, cal, id) ?? return notice(mut s, "This calendar or event is hidden")
+    open_appointment(mut s, j, (s.day-week_start(s.day))*(s.w-100)/7+104, 229)
+}
+
+priv fn find_invitation(mut s: App) {
+    if s.current >= s.store.mail.len() { return }
+    let uid = invite_uid(s.store.mail[s.current].invite)
+    if mail_event_for(s.store.invitations, s.store.mail[s.current].id) is .Some(i) {
+        let record = s.store.invitations[i]
+        if record.cancelled { notice(mut s, "This event was cancelled"); return }
+        if record.dismissed || record.suppressed { notice(mut s, "This event is hidden"); return }
+        for event in s.store.events {
+            if same_booking(record, event) || (event.calendar == MAIL_CAL && event.uid == record.uid && event.start == record.start) {
+                let cal = event.calendar.clone()
+                let id = event.id.clone()
+                show_appointment(mut s, cal, id)
+                if !s.sample { ensure_events(mut s) }
+                return
+            }
+        }
+        if record.ticket || s.prefs.hidden.contains(MAIL_CAL) && record.remote.is_empty() {
+            notice(mut s, "Show From Gmail in the Calendars menu to see this event")
+            return
+        }
+        uid = record.uid.clone()
+    }
+    if uid.is_empty() { notice(mut s, "No calendar identifier in this invitation"); return }
+    for i in 0..s.store.events.len() {
+        if s.store.events[i].uid == uid {
+            let cal = s.store.events[i].calendar.clone()
+            let id = s.store.events[i].id.clone()
+            show_appointment(mut s, cal, id)
+            return
+        }
+    }
+    if s.sample { notice(mut s, "Invitation isn’t on your calendar"); return }
+    let url = "${event_path("primary")}?iCalUID=${encode(uid)}&singleEvents=true&maxResults=8&timeZone=${encode(s.zone)}"
+    let mid = s.store.mail[s.current].id.clone()
+    enqueue(mut s, Job { task: .Invite, request: Request { url }, id: mid, aux: uid })
+}
+
+priv fn toggle_calendar(mut s: App, index: u64) {
+    if index > s.store.calendars.len() + 1 || index > s.store.calendars.len() && !s.prefs.auto_events { return }
+    let id = if index == s.store.calendars.len() + 1 { MAIL_CAL.clone() } else { "local_deliveries" }
+    let visible = s.prefs.hidden.contains(id)
+    if index < s.store.calendars.len() {
+        id = s.store.calendars[index].id.clone()
+        visible = !s.store.calendars[index].visible
+        s.store.calendars[index].visible = visible
+        if visible {
+            s.sync.archive.first = 0
+            s.sync.archive.last = 0
+            reset_archive(mut s, s.seconds)
+        }
+    }
+    s.prefs.hidden.retain { item => item != id }
+    if !visible { s.prefs.hidden.push(id) }
+    rebuild_calendar(mut s)
+    note_change(mut s)
+}
+
+priv fn next_slot(s: App) -> i64 {
+    let today = day_of(s.now)
+    let day = if s.page == .Calendar { s.day } else { today }
+    if day == today { return (s.now / 30 + 1) * 30 }
+    day * DAY + 540
+}
+
+priv fn start_edit(mut s: App, move event: Event, creating: bool) {
+    let last = if event.all_day { day_of(event.end) - 1 } else { day_of(event.end) }
+    let time_start = if event.all_day { "09:00" } else { clock_text(event.start) }
+    let time_end = if event.all_day { "10:00" } else { clock_text(event.end) }
+    s.meet_request = ""
+    s.preview_start = .None
+    s.original = if creating { .None } else { .Some(event.clone()) }
+    s.form = Form { fields: [event.title.clone(), iso(day_of(event.start)), time_start, iso(last), time_end,
+        event.location.clone(), event.guests.clone(), event.notes.clone()], multiline: 7 }
+    s.editing = move event
+    show_page(mut s, .Edit)
+    if !creating { focus_field(mut s.form, 0, true) }
+}
+
+priv fn default_calendar(s: App, visible_only: bool) -> Option<u64> {
+    let target: Option<u64> = .None
+    for i in 0..s.store.calendars.len() {
+        let c = s.store.calendars[i]
+        if visible_only && (!c.visible || s.prefs.hidden.contains(c.id)) { continue }
+        if c.writable && (target.is_none() || c.primary) { target = .Some(i) }
+    }
+    target
+}
+
+priv fn create_event(mut s: App, start: i64, all_day: bool, from_mail: bool) {
+    let event = Event { start, end: start + (if all_day { DAY } else { 60 }), all_day }
+    if default_calendar(s, false) is .Some(i) {
+        event.calendar = s.store.calendars[i].id.clone()
+        event.color = i
+    }
+    if from_mail && s.current < s.store.mail.len() {
+        let m = s.store.mail[s.current]
+        event.title = m.subject.clone()
+        event.meet = mail_room(m)
+        if has_suggestion(s, m) {
+            event.start = m.suggested
+            event.end = m.suggested_end
+            if notice_fields(m) is .Some(facts) { event.title = facts.title; event.location = facts.place }
+        }
+        event.notes = "${m.sender} <${m.address}>\n\n${m.snippet}"
+    }
+    start_edit(mut s, move event, true)
+    if from_mail { focus_field(mut s.form, 0, false); s.form.dirty = true }
+}
+
+priv fn parse_edit(s: App) -> Option<Event> {
+    if s.form.fields.len() != 8 { return .None }
+    let fields = s.form.fields
+    let result = s.editing.clone()
+    result.title = fields[0].trim()
+    result.location = fields[5].trim()
+    result.guests = fields[6].trim()
+    if result.guests != s.editing.guests { result.guest_info.clear(); result.guests_omitted = false }
+    result.notes = fields[7].clone()
+    if result.all_day {
+        result.start = local_stamp(fields[1], "00:00")?
+        result.end = local_stamp(fields[3], "00:00")? + DAY
+    } else {
+        result.start = local_stamp(fields[1], fields[2])?
+        result.end = local_stamp(fields[3], fields[4])?
+    }
+    .Some(move result)
+}
+
+priv fn event_saved(mut s: App, move event: Event) {
+    let was_new = s.original.is_none()
+    s.day = day_of(event.start)
+    if !event.all_day { s.cal_scroll = std.num.clamp(time_of(event.start) - 135, 0, 900) }
+    if calendar_index(s.store.calendars, event.calendar) is .Some(i) {
+        if !s.store.calendars[i].visible { toggle_calendar(mut s, i) }
+    }
+    put_event(mut s.store, move event)
+    s.saving = false
+    s.form = Form {}
+    s.original = .None
+    s.meet_request = ""
+    s.editing = Event {}
+    show_page(mut s, .Calendar)
+    rebuild_calendar(mut s)
+    note_change(mut s)
+    notice(mut s, if was_new { "Event created" } else { "Event updated" })
+}
+
+priv fn submit_event(mut s: App, confirmed: bool) {
+    if s.page != .Edit || s.saving { return }
+    dismiss(mut s)
+    let event = parse_edit(s) ?? return bad_dates(mut s)
+    s.error = validate_event(event)
+    if !s.error.is_empty() { return }
+    let notify = !event.guests.is_empty()
+    if s.original is .Some(old) && !old.guests.is_empty() { notify = true }
+    if !s.sample && event.calendar == DEVICE_CAL {
+        if !s.prefs.keep_cache || s.sync.session_only { s.error = "Enable local storage to save events on this device."; return }
+        if notify { s.error = "Device calendars can’t send invitations."; return }
+        if event.id.is_empty() {
+            s.revision += 1
+            event.id = "local-${s.seconds}-${s.fraction}-${s.revision}"
+        }
+        event_saved(mut s, move event)
+        return
+    }
+    if !s.sample && imap_client(s.sync.client) && notify { s.error = "Guest scheduling needs a calendar with invitation support."; return }
+    if notify && !confirmed && !s.sample { s.popup = .ConfirmGuests; return }
+    if s.sample {
+        if event.id.is_empty() { s.revision += 1; event.id = "local${s.revision}" }
+        event_saved(mut s, move event)
+        return
+    }
+    if !s.meet_request.is_empty() && !can_add_meet(s) { s.error = "Select a calendar that supports Google Meet."; return }
+    let request = save_event_request(event, s.original, s.zone, s.meet_request) ?? return bad_dates(mut s)
+    let job = Job { task: .SaveEvent, request, id: event.id.clone(), aux: event.calendar.clone() }
+    s.editing = move event
+    s.saving = true
+    enqueue(mut s, move job)
+}
+
+priv fn bad_dates(mut s: App) { s.error = "Use YYYY-MM-DD for dates and HH:MM for times." }
+
+
+priv fn respond_event(mut s: App, choice: u64) {
+    if s.popup != .Appointment || s.event >= s.shown.len() || choice > 2 ||
+        !may_rsvp(s.shown[s.event], s.store.account, s.store.calendars) { return }
+    let status = (["accepted", "tentative", "declined"])[choice]
+    if s.shown[s.event].response == status {
+        s.appointment.answering = false
+        s.appointment.reply = -1
+        return
+    }
+    let event = s.shown[s.event].clone()
+    dismiss(mut s)
+    send_response(mut s, move event, status)
+}
+
+priv fn send_response(mut s: App, move event: Event, status: str) {
+    if event.response == status { return }
+    if s.sample {
+        event.response = status.clone()
+        event.declined = status == "declined"
+        put_event(mut s.store, move event)
+        rebuild_calendar(mut s)
+        notice(mut s, "Response updated in the sample calendar")
+    } else {
+        let request = rsvp_request(event, s.store.account, status) ?? return notice(mut s, "Can’t respond to this invitation")
+        enqueue(mut s, Job { task: .Respond, request, id: event.id, aux: event.calendar })
+    }
+}
+
+priv fn calendar_action(mut s: App, action: Action, input: Input) {
+    match action {
+        .ToggleCal(i) => toggle_calendar(mut s, i),
+        .AddCalendar => {
+            if external_client(s.sync.client) { notice(mut s, "Manage calendars with your mail provider"); return }
+            if !s.sample && !s.store.account.is_empty() {
+                set_link(mut s, "https://calendar.google.com/calendar/r/settings/createcalendar?authuser=${encode(s.store.account)}")
+            }
+        },
+        .Invitation => find_invitation(mut s),
+        .RestoreMailEvent => restore_mail_event(mut s),
+        .SourceMail | .SaveMailEvent | .HideMailEvent => mail_event_action(mut s, action),
+        .NewSlot(slot) => {
+            let all_day = time_of(slot) == DAY - 1
+            let minute = grid_minute(s, input.y) / 15 * 15
+            let start = if all_day { slot + 1 } else { slot + std.num.clamp(minute, 0, DAY - 15) }
+            create_event(mut s, start, all_day, false)
+        },
+        .NewEvent | .FromMail => {
+            let start = next_slot(s)
+            create_event(mut s, start, false, action == .FromMail)
+        },
+        .EditEvent => {
+            if s.event >= s.shown.len() || !s.shown[s.event].editable || s.shown[s.event].calendar == MAIL_CAL { return }
+            let event = s.shown[s.event].clone()
+            start_edit(mut s, move event, false)
+        },
+        .AllDay => {
+            s.editing.all_day = !s.editing.all_day
+            if s.editing.all_day && (s.form.focus == 2 || s.form.focus == 4) { focus_field(mut s.form, 1, true) }
+            s.form.dirty = true
+        },
+        .Repeat | .Reminder | .SelectCalendar => {
+            s.menu_x = input.x
+            s.menu_y = input.y
+            s.menu_choice = -1
+            s.popup = if action == .Repeat { .RepeatOptions } else if action == .Reminder { .ReminderOptions } else { .CalendarOptions }
+        },
+        .SetRepeat(i) => { if i < REPEATS.len() { s.editing.repeat = REPEATS[i].clone(); s.form.dirty = true } },
+        .SetReminder(i) => {
+            if i < ALERTS.len() && s.editing.reminder != ALERTS[i] {
+                s.editing.reminder = ALERTS[i]
+                s.editing.additional_alerts.clear()
+                s.form.dirty = true
+            }
+        },
+        .SetCalendar(i) => {
+            if i < s.store.calendars.len() && s.store.calendars[i].writable && s.original.is_none() {
+                s.editing.calendar = s.store.calendars[i].id.clone()
+                s.editing.color = i
+                if !can_add_meet(s) && !s.meet_request.is_empty() {
+                    s.meet_request = ""
+                    s.error = "Google Meet is unavailable on this calendar."
+                }
+                s.form.dirty = true
+            }
+        },
+        .RemoveGuest(i) => remove_guest(mut s, i),
+        .SaveEvent | .NotifyGuests => submit_event(mut s, action == .NotifyGuests),
+        .DeleteEvent => {
+            if s.event < s.shown.len() && s.shown[s.event].editable && s.shown[s.event].calendar != MAIL_CAL { s.popup = .RemoveEvent }
+        },
+        .ConfirmDelete => {
+            if s.popup != .RemoveEvent || s.event >= s.shown.len() || s.shown[s.event].calendar == MAIL_CAL { return }
+            let e = s.shown[s.event].clone()
+            let request = delete_event(e) ?? return
+            dismiss(mut s)
+            if s.sample || e.calendar == DEVICE_CAL {
+                remove_event(mut s.store, e.calendar, e.id)
+                note_change(mut s)
+                rebuild_calendar(mut s)
+                notice(mut s, "Event removed")
+            } else { enqueue(mut s, Job { task: .DeleteEvent, request, id: e.id, aux: e.calendar }) }
+        },
+        .Rsvp(i) => respond_event(mut s, i),
+        .EventWeb => {
+            if s.event >= s.shown.len() { return }
+            let e = s.shown[s.event]
+            let url = e.url.clone()
+            set_link(mut s, url)
+        },
+        _ => {}
+    }
+}

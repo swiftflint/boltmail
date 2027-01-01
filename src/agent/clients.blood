@@ -1,0 +1,164 @@
+namespace boltmail
+
+priv const DESKTOP_CLIENTS: [Engine; 6] = [.Claude, .Codex, .Antigravity, .Grok, .Prime, .Pi]
+
+@derive(std.Json)
+priv struct ClientAccess { client: str, tag: str, program: str }
+
+priv struct ClientSetup { client: Engine, tag: str, adding: bool }
+
+priv fn client_index(prefs: Preferences, client: Engine) -> Option<u64> {
+    let name = engine_id(client)
+    for i in 0..prefs.clients.len() {
+        if prefs.clients[i].client == name { return .Some(i) }
+    }
+    .None
+}
+
+priv fn client_allowed(prefs: Preferences, tag: str) -> bool needs { Platform } {
+    if !prefs.mcp || (tag.len() != 22 && tag.len() != 43) || !valid_id(tag) { return false }
+    for access in prefs.clients {
+        if access.tag == tag && !access.program.is_empty() {
+            // Only new Pi grants travel in the client's private environment.
+            // A public ID from an older registration cannot use this path.
+            let pi = access.client == "pi" && tag.len() == 43
+            return Platform.agent_origin(access.program, if pi { 1 } else { 0 }) == 1
+        }
+    }
+    false
+}
+
+priv fn client_docs(client: Engine) -> str {
+    match client {
+        .Claude => "https://code.claude.com/docs/en/mcp",
+        .Codex => "https://developers.openai.com/codex/mcp/",
+        .Antigravity => "https://antigravity.google/docs/mcp",
+        .Grok => "https://docs.grok.com/build/features/mcp-servers",
+        .Prime => "https://github.com/PrimeIntellect-ai/prime-agent",
+        .Pi => "https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/mcp.md",
+        .Mcp => "https://modelcontextprotocol.io/specification/2025-11-25/server/tools",
+        _ => ""
+    }
+}
+
+priv fn client_guide(mut s: App, client: Engine) needs { Window } {
+    let link = client_docs(client)
+    if !link.is_empty() && Window.link(link) != 1 { notice(mut s, "Couldn’t open the setup guide") }
+}
+
+priv fn withdraw_client(mut s: App, tag: str) needs { Platform } {
+    if s.cleanup.origin == tag { cancel_agent_cleanup(mut s) }
+    let i: u64 = 0
+    while i < s.agents.pending.len() {
+        if s.agents.pending[i].origin != tag { i += 1; continue }
+        let item = s.agents.pending.remove(i) ?? break
+        delivery_outcome(mut s.agents, item, "declined")
+    }
+    if s.agents.origin == tag && s.agents.search.is_some() {
+        s.agents.search = .None
+        Platform.agent_answer(std.json.encode(tool_error("Access revoked.")))
+    }
+    if s.page == .Review { prepare_review(mut s) }
+}
+
+priv fn save_agent_settings(mut s: App) -> bool needs { Platform } {
+    if s.demo_only { return true }
+    note_change(mut s)
+    !s.sync.session_only && !s.sync.storage.is_empty() && save_slot(SETTINGS, std.json.encode(s.prefs))
+}
+
+priv fn register_client(mut s: App, client: Engine) needs { Platform, Network } {
+    if s.agent_cleanup { return notice(mut s, "Finishing the previous disconnect") }
+    if s.agents.setup.is_some() || !s.prefs.mcp || !s.agents.listening ||
+        !(client is .Codex | .Claude | .Antigravity | .Grok | .Prime | .Pi) || !(s.demo_only || !s.sample && s.sync.verified) { return }
+    let tag = ""
+    let adding = true
+    if client_index(s.prefs, client) is .Some(i) {
+        let access = s.prefs.clients.remove(i) ?? return
+        tag = access.tag
+        adding = false
+        // Revoke first. Removing the config is housekeeping and may fail if
+        // the user already uninstalled the external program.
+        withdraw_client(mut s, tag)
+        record_access(mut s, "${engine_name(client)} disconnected")
+        if !save_agent_settings(mut s) { notice(mut s, "Access off for this session. Couldn’t save changes.") }
+    } else {
+        if !s.demo_only && (s.sync.session_only || s.sync.storage.is_empty()) {
+            notice(mut s, "Unlock secure storage before connecting an agent")
+            return
+        }
+        let id = random_key() ?? return notice(mut s, "Couldn’t register a client")
+        tag = if client == .Pi { id.clone() } else { bounded(id, 22) }
+    }
+    s.agents.target = client
+    s.agents.feedback = ""
+    s.agents.missing = false
+    if Network.submit(27, if adding { "REGISTER" } else { "REMOVE" }, engine_id(client), tag, "", "") != 1 {
+        notice(mut s, if adding { "Couldn’t start setup" } else { "Access revoked. Check your client’s MCP settings." })
+        return
+    }
+    s.agents.setup = .Some(ClientSetup { client, tag, adding })
+}
+
+// Revocation is synchronous. Clean up only the exact MCP entries we
+// created, one at a time, independently of any later Google login.
+priv fn clean_registration(mut s: App) needs { Network } {
+    if s.agent_cleanup { return }
+    while !s.revoked.is_empty() {
+        let item = s.revoked.pop() ?? return
+        if Network.submit(27, "REMOVE", item.client, item.tag, "", "") == 1 {
+            s.agent_cleanup = true
+            return
+        }
+    }
+}
+
+priv fn revoke_clients(mut s: App) needs { Network } {
+    if s.agents.setup is .Some(job) {
+        s.agent_cleanup = true
+        if job.adding {
+            s.revoked.push(ClientAccess { client: engine_id(job.client), tag: job.tag.clone(), program: "" })
+        }
+    }
+    while !s.prefs.clients.is_empty() {
+        let item = s.prefs.clients.pop() ?? break
+        s.revoked.push(move item)
+    }
+    clean_registration(mut s)
+}
+
+priv fn registration_step(mut s: App) -> bool needs { Platform, Network } {
+    let status = Network.registration_status()
+    if status == 0 { return false }
+    let path: Vec<u8> = Vec.filled(4096, 0)
+    let size = Network.registration_collect(mut path)
+    let setup = std.mem.replace(mut s.agents.setup, .None) ?? {
+        s.agent_cleanup = false
+        clean_registration(mut s)
+        return true
+    }
+    if !s.prefs.mcp || !(s.demo_only || !s.sample && s.sync.verified) { return false }
+    let name = engine_name(setup.client)
+    let server = "boltmail-${bounded(setup.tag, 8)}"
+    path.truncate(size)
+    let program = std.Vec.into_str(move path) ?? ""
+    if !setup.adding {
+        s.agents.feedback = if status == 200 { "Disconnected" } else { "Access revoked. Remove $server in the client." }
+    } else if status == -4 {
+        s.agents.missing = true
+        s.agents.feedback = if setup.client == .Antigravity { "Install the Antigravity CLI (agy) and reopen Boltmail." }
+            else { "Install ${engine_id(setup.client)} and reopen Boltmail." }
+    } else if status != 200 || program.is_empty() {
+        s.agents.feedback = "Setup failed. Check the client’s MCP settings."
+    } else {
+        s.prefs.clients.push(ClientAccess { client: engine_id(setup.client), tag: setup.tag, program })
+        if !save_agent_settings(mut s) {
+            let _ = s.prefs.clients.pop() ?? return true
+            s.agents.feedback = "Couldn’t save access. Remove $server in the client."
+            return true
+        }
+        s.agents.feedback = "Connected  ·  Restart $name to load the tools."
+        record_access(mut s, "$name connected")
+    }
+    true
+}

@@ -1,0 +1,104 @@
+namespace boltmail
+
+priv const MAIL_PAGE_SIZE: u64 = 35
+
+// A Gmail cursor names one particular view. Page membership uses stable IDs
+// because removing a header can renumber every following cache slot.
+priv struct MailSlice { index: u64 = 0, ids: Vec<str> = [] }
+
+priv struct PageLoad {
+    busy: bool = false, live: bool = false, target: MailSlice = MailSlice {}, next: str = "", waiting: u64 = 0
+}
+
+priv struct MailPager {
+    jump: Form = Form {}, focus: Focus = .All, current: MailSlice = MailSlice {}, recent: Vec<MailSlice> = [],
+    tokens: Vec<str> = [], load: PageLoad = PageLoad {}, local_rows: u64 = 0, refresh_first: bool = false
+}
+
+priv fn mail_page_count(p: MailPager) -> u64 {
+    if !p.tokens.is_empty() { return p.tokens.len() }
+    std.num.max(1u64, (p.local_rows + MAIL_PAGE_SIZE - 1) / MAIL_PAGE_SIZE)
+}
+
+priv fn open_page_jump(mut s: App) {
+    if mail_page_count(s.pager) < 2 { return }
+    s.pager.jump = Form { fields: ["${s.pager.current.index + 1}"] }
+    focus_field(mut s.pager.jump, 0, true)
+    s.popup = .Pages
+}
+
+priv fn jump_target(pager: MailPager) -> Option<u64> {
+    if pager.jump.fields.is_empty() { return .None }
+    let n = std.num.parse_u64(pager.jump.fields[0]) ?? return .None
+    if n < 1 || n > mail_page_count(pager) { return .None }
+    .Some(n - 1)
+}
+
+priv fn page_job(j: Job) -> bool {
+    (j.task is .Folder | .Batch | .Metadata) && j.id == "page"
+}
+
+priv fn retire_listing(mut s: App) {
+    s.sync.mailbox += 1
+    s.sync.search_due = 0
+    s.sync.pending.retain { j => !page_job(j) }
+    s.sync.background.retain { j => !page_job(j) }
+    s.pager.load = PageLoad {}
+    s.pager.refresh_first = false
+}
+
+priv fn reset_pages(mut s: App) {
+    retire_listing(mut s)
+    s.pager = MailPager {}
+    s.library.sorted = false
+    s.library.pending = false
+    s.selected = 0
+    s.list_scroll = 0
+    clear_picks(mut s)
+}
+
+priv fn show_mail_slice(mut s: App, move slice: MailSlice) {
+    let old = std.mem.replace(mut s.pager.current, move slice)
+    let index = s.pager.current.index
+    if old.index == index { return }
+    if !s.pager.tokens.is_empty() && old.index < s.pager.tokens.len() && !old.ids.is_empty() {
+        s.pager.recent.push(move old)
+        if s.pager.recent.len() >= HEADER_LIMIT / MAIL_PAGE_SIZE { let _ = s.pager.recent.remove(0) ?? return }
+    }
+    clear_picks(mut s)
+    s.selected = 0
+    s.list_scroll = 0
+}
+
+// Local and offline views know their complete size. Limit the row index
+// after sorting and filtering, so select-all and keyboard focus stay on page.
+priv fn local_mail_page(mut p: MailPager, mut rows: Vec<u64>) {
+    p.local_rows = rows.len()
+    let last = mail_page_count(p) - 1
+    p.current.index = std.num.min(p.current.index, last)
+    let start = p.current.index * MAIL_PAGE_SIZE
+    let size = std.num.min(MAIL_PAGE_SIZE, rows.len() - start)
+    if start > 0 {
+        for i in 0..size { rows[i] = rows[start + i] }
+    }
+    rows.truncate(size)
+}
+
+priv fn go_to_mail_page(mut s: App, index: u64) {
+    if s.page != .Mail || index == s.pager.current.index || index >= mail_page_count(s.pager) || s.pager.load.busy { return }
+    if s.pager.tokens.is_empty() {
+        show_mail_slice(mut s, MailSlice { index })
+        filter_mail(mut s)
+        return
+    }
+    for i in 0..s.pager.recent.len() {
+        if s.pager.recent[i].index != index { continue }
+        let page = s.pager.recent.remove(i) ?? return
+        if !headers_cached(s.store.mail, page.ids) { request_mail_page(mut s, index); return }
+        retire_listing(mut s)
+        show_mail_slice(mut s, move page)
+        filter_mail(mut s)
+        return
+    }
+    request_mail_page(mut s, index)
+}

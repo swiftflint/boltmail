@@ -1,0 +1,158 @@
+namespace boltmail
+
+test "labels use stable IDs for Gmail pagination and never turn a label name into a search query" {
+    let s = App { store: sample_account(29001080), now: 29001080, sample: false }
+    rebuild_mail(mut s)
+    open_label(mut s, 0)
+    assert s.folder == .Labelled && s.label_view == "studio"
+    assert s.rows.len() == 1 && s.rows[0] == 2
+    let job = s.sync.pending.remove(0)?
+    assert job.request.url.contains("&labelIds=studio") && !job.request.url.contains("&q=")
+    open_label(mut s, 1)
+    ingest_listing(mut s, job, std.json.Cursor.new(r#"{"nextPageToken":"bad","messages":[]}"#))
+    assert s.label_view == "travel" && s.pager.tokens.is_empty()
+    let fresh = s.sync.pending.remove(0)?
+    ingest_listing(mut s, fresh, std.json.Cursor.new(r#"{"nextPageToken":"page+2","messages":[]}"#))
+    go_to_mail_page(mut s, 1)
+    assert s.sync.pending[0].request.url.ends_with("labelIds=travel&pageToken=page%2B2")
+    ingest_labels(mut s, std.json.Cursor.new(r#"{"labels":[{"type":"user","id":"travel","name":"Travel/2026"}]}"#))
+    assert s.label_title == "Travel/2026"
+}
+
+test "tagging, untagging, failed writes and undo preserve Inbox membership" {
+    let now = 29001080
+    let s = App { store: sample_account(now), now, seconds: now * 60, sample: false }
+    rebuild_mail(mut s)
+    toggle_tag(mut s, 0)
+    assert s.store.mail[0].flags.inbox && s.store.mail[0].labels.contains("studio")
+    let job = s.sync.pending.remove(0)?
+    assert job.request.body.contains("studio") && !job.request.body.contains("INBOX")
+    rollback(mut s, job)
+    assert !s.store.mail[0].labels.contains("studio")
+    s.current = 2
+    toggle_tag(mut s, 0)
+    assert !s.store.mail[2].labels.contains("studio")
+    undo_change(mut s)
+    assert s.store.mail[2].flags.inbox && s.store.mail[2].labels.contains("studio")
+    assert s.sync.pending.len() == 2 && s.sync.pending[0].removing_label && !s.sync.pending[1].removing_label
+}
+
+test "label changes validate duplicates and never delete messages" {
+    let now = 29001080
+    let s = App { store: sample_account(now), now, seconds: now * 60 }
+    rebuild_mail(mut s)
+    let before = s.store.mail.len()
+    label_editor(mut s, true)
+    s.label_form.fields[0] = "studio"
+    write_label(mut s, false)
+    assert !s.error.is_empty() && s.store.labels.len() == 2
+    s.label_form.fields[0] = "Trips/Summer"
+    write_label(mut s, false)
+    assert s.label_title == "Trips/Summer" && !s.label_view.is_empty()
+    let key = s.label_view.clone()
+    label_editor(mut s, false)
+    s.label_form.fields[0] = "Trips/Winter"
+    write_label(mut s, false)
+    assert s.label_view == key && s.label_title == "Trips/Winter"
+    s.label_edit = key.clone()
+    write_label(mut s, true)
+    assert s.store.labels.len() == 3
+    s.popup = .DeleteLabel
+    write_label(mut s, true)
+    assert s.store.labels.len() == 2 && s.store.mail.len() == before && s.folder == .Inbox
+    assert s.sync.pending.is_empty()
+}
+
+test "Google label writes are explicit and a rejected create leaves the name editable" {
+    let s = App { sample: false }
+    label_editor(mut s, true)
+    s.label_form.fields[0] = "Project Alpha"
+    write_label(mut s, false)
+    let first = s.sync.pending.remove(0)?
+    assert first.request.method == "POST" && first.request.url == "$GMAIL/labels"
+    reject_job(mut s, first, 409)
+    assert !s.saving && !s.error.is_empty() && s.label_form.fields[0] == "Project Alpha"
+    write_label(mut s, false)
+    let next = s.sync.pending.remove(0)?
+    finish_label(mut s, next, std.json.Cursor.new(r#"{"name":"Project Alpha","id":"Label_73"}"#))
+    assert s.label_view == "Label_73" && !s.saving
+    label_editor(mut s, false)
+    s.label_form.fields[0] = "Project Beta"
+    write_label(mut s, false)
+    let patch = s.sync.pending[s.sync.pending.len() - 1]
+    assert patch.request.method == "PATCH" && patch.request.url.ends_with("/labels/Label_73")
+}
+
+test "the label picker filters by name, creates with an allowed Gmail color and applies by original ID" {
+    let now = 29001080
+    let s = App { store: sample_account(now), sample: false, now, seconds: now * 60 }
+    rebuild_mail(mut s)
+    s.current = 2
+    s.page = .Reader
+    s.popup = .ManageTags
+    assert filter_key(mut s, Input { kind: TEXT }, "Plan")
+    let items = tag_items(s)
+    assert items.len() == 1 && items[0].action == .CreateTag
+    create_tag(mut s)
+    assert s.label_form.fields[0] == "Plan" && s.tags.ids.len() == 1 && s.tags.ids[0] == "m2"
+    s.tags.tone = 3
+    write_label(mut s, false)
+    let create = s.sync.pending.remove(0)?
+    assert create.request.method == "POST"
+    let posted = std.json.Cursor.new(create.request.body)
+    assert field(posted, "name") == "Plan" && field(sub(posted, "color"), "textColor") == "#41236d"
+    assert label_color(posted) == 3
+    s.current = 0
+    finish_label(mut s, create, std.json.Cursor.new(r#"{"id":"Label_40","name":"Plan"}"#))
+    assert s.page == .Reader && s.current == 0 && s.store.mail[2].labels.contains("Label_40")
+    assert !s.store.mail[0].labels.contains("Label_40") && s.store.mail[2].flags.inbox
+    let tag = s.sync.pending.remove(0)?
+    assert tag.request.url.ends_with("/messages/m2/modify")
+    assert tag.request.body.contains("Label_40") && !tag.request.body.contains("INBOX")
+    assert s.store.labels[0].tone == 3
+    ingest_labels(mut s, std.json.Cursor.new(r#"{"labels":[{"type":"user","id":"Label_40","name":"New name"}]}"#))
+    assert s.store.labels[0].tone == 3 && s.store.labels[0].name == "New name"
+    assert !label_body("Rename", 0).contains("color")
+}
+
+test "label colors load lazily and never overwrite a pending color edit" {
+    let s = synced_inbox()
+    ingest_labels(mut s, std.json.Cursor.new(r#"{"labels":[{"id":"Label_1","type":"user","name":"Trip"}]}"#))
+    assert s.sync.background.is_empty()
+    request_tone(mut s, "Label_1")
+    request_tone(mut s, "Label_1")
+    assert s.sync.background.len() == 1
+    let job = s.sync.background.remove(0)?
+    assert job.request.url.ends_with("/labels/Label_1?fields=id%2Ccolor")
+    let response = std.json.Cursor.new(r##"{"id":"Label_1","color":{"backgroundColor":"#16a766"}}"##)
+    ingest_tone(mut s, job.id, response)
+    assert s.store.labels[0].tone == 4
+    request_tone(mut s, "Label_1")
+    assert s.sync.background.is_empty()
+    s.label_view = "Label_1"
+    s.label_title = "Trip"
+    label_editor(mut s, false)
+    s.tags.tone = 2
+    write_label(mut s, false)
+    ingest_tone(mut s, job.id, std.json.Cursor.new(r##"{"id":"Label_1","color":{"backgroundColor":"#a479e2"}}"##))
+    assert s.store.labels[0].tone == 4
+    assert label_color(std.json.Cursor.new(s.sync.pending[0].request.body)) == 2
+}
+
+test "creating a label from a selection keeps existing labels and supports bulk undo" {
+    let s = App { store: sample_account(29001080), now: 29001080, seconds: 1234 }
+    rebuild_mail(mut s)
+    pick_mail(mut s, 0, false)
+    pick_mail(mut s, 2, false)
+    create_tag(mut s)
+    assert s.tags.many && s.tags.ids.len() == 2
+    s.label_form.fields[0] = "Together"
+    write_label(mut s, false)
+    assert s.picks.undo.len() == 1
+    let id = s.picks.undo[0].add.clone()
+    assert s.store.mail[0].labels.contains(id) && s.store.mail[2].labels.contains(id)
+    assert !s.store.mail[1].labels.contains(id)
+    undo_many(mut s)
+    assert !s.store.mail[0].labels.contains(id) && !s.store.mail[2].labels.contains(id)
+    assert s.store.mail[2].labels.contains("studio")
+}

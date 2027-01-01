@@ -1,0 +1,187 @@
+namespace boltmail
+
+test "title account and sidebar toggle keep independent hits and leave the bar draggable" {
+    for mac in [true, false] {
+        let s = App { w: 1140, h: 708 }
+        let profile = account_control_bounds(s,mac)
+        let toggle = sidebar_control(s,mac)
+        let f = Frame { p: palette(true), dark: true, w: 1140, h: 708, side: 234 }
+        hit(mut f, rect(0, 0, f.w, 48), .Drag)
+        hit(mut f, profile, .Account)
+        hit(mut f, toggle, .Collapse)
+        assert profile.w == 32 && toggle.w == 32
+        assert target(f, profile.x+16,25) == .Account
+        assert target(f, toggle.x+16,25) == .Collapse
+        assert target(f, profile.x+33,25) == .Drag
+    }
+}
+
+test "the account menu stays under its titlebar anchor even in a compact workspace" {
+    let s = App { sample: false, bound: "b@example.test" }
+    s.accounts.book = test_book()
+    for page in [Page.Mail, .Reader, .Calendar, .Settings, .Compose] {
+        s.page = page
+        for width in [560i64, 820, 1140] {
+            s.w = width
+            let r = account_control_bounds(s, std.os.macos())
+            menu_open(mut s, .Account, Input { x: r.x+2, y: r.y+2 })
+            let panel = account_panel(s, account_commands(s))
+            menu_open(mut s, .Account, Input { x: r.x+28, y: r.y+25 })
+            assert panel == account_panel(s, account_commands(s))
+            assert panel.x <= r.x+16 && panel.y > r.y+r.h && panel.y < 60
+            assert panel.x+panel.w < s.w && panel.y+panel.h < s.h
+        }
+    }
+}
+
+test "the Mac avatar follows system lights with room for calendar compose and collapse" {
+    let s = App {}
+    for right in [78i64, 86, 97, 112] {
+        for center in [18i64, 24, 26, 30] {
+            fit_titlebar(mut s, right, center)
+            let r = account_control_bounds(s,true)
+            assert r.x == right+7 && r.y+16 == center && r.y > 0 && r.y+r.h <= 48
+            for width in [560i64, 891, 1140, 1510] {
+                s.w = width
+                s.page = .Calendar
+                assert sidebar_control(s,true).x-36 > r.x+r.w
+                s.page = .Mail
+                assert sidebar_control(s,true).x > r.x+r.w
+            }
+        }
+    }
+    fit_titlebar(mut s,0,0)
+    assert s.control_right == 88 && s.header_y == 25
+    assert account_control_bounds(s,false) == rect(11,9,32,32)
+}
+
+test "centered dots window long rosters without losing the active account" {
+    assert account_dots(234,700,1,0).count == 0
+    assert account_dots(8,700,2,1).count == 0
+    for side in [58i64,210,234,256] {
+        for i in 0..100 {
+            let d = account_dots(side,700,100,i)
+            assert d.first <= i && i < d.first+d.count && d.count <= 7
+            assert d.x*2 + d.count.to_i64()*DOT_STEP == side
+        }
+    }
+}
+
+test "trackpad gestures switch once and skip momentum, popovers and other content" {
+    let s = App { sample: false, bound: "b@example.test" }
+    s.accounts.book = test_book()
+    s.accounts.book.items.push(s.accounts.book.items[0].clone())
+    let swipe = AccountSwipe {}
+    let e = Input { kind: HORIZONTAL, key: 1, x: 65, y: 304, delta: 20 }
+    assert swipe_account(s,mut swipe,e,100) == .None
+    e.key = 0
+    e.delta = 32
+    assert swipe_account(s,mut swipe,e,120) == .UseAccount(2)
+    e.delta = 90
+    assert swipe_account(s,mut swipe,e,500) == .None
+    e.key = 2
+    assert swipe_account(s,mut swipe,e,560) == .None
+    e.key = 1
+    e.delta = -80
+    assert swipe_account(s,mut swipe,e,575) == .UseAccount(0)
+    e.x = 450
+    assert swipe_account(s,mut swipe,e,590) == .None
+    e.x = 44
+    s.popup = .Account
+    assert swipe_account(s,mut swipe,e,630) == .None
+    s.popup = .None
+    s.sheet.open = true
+    assert swipe_account(s,mut swipe,e,640) == .None
+    s.sheet.open = false
+    s.page = .Calendar
+    e.key = 4
+    assert swipe_account(s,mut swipe,e,660) == .UseAccount(0)
+    s.accounts.target = .Some(0)
+    assert swipe_account(s,mut swipe,e,700) == .UseAccount(2)
+}
+
+test "only a click or a deliberate horizontal drag commits a footer selection" {
+    let s = App { sample: false, bound: "b@example.test" }
+    s.accounts.book = test_book()
+    let swipe = AccountSwipe {}
+    let start = Input { kind: CLICK, x: 109, y: 682 }
+    assert start_account_drag(s,mut swipe,start,.UseAccount(0))
+    assert end_account_drag(s,mut swipe,start,.UseAccount(0)) == .UseAccount(0)
+    assert start_account_drag(s,mut swipe,start,.UseAccount(0))
+    assert end_account_drag(s,mut swipe,Input { x: 120, y: 641 },.None) == .None
+    assert start_account_drag(s,mut swipe,start,.UseAccount(1))
+    assert end_account_drag(s,mut swipe,Input { x: 51, y: 680 },.None) == .UseAccount(0)
+    assert !swipe.dragging
+}
+
+test "opaque mode disables all content transparency and text surfaces resist desktop color" {
+    for dark in [true, false] {
+        for page in [Page.Mail, .Calendar, .Reader, .Compose, .Settings, .Edit] {
+            assert pane_alpha(page, dark, false) == 255
+        }
+        let inbox = pane_alpha(.Mail, dark, true)
+        assert pane_alpha(.Reader, dark, true) > inbox
+        // The split writer shares the reader's paper. A floating draft has no pane.
+        assert pane_alpha(.Compose, dark, true) == pane_alpha(.Reader, dark, true)
+    }
+}
+
+test "every swatch, neutral choice and destructive action has a rim and a short highlight" {
+    for dark in [false, true] {
+        for i in 0..ACCENT_NAMES.len() {
+            let p = themed_palette(dark, i)
+            for base in [p.button, p.shade, 0xcc2d40u32] {
+                let c = button_finish(base, 0, 0)
+                assert c.face == base
+                assert c.rim != c.upper_edge && c.upper_edge != c.side && c.side != c.foot
+                assert c.shine > c.shoulder && c.shoulder > c.face && c.face > c.bottom
+                let pressed = button_finish(base, 1000, 1000)
+                assert pressed.face != c.face && pressed.rim != pressed.side
+            }
+        }
+    }
+}
+
+test "accent colors follow appearance and old preferences default to monochrome" {
+    let legacy = std.json.decode<Preferences>(r#"{"appearance":"dark"}"#)?
+    assert legacy.accent == 0
+    assert themed_palette(true, 0).button == 0xf9f9fa && themed_palette(false, 0).button == 0x1d1d1f
+    assert themed_palette(true, 0).on_button == 0x171719
+    assert themed_palette(false, 0).on_button == 0xffffff
+    assert themed_palette(true, 500).button == themed_palette(true, 0).button
+    for i in 1..ACCENT_NAMES.len() {
+        let light = themed_palette(false, i)
+        let dark = themed_palette(true, i)
+        assert light.button == dark.button && light.button == ACCENT_FILLS[i]
+        assert light.on_button == 0xffffff && dark.on_button == 0xffffff
+        assert light.ink == palette(false).ink && dark.paper == palette(true).paper
+        assert light.action_ink != light.ink && dark.action_ink != dark.ink
+        assert button_tone(light.button, 0, 0) == ACCENT_FILLS[i]
+        assert button_tone(dark.button, 0, 0) == ACCENT_FILLS[i]
+        let hovered = button_tone(dark.button, 1000, 0)
+        let pressed = button_tone(dark.button, 1000, 1000)
+        assert pressed < hovered && hovered < dark.button
+        assert light.current != palette(false).current && dark.current != palette(true).current
+        assert light.red == palette(false).red && dark.yellow == palette(true).yellow
+        assert light.blue == palette(false).blue && dark.red == palette(true).red
+    }
+    provide { Platform } {
+        let s = App { sample: false }
+        settings_action(mut s, .Accent(3))
+        assert s.prefs.accent == 3 && s.sync.dirty
+        settings_action(mut s, .Accent(99))
+        let restored = std.json.decode<Preferences>(std.json.encode(s.prefs))?
+        assert restored.accent == 3
+    }
+}
+
+test "the sidebar toggle never straddles the edge of the sidebar" {
+    for width in [560i64, 700, 820, 969, 1140, 1510] {
+        for page in [Page.Mail, .Reader, .Calendar, .Review] {
+            let s = App { w: width, h: 708, page }
+            let toggle = sidebar_control(s, false)
+            let side = sidebar(s)
+            assert side <= 8 || toggle.x >= side || toggle.x + toggle.w <= side
+        }
+    }
+}

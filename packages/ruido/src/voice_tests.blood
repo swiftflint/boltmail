@@ -1,0 +1,35 @@
+namespace ruido
+
+priv fn constant(mut state: Vec<f64>, rc: RenderContext, t: f64) -> f64 {
+    state[0] += 1.0
+    state[0] * rc.pitch + t
+}
+
+test "held voices release from the current level once, including during attack" {
+    let layer = define_layer(.Custom(Generator { state: [0.0], sample: constant }),
+        Options { sustain: 0.7, attack: 0.1, release: 0.2, peak: 1.0 }, Envelope {})
+    let rc = RenderContext { rate: 48000.0, pitch: 1.0, force: 1.0, stretch: 1.0, held: true }
+    let bank = NoiseBank {}
+    let seed: u32 = 1
+    let v = part_voice(layer.parts[0], rc, mut bank, mut seed)
+    assert !v.end.is_finite()
+    assert part_sample(mut v, 0.05, bank).left == 0.525
+    release_part(mut v, 0.05)
+    release_part(mut v, 0.5)
+    assert v.end == 0.25 && part_sample(mut v, 0.05, bank).right == 1.025
+    assert part_sample(mut v, 0.2, bank).left < 0.01 && part_sample(mut v, 0.25, bank).left == 0.0
+}
+
+test "glide is exponential, tracked by pitch, and bounded below Nyquist" {
+    let rc = RenderContext { rate: 48000.0, pitch: 2.0, force: 1.0, stretch: 1.0, held: false }
+    let s = sweep(200.0, 800.0, 0.2, rc.pitch, Envelope {}, rc)
+    assert sweep_at(s, 0.0) == 400.0 && (sweep_at(s, 0.1) - 800.0).abs() < 0.001 && sweep_at(s, 0.3) == 1600.0
+    assert frequency(25000.0, rc.rate) == 22800.0
+}
+
+test "custom envelope defaults may be overridden with an explicit zero" {
+    let defaults = Envelope { sustain: 0.3, hold: 0.8, release: 0.7 }
+    let layer = define_layer(.Tone(440.0), Options { sustain: 0.0 }, defaults)
+    let e = layer.parts[0].env
+    assert e.sustain == 0.0 && e.hold == 0.8 && e.release == 0.7
+}

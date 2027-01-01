@@ -1,0 +1,68 @@
+namespace boltmail
+
+// Wrap full addresses instead of eliding the part that disambiguates two
+// contacts. Cache the breaks for the lifetime of this one choice.
+priv fn pick_layout(mut turn: ChatTurn, task: WriteSession, width: i64) -> i64 needs { Window } {
+    if turn.choice_width != width || turn.choices.len() != task.options.len() {
+        turn.choices.clear()
+        for p in task.options { turn.choices.push(chat_wrap(p.email, width - 80)) }
+        turn.choice_width = width
+    }
+    let h = 30 + 21 * (turn.prompt_lines.len() + turn.lines.len()).to_i64() + 10 + 46
+    for lines in turn.choices { h += 39 + 16 * lines.len().to_i64() }
+    h
+}
+
+priv fn chat_cancel(mut f: Frame, view: Rect, number: u64, y: i64, stable: bool) needs { Window } {
+    let a = Action.ChatCancel(number)
+    let target = rect(view.x + view.w - 62, y - 13, 61, 26)
+    let heat = warmth(f, a)
+    tint(target, 7, f.p.ink, tween(0, 12, heat))
+    center("Cancel", target.x, y, target.w, 12, 480, hover_color(f.p.secondary, f.p.ink, heat))
+    review_hit(mut f, view, target, a, stable)
+}
+
+priv fn draw_chat_people(t: ChatTurn, task: WriteSession, mut f: Frame, view: Rect, top: i64, open: i64) needs { Window } {
+    let y = top + tween(6, 0, open)
+    let p = f.p
+    for row in t.lines {
+        Window.text(t.answer[row.start..row.end], view.x + 5, y + 10, view.w - 10, 14, 480, p.ink, 0)
+        y += 21
+    }
+    y += 10
+    for i in 0..task.options.len() {
+        let person = task.options[i]
+        let rows = t.choices[i]
+        let h = 34 + 16 * rows.len().to_i64()
+        let r = rect(view.x + 1, y, view.w - 2, h)
+        let a = Action.ChatPerson(t.number, i)
+        let heat = warmth(f, a)
+        if y + h >= view.y && y < view.y + view.h {
+            tint(r, 12, p.ink, if f.dark { 12 } else { 9 })
+            tint(r, 12, p.accent, tween(0, 18, heat))
+            let cy = y + h / 2
+            avatar(f, person.name, "", r.x + 23, cy, 29)
+            let x = r.x + 46
+            label(person.name, x, y + 17, r.w - 80, 13, 550, p.ink)
+            let at = y + 34
+            for line in rows {
+                Window.text(person.email[line.start..line.end], x, at, r.w - 76, 12, 410, p.secondary, 0)
+                at += 16
+            }
+            let key = r.x + r.w - 29
+            tint(rect(key, cy - 9, 19, 18), 5, p.ink, tween(12, 21, heat))
+            center("${i + 1}", key, cy, 19, 11, 530, hover_color(p.secondary, p.accent, heat))
+            review_hit(mut f, view, r, a, open == 1000)
+            if f.hover == a {
+                let origin = match person.via {
+                    .Saved => "Google Contacts", .Other => "Other contacts", .Sent => "Sent mail",
+                    .Received => "Received mail", .Entered => "Entered address"
+                }
+                hint(mut f, origin, r.x + 26, y)
+            }
+        }
+        y += h + 5
+    }
+    label("Choose a recipient", view.x + 6, y + 15, view.w - 78, 12, 450, p.muted)
+    chat_cancel(mut f, view, t.number, y + 15, open == 1000)
+}

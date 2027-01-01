@@ -1,0 +1,147 @@
+namespace boltmail
+
+@derive(std.Json)
+priv struct Lesson { id: str, address: str, terms: Vec<str>, junk: bool }
+
+@derive(std.Json)
+priv struct Snoozed { id: str, subject: str, sender: str, until: i64 }
+
+priv fn misleading_link(href: str, caption: str) -> bool {
+    if !caption.starts_with("https://") { return false }
+    let source = https_host(caption) ?? return false
+    let dest = https_host(href) ?? return false
+    if source == dest || source.ends_with(".$dest") || dest.ends_with(".$source") { return false }
+    true
+}
+
+priv fn impersonated_brand(m: Mail) -> str {
+    let name = m.sender.ascii_lower_str().trim()
+    let domain = sender_domain(m.address)
+    let genuine = match name {
+        "google" | "google calendar" => "google.com", "apple" | "apple id" => "apple.com",
+        "paypal" => "paypal.com", "linkedin" => "linkedin.com",
+        "github" | "github support" => if service_domain(domain, "githubsupport.com") { "githubsupport.com" } else { "github.com" },
+        "microsoft" => "microsoft.com", "openai" => "openai.com", "stripe" => "stripe.com",
+        "amazon" | "amazon.com" | "amazon.nl" => if amazon_market(domain) { "" } else { "amazon.com" },
+        _ => ""
+    }
+    if genuine.is_empty() || domain == genuine || domain.ends_with(".$genuine") { return "" }
+    if name == "microsoft" && domain.ends_with(".microsoftonline.com") { return "" }
+    "Sender name and domain don’t match"
+}
+
+priv fn lesson_terms(m: Mail) -> Vec<str> {
+    let text = "${m.subject} ${bounded(m.snippet, 180)}".lower()
+    let parts: Vec<str> = []
+    for word in text.split_whitespace() {
+        let term = word.trim_matches(",").trim_matches(".").trim_matches("!").trim_matches("?")
+        if term.len() < 5 || term.len() > 25 || parts.contains(term) { continue }
+        if term.contains("@") || term.contains("/") || term.contains(":") { continue }
+        if match term {
+            "there" | "about" | "would" | "could" | "please" | "their" | "today" | "email" | "thanks" | "should" | "https" => true,
+            _ => false
+        } { continue }
+        let number = false
+        for cp in term.chars() { if cp >= 48 && cp <= 57 { number = true; break } }
+        if !number { parts.push(move term) }
+        if parts.len() == 14 { break }
+    }
+    move parts
+}
+
+priv fn teach(mut lessons: Vec<Lesson>, m: Mail, junk: bool) {
+    lessons.retain { v => v.id != m.id && !v.address.eq_ignore_ascii_case(m.address) }
+    if lessons.len() >= 80 { let _ = lessons.remove(0) ?? return }
+    lessons.push(Lesson { id: m.id.clone(), address: m.address.ascii_lower_str(), terms: lesson_terms(m), junk })
+}
+
+priv fn personal_insight(m: Mail, prefs: Preferences) -> Insight {
+    let base = classify(m, prefs.rules)
+    if base.group == .Quiet || m.flags.sent || m.flags.draft || m.flags.scheduled || m.flags.trash || m.auth_failed || m.flags.spam { return base }
+    for lesson in prefs.lessons {
+        if lesson.address.eq_ignore_ascii_case(m.address) {
+            if lesson.junk { return Insight { group: .Review, risk: 5, reason: "You marked this sender as spam" } }
+            if !m.misleading_link && (lesson.id == m.id || m.verified && base.risk < 4) {
+                return Insight { group: .Priority, reason: "You chose to keep this sender" }
+            }
+        }
+    }
+    if base.group == .Review { return base }
+    if m.misleading_link {
+        return Insight { group: .Review, risk: 6, reason: "A link displays a different domain from its destination" }
+    }
+    let mismatch = impersonated_brand(m)
+    if !mismatch.is_empty() && (!m.verified || base.risk > 0) { return Insight { group: .Review, risk: 4, reason: mismatch } }
+    if m.loaded && !m.body.is_empty() {
+        let body = suspicious(m, "${m.subject} ${bounded(m.body, 1800)}".ascii_lower_str())
+        if body.group == .Review { return body }
+    }
+    if prefs.lessons.len() < 2 || m.flags.starred || !base.code.is_empty() { return base }
+    // Require corroboration across independent senders. A shared subject word
+    // or a single report should never suppress a different correspondent.
+    let terms = lesson_terms(m)
+    let votes: i64 = 0
+    for example in prefs.lessons {
+        let same: u64 = 0
+        for term in terms {
+            if example.terms.contains(term) { same += 1 }
+            if same >= 4 { break }
+        }
+        if same >= 4 { votes += if example.junk { 1 } else { -1 } }
+    }
+    if votes >= 2 { return Insight { group: .Review, risk: 4, reason: "Similar to messages you reported from $votes other senders" } }
+    base
+}
+
+priv fn is_snoozed(later: Vec<Snoozed>, id: str, seconds: i64) -> bool {
+    for entry in later { if entry.id == id && entry.until > seconds { return true } }
+    false
+}
+
+priv fn later_time(s: App, choice: u64) -> i64 {
+    match choice {
+        0 => s.seconds + 3600,
+        1 => s.seconds + 10800,
+        2 => ((day_of(s.now) + 1) * DAY + 540 - s.offset) * 60,
+        _ => {
+            let monday = week_start(day_of(s.now)) + 1
+            let day = if monday > day_of(s.now) { monday } else { monday + 7 }
+            (day * DAY + 540 - s.offset) * 60
+        }
+    }
+}
+
+priv fn snooze_message(mut s: App, until: i64) {
+    let i = s.current
+    snooze_at(mut s, i, until)
+}
+
+priv fn snooze_at(mut s: App, index: u64, until: i64) {
+    if index >= s.store.mail.len() { return }
+    dismiss(mut s)
+    if s.page == .Reader && s.current == index { show_page(mut s, .Mail) }
+    set_snooze(mut s, index, until)
+}
+
+priv fn set_snooze(mut s: App, index: u64, until: i64) {
+    let m = s.store.mail[index]
+    let id = m.id.clone()
+    let item = Snoozed { id: id.clone(), subject: m.subject.clone(), sender: m.sender.clone(), until }
+    s.prefs.later.retain { x => x.id != id }
+    s.prefs.later.push(move item)
+    s.prefs.later.sort_by { a, b => a.until.cmp(b.until) }
+    rebuild_mail(mut s)
+    note_change(mut s)
+    notice(mut s, "Snoozed · Find it in Review under Later")
+}
+
+priv fn expire_snoozes(mut s: App) {
+    if s.prefs.later.is_empty() || s.prefs.later[0].until > s.seconds { return }
+    let count = s.prefs.later.len()
+    let now = s.seconds
+    s.prefs.later.retain { item => item.until > now }
+    let number = count - s.prefs.later.len()
+    rebuild_mail(mut s)
+    note_change(mut s)
+    notice(mut s, if number == 1 { "A snoozed message is back" } else { "$number snoozed messages are back" })
+}

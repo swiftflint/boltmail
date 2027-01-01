@@ -1,0 +1,124 @@
+namespace boltmail
+
+priv fn update_setting(s: App, mut f: Frame, x: i64, y: i64, end: i64) needs { Window } {
+    let u = s.updates
+    let name = match u.phase {
+        .Ready => "Restart options",
+        .Downloading | .Preparing | .Verifying => "View progress",
+        .Checking => "Checking…",
+        _ => "Check for updates"
+    }
+    let note = if !UPDATES_LIVE { "Version $APP_VERSION  ·  Automatic updates are not available yet" }
+        else if u.deferred && u.phase == .Ready { "Version $APP_VERSION  ·  Updates on next launch" }
+        else { "Version $APP_VERSION" }
+    let available = end - x - 178
+    let row = y >= settings_top(s.w) && y + 65 <= f.h - 18
+    let attached = u.visible && s.popup == .None && row && available >= 426
+    let width = if attached { available } else { Window.measure(name, 13, 520) + 32 }
+    let space = end - x - 48 - (if UPDATES_LIVE { width } else { 0 })
+    glyph("emblem", x + 12, y + 38, 28, f.p.ink)
+    label("Boltmail", x + 36, y + 28, space, 14, 540, f.p.ink)
+    label(note, x + 36, y + 49, space, 12, 420, f.p.secondary)
+    if attached {
+        f.update_anchor = rect(end - width, y + 7, width, 64)
+    } else if UPDATES_LIVE {
+        button(mut f, rect(end - width, y + 22, width, 32), name, .CheckUpdates)
+    }
+}
+
+priv fn update_percent(bytes: i64, total: i64) -> i64 {
+    if total <= 0 { return 0 }
+    std.num.clamp(bytes, 0, total) * 100 / total
+}
+
+priv fn update_copy(u: Updates) -> (str, str) {
+    let version = u.version
+    match u.phase {
+        .Checking => ("Checking for updates", "Boltmail $APP_VERSION"),
+        .Available => ("Boltmail $version", "Update available  ·  ${file_size(u.total.to_u64())}"),
+        .Downloading => ("Downloading $version", "${file_size(u.bytes.to_u64())} of ${file_size(u.total.to_u64())}"),
+        .Verifying => ("Verifying update", "Checking the download"),
+        .Ready => ("Ready to restart", "Boltmail $version"),
+        .Preparing | .Prepared => ("Preparing to restart", "Boltmail $version"),
+        .Current => ("You’re up to date", "Boltmail $APP_VERSION"),
+        .NoRelease => ("No public release available", "GitHub Releases is private or empty."),
+        .Offline => ("Can’t reach GitHub", "Check your connection and try again."),
+        .Invalid => ("Update couldn’t be verified", "Your copy of Boltmail is unchanged."),
+        .Storage => ("Couldn’t save the update", "Check available space and try again."),
+        .InstallFailed => ("Couldn’t install the update", "Use a writable copy of the full app."),
+        .Demo => ("Sample mailbox", "Updates are off in the demo."),
+        .Idle => ("", "")
+    }
+}
+
+priv fn update_mark(mut f: Frame, phase: UpdatePhase, x: i64, y: i64) needs { Window } {
+    let mark = match phase {
+        .Checking | .Preparing | .Verifying => "refresh",
+        .Available | .Downloading => "download",
+        .Current | .Ready => "check-circle",
+        _ => "alert-circle"
+    }
+    let color = if phase == .Invalid { f.p.red } else { f.p.action_ink }
+    tint(rect(x - 16, y - 16, 32, 32), 11, color, if f.dark { 30 } else { 20 })
+    if mark == "refresh" && f.motion.clock.enabled {
+        let now = f.motion.clock.now
+        let (sine, cosine) = std.f64.sin_cos((now % 1100).to_f64() * std.f64.TAU / 1100.0)
+        Window.icon(mark, x - 8, y - 8, 16, color, cosine, sine)
+        if f.motion.clock.next == 0 || f.motion.clock.next > now + 33 { f.motion.clock.next = now + 33 }
+    } else { glyph(mark, x, y, 17, color) }
+}
+
+priv fn draw_update(s: App, mut f: Frame) needs { Window } {
+    let u = s.updates
+    if !u.visible || s.popup != .None || s.welcome == .Syncing || s.grid.mode != .Idle { return }
+    let p = f.p
+    let available = u.phase == .Available
+    let ready = u.phase == .Ready
+    let progress = u.phase == .Downloading
+    let (title, detail) = update_copy(u)
+    let main = if ready { "Restart" } else { "Download now" }
+    let quiet = if ready { "Restart later" } else { "Later" }
+    let primary_w = Window.measure(main, 13, 520) + 26
+    let later_w = Window.measure(quiet, 12, 610) + 22
+    let action_space = if available || ready { primary_w + later_w + 18 } else if progress { 92i64 } else { 43i64 }
+    let text_w = std.num.max(Window.measure(title, 13, 590), Window.measure(detail, 12, 430))
+    let anchor = f.update_anchor
+    let attached = anchor.w > 0
+    let max_w = if attached { anchor.w } else { window_width(s) - 36 }
+    let w = std.num.min(max_w, std.num.max(316, 70 + text_w + action_space))
+    let h = if progress { 76i64 } else { 64i64 }
+    let left = if attached { anchor.x + anchor.w - w }
+        else if f.w - f.side >= w + 32 && !onboarding(s) { f.side + (f.w - f.side - w) / 2 } else { (window_width(s) - w) / 2 }
+    let entered = motion_progress(mut f.motion.clock, u.entered, 230)
+    // Keep the installed version and the General action visible during a check.
+    let offset = if s.page == .Settings && s.settings_tab == .General { 94i64 }
+        else if s.toast_end > s.seconds || visible_arrival(s) != 0 { 76i64 } else { 0i64 }
+    let y = if attached { anchor.y + tween(6, 0, entered) } else { f.h - h - 24 - offset + tween(15, 0, entered) }
+    let r = rect(left, y, w, h)
+    let end = left + w
+    let cy = y + 32
+    let native = floating(mut f, r, 16, !s.prefs.opaque && s.toast_end <= s.seconds && visible_arrival(s) == 0 && s.alerts.ready.is_empty())
+    hit(mut f, r, .Background)
+    update_mark(mut f, u.phase, left + 31, cy)
+    let room = w - 56 - action_space
+    label(title, left + 57, cy - 9, room, 13, 590, p.ink)
+    label(detail, left + 57, cy + 10, room, 12, 430, p.secondary)
+    if available || ready {
+        let x = end - 14 - primary_w
+        toast_link(mut f, rect(x - later_w - 4, cy - 15, later_w, 30), quiet, .UpdateLater)
+        button(mut f, rect(x, cy - 16, primary_w, 32), main, if ready { .RestartUpdate } else { .DownloadUpdate })
+    } else {
+        if progress {
+            let percent = update_percent(u.bytes, u.total)
+            right("$percent%", end - 96, cy, 50, 13, 560, p.action_ink)
+            let track = rect(left + 17, y + h - 16, w - 34, 4)
+            tint(track, 2, p.ink, 23)
+            let filled = track.w * u.bytes / std.num.max(1, u.total)
+            if filled > 0 { box(track.x, track.y, std.num.min(track.w, filled), 4, 2, p.button) }
+        }
+        if u.phase != .Preparing {
+            tool(mut f, end - 24, cy, "x", if update_busy(u.phase) { "Hide progress" } else { "Dismiss" }, .UpdateLater, p.icon)
+        }
+    }
+    finish_glass(native)
+}

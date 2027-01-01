@@ -1,0 +1,167 @@
+namespace boltmail
+
+priv fn open_header(s: App, mut f: Frame, i: u64, x: i64, y: i64, w: i64) -> i64 needs { Window } {
+    let p = f.p
+    let part = s.conversation.parts[i]
+    let active = i == s.conversation.current
+    let cy = y + 27
+    let action = Action.FoldPart(i)
+    let heat = letter_heat(f, i)
+    let direct = std.num.max(warmth(f, action), std.num.max(warmth(f, .SelectPart(i)), warmth(f, .ReplyPart(i))))
+    let margin = clock_margin(f, w)
+    hit(mut f, rect(x - margin, y, w + margin + 6, 52), action)
+    if active {
+        let diameter = 40 + 2 * tween(3, 0, f.motion.letter)
+        sender_outline(f, x + 17, cy, diameter, letter_tone(f, part))
+    } else if heat > 0 {
+        // Only the reply target gets an outline. Preview gets a soft fill.
+        let halo = blend(p.paper, letter_tone(f, part), 17)
+        circle(x + 17, cy, tween(32, 42, heat), hover_color(p.paper, halo, heat))
+    }
+    part_avatar(s, mut f, part, x + 17, cy, 32)
+    if part.unread {
+        circle(x + 30, cy + 10, 11, p.paper)
+        circle(x + 30, cy + 10, 7, p.blue)
+    }
+    let reserve = thread_clock(s, f, i, x, cy - (if margin > 0 { 0 } else { 10 }), w, true, heat)
+    let span = std.num.max(48, w - 48 - reserve)
+    let sender = std.num.min(span, Window.measure(part.sender, 15, 590) + 3)
+    let address = if active { s.store.mail[s.current].address } else if part.sent { s.store.account } else { part.address }
+    label(part.sender, x + 48, cy - 10, sender, 15, 590, p.ink)
+    if span - sender > 92 && part.sender != address {
+        let relay = !part.address.is_empty() && thread_peer(part.address) != part.address.ascii_lower_str()
+        label(if relay { "via duck.com" } else { address }, x + 52 + sender, cy - 10, span - sender - 6, 12, 410, p.muted)
+    }
+    let reply = Action.ReplyPart(i)
+    if direct > 0 || f.control == reply {
+        tool(mut f, x + w - 9, cy - 10, "reply", "Reply to this message", reply, hover_color(p.paper, p.secondary, direct))
+    } else { hit(mut f, rect(x + w - 24, cy - 25, 30, 30), reply) }
+    if !active {
+        hit(mut f, rect(x + 46, cy - 21, sender, 21), .SelectPart(i))
+        let recipient = visible_recipient(part.recipient, s.store.account)
+        let text = if s.conversation.pending == part.id { "Opening…" } else if recipient.is_empty() { "Message details" } else { "To $recipient" }
+        let status_w = if part.sent && !s.sample {
+            sent_toggle(s, mut f, part.id, x + w, cy + 11, .PartStatus(i))
+        } else { 0i64 }
+        let span_w = std.num.min(w - 76 - status_w, Window.measure(text, 13, 410) + 2)
+        label(text, x + 48, cy + 11, span_w, 13, 410, p.secondary)
+        disclosure(false, x + 59 + span_w, cy + 11, p.icon)
+        hit(mut f, rect(x + 46, cy, span_w + 26, 24), .PartDetails(i))
+        if f.hover == .PartDetails(i) { hint(mut f, "Sender and recipients", x + 56 + span_w, cy + 10) }
+        return y + PART_HEADER
+    }
+    header_details(s, mut f, s.store.mail[s.current], x, cy, w) + 2
+}
+
+priv fn inline_body(s: App, mut f: Frame, i: u64, x: i64, y: i64, w: i64, view: Rect) needs { Window } {
+    let row = s.conversation.flow.rows[i]
+    let action = Action.SelectPart(i)
+    let p = f.p
+    hit(mut f, intersect(rect(x, y, w, row.body_height), view), action)
+    let note = inline_label(row, s.sync.paused)
+    if !note.is_empty() {
+        label(note, x, y + 12, w, 14, 460, if row.unsafe_body { caution_color(p) } else { p.muted })
+        return
+    }
+    let offset = y
+    let ink = if f.dark { 0xe7e7e7u32 } else { 0x242424u32 }
+    for span in row.lines {
+        if offset >= view.y + view.h { return }
+        if span.start == span.end { offset += 9; continue }
+        if offset + PART_LINE > view.y {
+            Window.text(row.text[span.start..span.end], x, offset + 12, w, 16, mail_weight(400), ink, 0)
+        }
+        offset += PART_LINE
+    }
+    if !row.file.is_empty() {
+        glyph("paperclip", x + 7, offset + 16, 15, p.secondary)
+        label(row.file, x + 21, offset + 16, w - 21, 13, 510, p.secondary)
+        offset += 30
+    }
+    if row.quoted {
+        letter_disclosure(mut f, .PartHistory(i), false, "Show quoted text", x, offset, w)
+    } else if row.more {
+        let color = hover_color(p.muted, p.ink, warmth(f, action))
+        glyph("dots-horizontal", x + 9, offset + 16, 15, color)
+        label("View full email", x + 24, offset + 16, w - 24, 12, 490, color)
+    }
+}
+
+priv fn draw_section(s: App, mut f: Frame, i: u64, x: i64, y: i64, w: i64, view: Rect) -> i64 needs { Window } {
+    let part = s.conversation.flow.rows[i]
+    sender_line(s, f, i, x, y, view)
+    if part.hidden > 0 { older_messages(mut f, i, part.hidden, x, y, w); return -1 }
+    if !part.open {
+        compact_header(s, mut f, i, x, y, w)
+        return -1
+    }
+    let top = open_header(s, mut f, i, x, y, w)
+    if i != s.conversation.current {
+        inline_body(s, mut f, i, x + 48, top, w - 48, view)
+        return -1
+    }
+    let m = s.store.mail[s.current]
+    if s.conversation.expanded {
+        top = reader_context(s, mut f, m, x + 48, top + 6, w - 48)
+        if brief_visible(s) { top = highlights(s, mut f, x + 48, top, w - 48, view) }
+    }
+    let bottom = letter_content(s, mut f, m, x + 48, top, w - 48, view)
+    bottom - y - PART_HEADER
+}
+
+priv fn thread_edge(f: Frame, area: Rect, top: bool) needs { Window } {
+    for d in 0i64..14i64 {
+        let y = if top { area.y + d } else { area.y + area.h - 1 - d }
+        tint(rect(area.x, y, area.w, 1), 0, f.p.paper, 255 * (14 - d) * (14 - d) / 196)
+    }
+}
+
+priv fn draw_thread(mut s: App, mut f: Frame) needs { Window } {
+    let w = reader_width(s)
+    let x = (f.w + f.side - 8 - w) / 2 + f.motion.entry
+    let top = conversation_title(s, mut f, x, 129, w, s.store.mail[s.current])
+    if !s.conversation.expanded { top = reader_context(s, mut f, s.store.mail[s.current], x, top, w) }
+    let margin = clock_margin(f, w)
+    let view = rect(x - margin - 6, top, w + margin + 12, std.num.max(1, s.h - top - 15))
+    let lead = if !s.conversation.expanded && brief_visible(s) {
+        displayed_brief_height(s, f.motion) + BRIEF_GAP
+    } else { 0i64 }
+    prepare_sections(mut s, w - 48, view.h, lead, f.motion.section)
+    let first = f.hits.len()
+    clip(view)
+    if lead > 0 { let _ = highlights(s, mut f, x, top - s.scroll, w, view) }
+    let i = section_at(s.conversation.flow, s.scroll)
+    while i < s.conversation.flow.end {
+        let y = top + s.conversation.flow.rows[i].top - s.scroll
+        if y >= view.y + view.h { break }
+        let h = s.conversation.flow.rows[i].h
+        if h <= 0 { i += 1; continue }
+        let step = std.num.max(1u64, s.conversation.flow.rows[i].hidden)
+        let animate = f.motion.section < 1000 && s.conversation.flow.folding == s.conversation.parts[i].id
+        let paper = if animate { intersect(view, rect(view.x, y, view.w, h)) } else { view }
+        let begin = f.hits.len()
+        if animate { clip(paper) }
+        let measured = draw_section(s, mut f, i, x, y, w, paper)
+        if animate {
+            for j in begin..f.hits.len() { f.hits[j].area = intersect(f.hits[j].area, paper) }
+            clip(view)
+        }
+        if measured >= 0 && s.conversation.flow.rows[i].body_height != measured {
+            s.conversation.flow.active_extra = measured - std.num.max(24, s.reader.layout.height)
+            s.conversation.flow.rows[i].body_height = measured
+            place_sections(mut s.conversation.flow, f.motion.section)
+            if s.conversation.flow.focus || !s.conversation.flow.arrival.is_empty() {
+                let next = thread_offset(s.conversation, SectionAnchor {}, s.scroll)
+                if next != s.scroll { f.motion.clock.next = f.motion.clock.now + 1 }
+            }
+        }
+        i += step
+    }
+    f.extent = thread_extent(s.conversation.flow)
+    if s.scroll > 0 { thread_edge(f, view, true) }
+    if s.scroll < f.extent { thread_edge(f, view, false) }
+    unclip()
+    for j in first..f.hits.len() { f.hits[j].area = intersect(f.hits[j].area, view) }
+    reader_toolstrip(s, mut f, s.store.mail[s.current])
+    draw_peek(s, mut f, x + w, 129, w)
+}

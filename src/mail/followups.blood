@@ -1,0 +1,201 @@
+namespace boltmail
+
+// Only a window of mail stays in memory. These scans read the encrypted local
+// index instead, a few milliseconds at a time, and never contact a server.
+@derive(Copy, Eq)
+priv enum ScanKind { Waiting, Important }
+
+priv struct RankedMail { mail: Mail, score: i64 }
+
+priv struct MailScan {
+    kind: ScanKind = .Waiting, days: i64 = 0, limit: u64 = 0,
+    active: bool = false, indexed: bool = false, incomplete: bool = false,
+    cursor: u64 = 0, size: u64 = 0, file: u32 = 0, block: str = "", rows: Vec<RankedMail> = []
+}
+
+priv struct WaitingList { stale: bool = false, ready: bool = false, incomplete: bool = false, scan: MailScan = MailScan {}, rows: Vec<Mail> = [] }
+
+priv const WAIT_DAYS: [i64; 5] = [1, 3, 5, 7, 14]
+priv const WAIT_WINDOW: i64 = 90
+priv const WAIT_LIMIT: u64 = 200
+priv const IMPORTANT_WINDOW: i64 = 30
+
+priv fn waiting_days(s: App) -> i64 { std.num.clamp(s.prefs.waiting_days, 1, WAIT_WINDOW - 1) }
+
+priv fn begin_scan(s: App, kind: ScanKind, days: i64, limit: u64) -> MailScan {
+    let indexed = s.library.threads.indexed
+    MailScan { kind, days, limit, active: true, indexed, size: if indexed { s.library.entries.len() } else { s.store.mail.len() } }
+}
+
+// Any later message in the conversation, from either side, moves it on.
+priv fn conversation_moved(s: App, pos: u64, kind: ScanKind) -> bool {
+    let index = s.library.threads
+    let when = if index.indexed { s.library.entries[pos].when } else { s.store.mail[pos].when }
+    let millis = if index.indexed { s.library.entries[pos].links.millis } else { s.store.mail[pos].millis }
+    let at = index.nodes[pos].next.to_u64()
+    while at != pos {
+        let j = at
+        at = index.nodes[j].next.to_u64()
+        let flags = if index.indexed { s.library.entries[j].flags } else { s.store.mail[j].flags }
+        if flags.trash || flags.spam || index.indexed && s.library.entries[j].removed { continue }
+        if flags.draft || flags.scheduled {
+            // An answer is already being written.
+            if kind == .Important { return true }
+            continue
+        }
+        let time = if index.indexed { s.library.entries[j].when } else { s.store.mail[j].when }
+        let ms = if index.indexed { s.library.entries[j].links.millis } else { s.store.mail[j].millis }
+        if time > when || time == when && ms > millis { return true }
+    }
+    false
+}
+
+priv fn in_scan(s: App, q: MailScan, f: Flags, when: i64) -> bool {
+    if f.trash || f.spam || f.draft || f.scheduled { return false }
+    if q.kind == .Waiting { return f.sent && when <= s.now - q.days * DAY && when >= s.now - WAIT_WINDOW * DAY }
+    f.inbox && !f.sent && when >= s.now - IMPORTANT_WINDOW * DAY
+}
+
+priv fn awaits_person(s: App, m: Mail) -> bool {
+    if s.prefs.waiting_done.contains(m.id) { return false }
+    for address in recipient_addresses(m.recipient, s.store.account, "").split(",") {
+        let person = address.trim().ascii_lower_str()
+        if !person.is_empty() && eligible_correspondent(person) { return true }
+    }
+    false
+}
+
+// Zero means the message should not get a suggested reply at all.
+priv fn reply_score(s: App, m: Mail) -> i64 {
+    let address = m.address.ascii_lower_str()
+    if m.bulk || m.automated || m.report || !m.list_id.is_empty() || !m.invite.is_empty() || m.calendar_hint ||
+        address.is_empty() || !eligible_correspondent(address) || address.eq_ignore_ascii_case(s.store.account) { return 0 }
+    for item in s.prefs.replies { if item.id == m.id { return 0 } }
+    let info = mail_insight(s, m)
+    if !allowed_excerpt(s, m, info) || purpose(m, "${m.subject} ${m.snippet}".ascii_lower_str()) != .Letter { return 0 }
+    let score = match info.group { .Reply => 60i64, .Priority => 45, .Personal => 20, _ => return 0 }
+    if m.snippet.contains("?") { score += 14 }
+    if m.flags.important { score += 15 }
+    if m.flags.starred { score += 15 }
+    if m.flags.unread { score += 6 }
+    std.num.max(1, score - std.num.max(0, s.now - m.when) / DAY)
+}
+
+priv fn trim_scan(mut q: MailScan) {
+    q.rows.sort_by { a, b => if a.score == b.score { b.mail.when.cmp(a.mail.when) } else { b.score.cmp(a.score) } }
+    q.rows.truncate(std.num.min(q.rows.len(), q.limit))
+}
+
+priv fn consider_mail(s: App, mut q: MailScan, m: Mail) {
+    let score = if q.kind == .Waiting { if awaits_person(s, m) { m.when } else { 0i64 } } else { reply_score(s, m) }
+    if score <= 0 { return }
+    q.rows.push(RankedMail { mail: m.clone(), score })
+    if q.rows.len() >= q.limit * 2 { trim_scan(mut q) }
+}
+
+// A zero deadline finishes in one call.
+priv fn scan_mail(s: App, mut q: MailScan, stop: i64) needs { Platform } {
+    let index = s.library.threads
+    if index.invalid || index.indexed != q.indexed || index.nodes.len() < q.size || q.indexed && s.library.entries.len() < q.size {
+        q.incomplete = true
+        q.cursor = q.size
+    }
+    while q.cursor < q.size {
+        if stop > 0 && q.cursor % 24 == 0 && Platform.millis() >= stop { return }
+        let i = q.cursor
+        q.cursor += 1
+        if !q.indexed {
+            let m = s.store.mail[i]
+            if in_scan(s, q, m.flags, m.when) && !conversation_moved(s, i, q.kind) { consider_mail(s, mut q, m) }
+            continue
+        }
+        let row = s.library.entries[i]
+        if row.removed || row.file == 0 || !in_scan(s, q, row.flags, row.when) || conversation_moved(s, i, q.kind) { continue }
+        if q.file != row.file {
+            q.file = row.file
+            q.block = library_read(s.library, MAIL_HEADERS + row.file.to_i32())
+        }
+        if cached_header(q.block, expand_ref(s.library, i)) is .Some(m) { consider_mail(s, mut q, m) }
+        else { q.incomplete = true }
+    }
+    trim_scan(mut q)
+    q.active = false
+    q.block = ""
+}
+
+priv fn watching_waiting(s: App) -> bool {
+    s.page == .Review && s.review_tab == .Waiting && (s.waiting.stale || s.waiting.scan.active)
+}
+
+priv fn waiting_step(mut s: App) -> bool needs { Platform } {
+    if !watching_waiting(s) { return false }
+    // Finish a pass before starting over. Constant new mail can't starve it.
+    if !s.waiting.scan.active || !s.waiting.scan.indexed {
+        s.waiting.stale = false
+        s.waiting.scan = begin_scan(s, .Waiting, waiting_days(s), WAIT_LIMIT)
+    }
+    let q = std.mem.replace(mut s.waiting.scan, MailScan {})
+    scan_mail(s, mut q, Platform.millis() + 4)
+    if q.active { s.waiting.scan = move q; return false }
+    s.waiting.incomplete = q.incomplete
+    s.waiting.rows.clear()
+    for item in q.rows { s.waiting.rows.push(item.mail.clone()) }
+    s.waiting.ready = true
+    true
+}
+
+// Bring one older message back from the local index before acting on it.
+priv fn bring_in(mut s: App, id: str) -> Option<u64> needs { Platform } {
+    if find_mail(s.store.mail, id) is .Some(i) { return .Some(i) }
+    let at = s.library.lookup.get_str(id) ?? return .None
+    let row = s.library.entries[at]
+    if row.removed || row.file == 0 { return .None }
+    let m = cached_header(library_read(s.library, MAIL_HEADERS + row.file.to_i32()), expand_ref(s.library, at)) ?? return .None
+    let info = mail_insight(s, m)
+    reserve_headers(mut s, 1)
+    reserve_mail_slots(mut s, 1, [])
+    if s.store.mail.len() >= HEADER_LIMIT + s.queue.len() { return .None }
+    s.store.mail.push(move m)
+    s.insights.push(move info)
+    count_and_filter(mut s)
+    find_mail(s.store.mail, id)
+}
+
+priv fn followup_action(mut s: App, action: Action) needs { Window, Platform, Network } {
+    match action {
+        .WaitDays(i) => {
+            if i >= WAIT_DAYS.len() { return }
+            s.prefs.waiting_days = WAIT_DAYS[i]
+            s.scroll = 0
+            s.waiting = WaitingList { stale: true }
+            note_change(mut s)
+        },
+        .OpenWaiting(i) | .FollowUp(i) => {
+            if i >= s.waiting.rows.len() { return }
+            let id = s.waiting.rows[i].id.clone()
+            let at = bring_in(mut s, id) ?? return notice(mut s, "Message isn’t in the local cache")
+            if action is .OpenWaiting(_) { read_message(mut s, at); return }
+            s.current = at
+            s.nudge = s.store.mail[at].id.clone()
+            write_message(mut s, .Reply)
+        },
+        .DismissWaiting(i) => {
+            if i >= s.waiting.rows.len() { return }
+            let row = s.waiting.rows.remove(i) ?? return
+            if s.prefs.waiting_done.len() >= WAIT_LIMIT { let _ = s.prefs.waiting_done.remove(0) ?? return }
+            s.prefs.waiting_done.push(row.id.clone())
+            note_change(mut s)
+            notice(mut s, "No longer waiting on this one")
+        },
+        .DraftReplies => start_replies(mut s),
+        .StopReplies => stop_replies(mut s, "Stopped. Finished replies are below."),
+        .OpenReply(i) => open_ready_reply(mut s, i),
+        .DropReply(i) => {
+            if i >= s.prefs.replies.len() { return }
+            let _ = s.prefs.replies.remove(i) ?? return
+            note_change(mut s)
+            notice(mut s, "Reply discarded")
+        },
+        _ => {}
+    }
+}

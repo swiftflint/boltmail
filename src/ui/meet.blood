@@ -1,0 +1,57 @@
+namespace boltmail
+
+priv fn copy_link_tool(s: App, mut f: Frame, url: str, x: i64, y: i64) needs { Window } {
+    let copied = s.copied_until > s.seconds && s.copied_id == "meet:$url"
+    tool(mut f, x, y, if copied { "check" } else { "copy" }, if copied { "Copied" } else { "Copy meeting link" },
+        .CopyMeet, if copied { f.p.green } else { f.p.icon })
+}
+
+priv fn event_conference(s: App, mut f: Frame, r: Rect) needs { Window } {
+    let p = f.p
+    let cy = r.y + r.h / 2
+    let end = r.x + r.w
+    let e = s.editing
+    let adding = !s.meet_request.is_empty()
+    glyph("video-camera", r.x + 20, cy, 16, if adding { p.green } else { p.icon })
+    if !e.meet.is_empty() {
+        let custom = e.editable && !e.conference
+        let cx = end - (if custom { 80i64 } else { 20i64 })
+        let title = if e.meet.starts_with(MEET_SITE) { e.meet[MEET_SITE.len()..e.meet.len()].clone() } else { "Open meeting link" }
+        label(title, r.x + 38, cy, cx - r.x - 56, 13, 500, if f.hover == .OpenMeet { p.blue } else { p.ink })
+        hit(mut f, rect(r.x, r.y, cx - r.x - 15, r.h), .OpenMeet)
+        if f.hover == .OpenMeet { hint(mut f, e.meet, r.x + 94, cy) }
+        copy_link_tool(s, mut f, e.meet, cx, cy)
+        if custom {
+            tool(mut f, end - 50, cy, "pencil-square", "Edit link", .EnterMeet, p.icon)
+            tool(mut f, end - 20, cy, "x", "Remove link", .ClearMeet, p.icon)
+        }
+    } else if e.conference {
+        label(if e.meet_pending { "Preparing Google Meet…" } else { "Conferencing" }, r.x + 38, cy, r.w - 52, 13, 460, p.secondary)
+    } else if adding {
+        label("Create Google Meet on save", r.x + 38, cy, r.w - 78, 13, 460, p.ink)
+        tool(mut f, end - 20, cy, "x", "Remove Google Meet", .ToggleMeet, p.icon)
+    } else if e.editable {
+        let create = can_add_meet(s)
+        let option = if create { Action.ToggleMeet } else { Action.EnterMeet }
+        label(if create { "Add Google Meet" } else { "Google Meet" }, r.x + 38, cy, r.w - 126, 13, 460,
+            if f.hover == option { p.ink } else { p.secondary })
+        hit(mut f, rect(r.x, r.y, r.w - 84, r.h), option)
+        button(mut f, rect(end - 84, cy - 14, 78, 28), "Paste link", .EnterMeet)
+    }
+}
+
+priv fn draw_meet_link(s: App, mut f: Frame) needs { Window } {
+    let p = f.p
+    let r = rect((s.w - 394) / 2, (s.h - 177) / 2 + f.motion.rise, 394, 177)
+    overlay(mut f, r)
+    let native = floating(mut f, r, 15, true)
+    let x = r.x + 19
+    glyph("video-camera", x + 8, r.y + 26, 17, p.secondary)
+    label("Google Meet", x + 26, r.y + 26, 313, 15, 590, p.ink)
+    small_field(mut f, s.meet_form, 0, rect(x, r.y + 50, 356, 34), "Paste a link or type a meeting code", true)
+    if s.error.is_empty() { label("The link will appear in the shared event notes.", x, r.y + 103, 356, 12, 430, p.secondary) }
+    else { label(s.error, x, r.y + 103, 356, 12, 450, p.red) }
+    cancel_button(mut f, rect(x + 169, r.y + 128, 84, 32), .Dismiss)
+    button(mut f, rect(x + 259, r.y + 128, 97, 32), "Use link", .UseMeet)
+    finish_glass(native)
+}

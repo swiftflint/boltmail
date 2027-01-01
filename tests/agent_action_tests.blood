@@ -1,0 +1,254 @@
+namespace boltmail
+
+priv fn agent_status(reply: ToolReply) -> str {
+    if reply.failed { return "" }
+    field(std.json.Cursor.new(reply.data), "status")
+}
+
+priv fn agent_write_fixture() -> App {
+    let s = agent_sample()
+    s.demo_only = false
+    s.sample = false
+    s.bound = s.store.account.clone()
+    s.sync.verified = true
+    s.sync.session_only = true
+    s.library.transient = true
+    move s
+}
+
+test "Run without review defaults off independently of MCP access and round trips per account" {
+    provide { Window, Platform, Network } {
+        let defaults = Preferences {}
+        assert !defaults.mcp && !defaults.agent_auto_approve
+        let legacy = std.json.decode<Preferences>(r#"{"mcp":true}"#)?
+        assert !legacy.agent_auto_approve
+        let s = agent_sample()
+        agent_action(mut s, .ToggleAgentActions)
+        let saved = std.json.decode<Preferences>(std.json.encode(s.prefs))?
+        assert saved.mcp && !saved.agent_auto_approve && !device_preferences(saved).agent_auto_approve
+        let args = std.json.Cursor.new(r#"{"to":"me@example.org","subject":"Lunch","body":"At noon.","request_id":"lunch"}"#)
+        assert agent_status(invoke_tool(mut s, "mail_send", args)) == "pending"
+        agent_action(mut s, .ToggleAgentActions)
+        assert s.prefs.agent_auto_approve && s.queue.is_empty() && s.agents.pending.len() == 1
+        assert agent_status(invoke_tool(mut s, "mail_send", args)) == "pending"
+        s.review_tab = .Agents
+        show_page(mut s, .Review)
+        decide_request(mut s, 1, true, false)
+        assert s.page == .Compose && s.queue.is_empty()
+        assert agent_status(agent_delivery(s, "lunch")) == "reviewing"
+        queue_message(mut s, false)
+        assert agent_status(agent_delivery(s, "lunch")) == "queued" && s.queue.len() == 1
+        cancel_queued(mut s, 0)
+        assert agent_status(invoke_tool(mut s, "mail_send", args)) == "cancelled" && s.queue.is_empty()
+    }
+}
+
+test "An authenticated agent queues one independent send and reports provider acceptance only after the send job" {
+    provide { Platform } {
+        let s = agent_write_fixture()
+        begin_compose(mut s, Draft { to: "other@example.org", text: "Personal", draft_id: "mine" }, "", 4)
+        s.form.fields[4] = "Unsaved"
+        s.fraction = 247
+        let input = r#"{"key":"KEY","params":{"name":"mail_send","arguments":{"to":"me@example.org","subject":"Lunch","body":"At noon.","request_id":"lunch"}}}"#
+        assert agent_request(mut s, input).failed && s.queue.is_empty()
+        let call = input.replace("KEY", s.prefs.agent_key)
+        assert agent_request(mut s, call.replace("me@example.org", "a@a.test,b@b.test")).failed
+        assert agent_request(mut s, call.replace("Lunch", "Hi\\r\\nBcc: other@example.org")).failed
+        assert agent_status(agent_request(mut s, call)) == "queued"
+        assert agent_status(agent_request(mut s, call)) == "queued"
+        assert s.queue.len() == 1 && s.agents.pending.is_empty() && countdown(s) == 8
+        assert s.queue[0].draft.to == "me@example.org" && s.queue[0].draft.text == "At noon."
+        assert s.queue[0].draft.draft_id.is_empty() && s.tabs.len() == 1 && s.form.fields[4] == "Unsaved"
+        s.seconds += 8
+        s.fraction -= 1
+        release_outbox(mut s)
+        assert s.sync.pending.is_empty()
+        s.fraction += 1
+        release_outbox(mut s)
+        assert agent_status(agent_delivery(s, "lunch")) == "sending"
+        let job = s.sync.pending.remove(0)?
+        assert job.task == .Send && job.request.url.ends_with("/messages/send")
+        assert agent_status(agent_delivery(s, "lunch")) == "on_hold"
+        write_result(mut s, job, std.json.Cursor.new(r#"{"id":"sent1","threadId":"t1"}"#))
+        assert agent_status(agent_request(mut s, call)) == "sent"
+        assert s.queue.is_empty() && s.form.fields[4] == "Unsaved" && s.page == .Compose
+        s.agents.origin = "other"
+        assert agent_delivery(s, "lunch").failed
+    }
+}
+
+test "Agent replies and text forwards share outbox tracking and deduplicate legacy calls" {
+    provide { Platform } {
+        let s = agent_sample()
+        s.prefs.signature = "Alex"
+        let reply = std.json.Cursor.new(r#"{"id":"m2","body":"OK"}"#)
+        let forward = std.json.Cursor.new(r#"{"id":"m2","to":"friend@example.org","request_id":"fwd"}"#)
+        assert invoke_tool(mut s, "propose_forward", forward).failed
+        s.prefs.share_text = true
+        assert invoke_tool(mut s, "propose_forward", forward).failed
+        read_message(mut s, 2)
+        let result = invoke_tool(mut s, "propose_reply", reply)
+        let id = field(std.json.Cursor.new(result.data), "request_id")
+        assert !id.is_empty() && agent_status(result) == "queued"
+        assert invoke_tool(mut s, "propose_reply", reply).data == result.data
+        assert s.queue.len() == 1 && s.queue[0].draft.thread == "m2"
+        assert s.queue[0].draft.to == "priya@example.com" && s.queue[0].draft.text == "OK\n\nAlex"
+        assert agent_status(invoke_tool(mut s, "propose_forward", forward)) == "queued"
+        assert s.queue.len() == 2 && s.queue[1].draft.thread.is_empty() && s.queue[1].draft.text.contains("proofs")
+        assert s.queue[1].draft.to == "friend@example.org" && s.queue[1].draft.attachments.is_empty()
+        assert s.tabs.is_empty() && s.agents.pending.is_empty()
+        s.seconds += 8
+        release_outbox(mut s)
+        release_outbox(mut s)
+        assert agent_status(agent_delivery(s, id)) == "simulated" && agent_status(agent_delivery(s, "fwd")) == "simulated"
+    }
+}
+
+test "Agent changes, labels, moves, categories and snoozes apply behind the current dialog" {
+    provide { Platform } {
+        let s = agent_sample()
+        s.store.labels.push(Label { id: "project", name: "Project" })
+        s.popup = .Signature
+        let read = std.json.Cursor.new(r#"{"id":"m2","action":"mark_read"}"#)
+        assert agent_status(invoke_tool(mut s, "propose_mail_change", read)) == "applied"
+        assert !s.store.mail[2].flags.unread
+        let tag = std.json.Cursor.new(r#"{"id":"m2","label":"project","operation":"add"}"#)
+        assert !invoke_tool(mut s, "propose_label", tag).failed && s.store.mail[2].labels.contains("project")
+        let folder = std.json.Cursor.new(r#"{"id":"m2","label":"project"}"#)
+        assert !invoke_tool(mut s, "propose_move", folder).failed && !s.store.mail[2].flags.inbox
+        let category = std.json.Cursor.new(r#"{"id":"m2","category":"receipt"}"#)
+        assert !invoke_tool(mut s, "propose_category", category).failed && choice_for(s.prefs.choices, "m2") == "receipt"
+        let snooze = "{\"id\":\"m1\",\"date\":\"${iso(day_of(s.now) + 1)}\",\"time\":\"11:30\"}"
+        assert !invoke_tool(mut s, "propose_snooze", std.json.Cursor.new(snooze)).failed
+        assert is_snoozed(s.prefs.later, "m1", s.seconds)
+        assert s.popup == .Signature && s.agents.pending.is_empty()
+    }
+}
+
+test "Agents save drafts and events without clearing any current editor on success or failure" {
+    provide { Platform } {
+        let s = agent_write_fixture()
+        begin_compose(mut s, Draft { text: "Mine" }, "", 4)
+        s.saving = true
+        let draft = std.json.Cursor.new(r#"{"to":"a@b.test","subject":"Lunch","body":"Tomorrow?"}"#)
+        assert agent_status(invoke_tool(mut s, "propose_draft", draft)) == "queued"
+        let job = s.sync.pending.remove(0)?
+        assert job.task == .SaveDraft && job.request.url.ends_with("/drafts") && job.agent_write
+        reject_job(mut s, job, 500)
+        write_result(mut s, job, std.json.Cursor.new(r#"{"id":"d","message":{"id":"m"}}"#))
+        assert s.tabs.len() == 1 && s.saving && s.error.is_empty() && s.form.fields[4] == "Mine"
+        let event = std.json.Cursor.new(r#"{"title":"Project","date":"2027-01-03","time":"17:00","minutes":30,"guests":"person@example.org"}"#)
+        assert agent_status(invoke_tool(mut s, "propose_event", event)) == "queued"
+        let save = s.sync.pending.remove(0)?
+        assert save.task == .SaveEvent && save.request.body.contains("person@example.org") && save.agent_write
+        reject_job(mut s, save, 500)
+        calendar_write_result(mut s, save, std.json.Cursor.new("{}"))
+        assert s.saving && s.page == .Compose && s.form.fields[4] == "Mine" && s.error.is_empty()
+        assert s.agents.pending.is_empty() && s.queue.is_empty()
+    }
+}
+
+test "Agent calendar tools create, reschedule and RSVP without a form and reject stale handles" {
+    provide { Platform } {
+        let s = agent_sample()
+        s.store.events.clear()
+        let details = r#"{"title":"Project","date":"2027-01-03","time":"17:00","minutes":30,"guests":"person@example.org","location":"Studio 2","note":"Prepare a sketch.","meet":"https://meet.google.com/abc-defg-hij"}"#
+        assert agent_status(invoke_tool(mut s, "propose_event", std.json.Cursor.new(details))) == "applied"
+        assert s.store.events.len() == 1 && s.store.events[0].meet.contains("abc-defg-hij") && s.store.events[0].location == "Studio 2"
+        s.store.events[0].response = "needsAction"
+        s.store.events[0].organizer = "person@example.org"
+        let date = std.json.Cursor.new(r#"{"date":"2027-01-03"}"#)
+        assert invoke_tool(mut s, "calendar_list", date).data.contains("event-1")
+        let times = std.json.Cursor.new(r#"{"event":"event-1","date":"2027-01-03","time":"18:00","minutes":45}"#)
+        assert !invoke_tool(mut s, "propose_reschedule", times).failed
+        assert s.store.events[0].end - s.store.events[0].start == 45 && s.store.events[0].guests == "person@example.org"
+        assert invoke_tool(mut s, "propose_reschedule", times).failed
+        assert invoke_tool(mut s, "calendar_list", date).data.contains("event-2")
+        let rsvp = std.json.Cursor.new(r#"{"event":"event-2","response":"accepted"}"#)
+        assert !invoke_tool(mut s, "propose_rsvp", rsvp).failed && s.store.events[0].response == "accepted"
+        assert s.page != .Edit && s.popup == .None && s.agents.pending.is_empty()
+    }
+}
+
+test "Direct cleanup skips review but still verifies drafts and folder membership with the provider" {
+    provide { Platform } {
+        let s = cleanup_fixture()
+        s.prefs.mcp = true
+        s.prefs.agent_auto_approve = true
+        s.prefs.share_folders = true
+        s.bound = s.store.account.clone()
+        s.popup = .Signature
+        let args = std.json.Cursor.new(r#"{"id":"m0"}"#)
+        let page = r#"{"drafts":[{"id":"saved","message":{"id":"m0"}},{"id":"other","message":{"id":"m1"}}]}"#
+        assert agent_status(invoke_tool(mut s, "propose_delete_draft", args)) == "queued"
+        let list = s.sync.pending.remove(0)?
+        assert list.agent_write && finish_before_switch(list)
+        cleanup_page(mut s, list, page)
+        assert s.cleanup.step == .Checking && s.popup == .Signature
+        let check = s.sync.pending.remove(0)?
+        cleanup_page(mut s, check, page)
+        let verify = s.sync.pending.remove(0)?
+        assert verify.id == "verify" && verify.request.method == "GET"
+        cleanup_page(mut s, verify, r#"{"id":"saved","message":{"id":"m0"}}"#)
+        let del = s.sync.pending.remove(0)?
+        assert cleanup_write_matches(s, del) && del.ids == ["m0"] && del.request.method == "DELETE"
+        deleted_chunk(mut s, del)
+        assert find_mail(s.store.mail, "m0").is_none() && find_mail(s.store.mail, "m1").is_some()
+        assert s.popup == .Signature && s.cleanup.step == .Idle && s.agents.pending.is_empty()
+        let empty = std.json.Cursor.new("{}")
+        assert agent_status(invoke_tool(mut s, "propose_empty_trash", empty)) == "queued"
+        let trash = s.sync.pending.remove(0)?
+        cleanup_page(mut s, trash, r#"{"messages":[{"id":"a"}]}"#)
+        let again = s.sync.pending.remove(0)?
+        cleanup_page(mut s, again, r#"{"messages":[{"id":"b"}]}"#)
+        assert s.cleanup.step == .Idle && s.sync.pending.is_empty()
+        s.agents.origin = "first"
+        assert agent_status(invoke_tool(mut s, "propose_empty_spam", empty)) == "queued"
+        let spam = s.sync.pending.remove(0)?
+        withdraw_client(mut s, "first")
+        cleanup_page(mut s, spam, r#"{"messages":[{"id":"a"}]}"#)
+        assert s.cleanup.step == .Idle && s.sync.pending.is_empty()
+    }
+}
+
+test "Direct cleanup respects the draft grant and protects open and queued drafts" {
+    provide { Platform } {
+        let s = agent_sample()
+        let empty = std.json.Cursor.new("{}")
+        let draft = std.json.Cursor.new(r#"{"to":"a@b.test","subject":"Lunch","body":"Tomorrow?"}"#)
+        let count = s.store.mail.len()
+        assert agent_status(invoke_tool(mut s, "propose_draft", draft)) == "applied"
+        assert s.store.mail[count].flags.draft && s.store.mail[count].body == "Tomorrow?" && s.queue.is_empty()
+        assert invoke_tool(mut s, "propose_clear_drafts", empty).failed
+        s.prefs.share_folders = true
+        s.store.mail[1].flags = Flags { draft: true }
+        s.tabs.push(ComposeTab { source: "m1" })
+        s.store.mail[2].flags = Flags { draft: true }
+        s.store.mail[2].draft_id = "queued"
+        s.queue.push(Queued { id: "local", when: s.seconds + 500, draft: Draft { draft_id: "queued" } })
+        assert invoke_tool(mut s, "propose_delete_draft", std.json.Cursor.new(r#"{"id":"m2"}"#)).failed
+        assert agent_status(invoke_tool(mut s, "propose_clear_drafts", empty)) == "applied"
+        assert find_mail(s.store.mail, "draft1").is_none() && find_mail(s.store.mail, "m1").is_some() && find_mail(s.store.mail, "m2").is_some()
+        assert s.agents.pending.is_empty() && s.popup == .None && s.cleanup.step == .Idle
+    }
+}
+
+test "Agent tools reject failed writes without creating a proposal or a false receipt" {
+    provide { Platform } {
+        let s = agent_write_fixture()
+        let args = std.json.Cursor.new(r#"{"to":"team@example.org","subject":"Lunch","body":"At noon.","request_id":"lunch"}"#)
+        s.prefs.mcp = false
+        assert invoke_tool(mut s, "mail_send", args).failed
+        s.prefs.mcp = true
+        s.sync.paused = true
+        assert invoke_tool(mut s, "mail_send", args).failed
+        s.sync.paused = false
+        s.accounts.target = .Some(1)
+        assert invoke_tool(mut s, "mail_send", args).failed
+        s.accounts.target = .None
+        for n in 0..OUTBOX_LIMIT { s.queue.push(Queued { id: "local-$n", when: 100, draft: Draft {} }) }
+        assert invoke_tool(mut s, "mail_send", args).failed
+        assert s.agents.pending.is_empty() && agent_delivery(s, "lunch").failed
+        assert s.queue.len() == OUTBOX_LIMIT && s.sync.pending.is_empty()
+    }
+}

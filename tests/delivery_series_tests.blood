@@ -1,0 +1,120 @@
+namespace boltmail
+
+priv fn courier_series() -> Vec<Mail> {
+    let name = "The Accidental CTO - Diwali Gift"
+    let placed = parcel_mail("purchase", "mydukaan.io", "2026-12-15", "Order confirmation #SHOP81722", "Item: $name × 1")
+    placed.sender = "Dukaan"
+    let delivered = placed.clone()
+    delivered.id = "shop-delivered"
+    delivered.subject = "Order #SHOP81722 delivered"
+    delivered.when += 6 * DAY + 140
+    let body = "\nOrder Details: Total 1 items\n$name"
+    let packed = parcel_mail("pack", "net.shiprocket.in", "2026-12-18", "Your Dukaan order has been packed",
+        "Order ID: PKG62849$body")
+    let first = parcel_mail("first", "net.shiprocket.in", "2026-12-20", "Your Dukaan order is out for delivery",
+        "Order ID: DIS01940$body\nDelivery by Sunday, December 20")
+    let second = parcel_mail("retry", "shiprocket.in", "2026-12-21", "Your Dukaan order is out for delivery",
+        "Order ID: DIS01942$body\nDelivery by Monday, December 21")
+    let drop = parcel_mail("received", "shiprocket.in", "2026-12-21", "Your Dukaan order has been delivered",
+        "Order ID: MRCH30009$body")
+    drop.when += 120
+    [placed, packed, first, second, drop, delivered]
+}
+
+test "all 720 intake permutations of a receipt, pack, two delivery runs and both confirmations reconcile to one parcel" {
+    let mail = courier_series()
+    let raw: Vec<Order> = []
+    for m in mail { raw.push(extract_order(m, [], 0) ?? return assert_failed()) }
+    let count = 0u64
+    for permutation in 0..720 {
+        let s = App { sample: false }
+        let remaining: Vec<u64> = [0u64, 1, 2, 3, 4, 5]
+        let sequence = permutation
+        while !remaining.is_empty() {
+            let at = sequence % remaining.len()
+            sequence = sequence / remaining.len()
+            let n = remaining.remove(at)?
+            let _ = record_delivery(mut s, raw[n].clone(), "")
+        }
+        assert s.store.order_mail.len() == 6 && s.store.orders.len() == 1
+        let o = s.store.orders[0]
+        assert o.stage == DELIVERED && o.vendor == "Dukaan" && o.number == "SHOP81722"
+        assert o.rescheduled_at == mail[3].when && o.items[0].name == "The Accidental CTO - Diwali Gift"
+        for m in mail { assert order_index(s.store.orders, "mail:${m.id}") == .Some(0) }
+        count += 1
+    }
+    assert count == 720
+}
+
+test "retry replaces yesterday's window in calendar and removing the final notices restores the latest attempt" {
+    let messages = courier_series()
+    let day = date_key("2026-12-21") ?? return assert_failed()
+    let s = App { day, sample: false, page: .Calendar, period: .Week, now: day * DAY + 610 }
+    for i in [3u64, 0, 2, 1] { ingest_parcel(mut s, messages[i].clone()) }
+    assert s.store.orders.len() == 1 && s.store.orders[0].start == day * DAY
+    assert delivery_badge(s.store.orders[0]) == "Out for delivery"
+    rebuild_calendar(mut s)
+    assert s.shown.len() == 1
+    for i in [5u64, 4] { ingest_parcel(mut s, messages[i].clone()) }
+    s.store = std.json.decode<Store>(cache_mailbox(s))?
+    rebuild_orders(mut s)
+    rebuild_calendar(mut s)
+    assert s.store.orders.len() == 1 && s.shown.is_empty()
+    assert delivery_count(s.store.orders, .Upcoming, s.now) == 0
+    assert delivery_count(s.store.orders, .Past, s.now) == 1
+    forget_deliveries(mut s, ["received", "shop-delivered"])
+    assert delivery_count(s.store.orders, .Upcoming, s.now) == 1
+    assert s.store.orders[0].source == "retry"
+}
+
+test "retries with competing waybills, products, quantity, merchant or date evidence never merge" {
+    for case in 0..9 {
+        let s = App { sample: false }
+        let mail = courier_series()
+        match case {
+            0 => { mail[2].body.push("\nTracking ID: WAYBILL123"); mail[3].body.push("\nTracking ID: WAYBILL456") },
+            1 => { mail[3].body = mail[3].body.replace("Diwali Gift", "Diwali Gift XL") },
+            2 => { mail[2].body = mail[2].body.replace("Diwali Gift", "Diwali Gift × 2") },
+            3 => { mail[3].subject = "Your Flipkart order is out for delivery" },
+            4 => { mail[2].body.push("\nOrdered on Dec 12"); mail[3].body.push("\nOrdered on Dec 17") },
+            5 => { mail[3].when += 7 * DAY },
+            6 => { mail[2].verified = false },
+            7 => { mail[2].address = "receipt@shop.example"; mail[3].address = "receipt@shop.example" },
+            _ => { mail[2].body = mail[2].body.replace("The Accidental CTO - Diwali Gift", "Black Shirt...") }
+        }
+        ingest_parcel(mut s, mail[2].clone())
+        ingest_parcel(mut s, mail[3].clone())
+        assert s.store.orders.len() == 2
+    }
+}
+
+test "an unnamed waybill cannot bridge separate parcels and confirmations must have a unique merchant" {
+    let mail = courier_series()
+    let s = App { sample: false }
+    mail[1].body.push("\nAWB No. : TRACK100000")
+    mail[3].body.push("\nAWB No. : TRACK200000")
+    for i in [1u64, 2, 3] { ingest_parcel(mut s, mail[i].clone()) }
+    assert order_index(s.store.orders, "mail:pack") != order_index(s.store.orders, "mail:retry")
+    let other = mail[5].clone()
+    other.id = "other"
+    other.subject = "Order #SHOP82663 delivered"
+    let second = App { sample: false }
+    for m in [other, mail[4].clone(), mail[5].clone()] { ingest_parcel(mut second, m.clone()) }
+    assert second.store.orders.len() == 3
+}
+
+test "seller metadata never displaces a real product, and model numbers survive quantities" {
+    let m = flipkart_notice()
+    m.body.push("\nProduct details\nSeller: Sample\nRaymond Cotton Blend Shirt\nQty: 1")
+    assert (extract_order(m, [], 0) ?? return assert_failed()).items[0].name == "Raymond Cotton Blend Shirt"
+    m.body = "Order ID: SAMPLE12345\nProduct details\nSeller: Sample\nQty: 1"
+    assert (extract_order(m, [], 0) ?? return assert_failed()).items[0].name == "Raymond Cotton Blend S..."
+    for suffix in [" × 2", "×2", " x 2"] {
+        let item = Item { name: "ThinkPad X1 Carbon$suffix" }
+        separate_quantity(mut item)
+        assert item.quantity == 2 && item.name == "ThinkPad X1 Carbon"
+    }
+    let item = Item { name: "ThinkPad X1" }
+    separate_quantity(mut item)
+    assert item.name == "ThinkPad X1"
+}

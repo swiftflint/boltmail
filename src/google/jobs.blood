@@ -1,0 +1,85 @@
+namespace boltmail
+
+// Only the desktop owns this state. Neither the cache nor local agent replies
+// serialize a network job, access token, PKCE verifier or download path.
+@derive(Copy, Eq)
+priv enum Task {
+    Discover, Callback, Exchange, Refresh, Profile, Watch, Labels, LabelInfo, SaveLabel, DeleteLabel, History, Folder, Batch, Metadata, Message, Thread, ThreadBody,
+    Bulk, MarkRead, CleanupList, CleanupDelete, Modify, Label, SaveDraft, DraftPart, Send, Attachment, InlineImage, FilePreview, Calendars, Events, SaveEvent, MeetCheck, MoveEvent, DeleteEvent,
+    Respond, Invite, InviteFile, EventProbe, ImportEvent, ReviseEvent, RemoveCopy, Carrier, Unsubscribe
+}
+
+priv struct Job {
+    task: Task, request: Request, id: str = "", aux: str = "", ids: Vec<str> = [],
+    folder: Folder = .Inbox, query: str = "", before: Flags = Flags {}, after: Flags = Flags {},
+    day: i64 = 0, period: Period = .Week, first: i64 = 0, last: i64 = 0, page: u64 = 0, retry: bool = false,
+    chat_turn: u64 = 0, agent_write: bool = false, automatic_spam: bool = false, model_spam: bool = false,
+    background: bool = false, removing_label: bool = false, generation: u64 = 0, intent: Action = .None,
+    drafts: Vec<Label> = [], bodies: bool = false, throttles: u64 = 0
+}
+
+priv struct Sync {
+    lane: i32 = 0, detached: bool = false, write_failed: bool = false,
+    imap: bool = false, stream: BulkWorker = BulkWorker {}, listener: InboxListener = InboxListener {},
+    reauthorizing: bool = false, waiting_login: bool = false, grant: Option<Reauthorization> = .None,
+    meeting: str = "", meeting_calendar: str = "", meet_attempts: i64 = 0, meet_due: i64 = 0,
+    shifted: Vec<Event> = [],
+    subject: str = "", bucket: str = "",
+    saved_client: bool = false, once: bool = false, candidate: Option<Client> = .None,
+    client: Client = Client {}, login: Option<Login> = .None, token: str = "", refresh: str = "",
+    expires: i64 = 0, shippo: str = "", session_only: bool = false,
+    active: Option<Job> = .None, pending: Vec<Job> = [], background: Vec<Job> = [],
+    check_inbox: bool = false, calendar_limit: i64 = 0, request_wake: i64 = 0,
+    archive: CalendarArchive = CalendarArchive {},
+    push: Push = Push {}, clock: MailClock = MailClock {}, next_sync: i64 = 0, invite_check: i64 = 0, invite_due: i64 = 0, next_carrier: i64 = 0, next_calendar: i64 = 0, dirty: bool = false,
+    offline_at: i64 = 0, offline_size: u64 = 9, offline_plain_until: u64 = 0,
+    paused: bool = false, generation: u64 = 0, mailbox: u64 = 0, next_cache: i64 = 0,
+    validating: bool = false, cancelled: bool = false, verified: bool = false,
+    warmed: Vec<str> = [], added: Vec<str> = [], checked_receipts: Vec<str> = [], continue_cache: bool = false,
+    colored: Vec<str> = [], history_id: str = "", history_next: str = "", draft_intent: str = "", delta: Vec<str> = [], history_work: u64 = 0,
+    calendar_changed: bool = false, cal_events: Vec<Event> = [], cal_next: Vec<Calendar> = [], covered: Vec<CalendarRange> = [],
+    search_due: i64 = 0, retries: u64 = 0, email: str = "", storage: str = ""
+}
+
+priv fn enqueue(mut s: App, move job: Job) {
+    if s.sample && !(job.task is .Callback | .Exchange | .Profile | .Refresh) { return }
+    if job.background && fresh_mail_job(job) {
+        // Keep the newest inbox headers ahead of oldest-first history.
+        // Preserve FIFO within each group and leave user actions first.
+        let at = 0u64
+        while at < s.sync.background.len() {
+            let other = s.sync.background[at]
+            if !fresh_mail_job(other) || job.id == "latest" && other.id != "latest" { break }
+            at += 1
+        }
+        s.sync.background.insert(at, move job) ?? return
+    } else if job.background { s.sync.background.push(move job) }
+    else { s.sync.pending.push(move job) }
+}
+
+priv fn fetching(sync: Sync, task: Task, id: str) -> bool {
+    if sync.active is .Some(job) { if job.task == task && job.id == id { return true } }
+    for job in sync.pending { if job.task == task && job.id == id { return true } }
+    for job in sync.background { if job.task == task && job.id == id { return true } }
+    false
+}
+
+priv fn note_change(mut s: App) {
+    if !s.sample {
+        s.sync.dirty = true
+        if s.sync.next_cache == 0 { s.sync.next_cache = s.seconds + 2 }
+    }
+}
+
+priv fn load_full(mut s: App, index: u64, intent: Action) {
+    let m = s.store.mail[index]
+    let id = m.id.clone()
+    if s.sample || !valid_id(id) { return }
+    if intent == .None && fetching(s.sync, .Message, id) {
+        let retiring = false
+        if s.sync.active is .Some(job) { retiring = job.id == id && ((!s.prefs.auto_orders && receipt_scan(job)) || (!s.prefs.auto_events && invitation_scan(job))) }
+        if !retiring { return }
+    }
+    let job = Job { task: .Message, request: message_get(id, true), id, intent }
+    enqueue(mut s, move job)
+}

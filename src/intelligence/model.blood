@@ -1,0 +1,212 @@
+namespace boltmail
+
+@derive(Copy, Eq)
+priv enum Engine { Automatic, Rules, OpenAI, Gemini, Anthropic, Claude, Codex, Antigravity, Grok, Prime, Pi, Mcp }
+
+priv fn engine_id(e: Engine) -> str {
+    match e { .Automatic => "automatic", .Rules => "rules", .OpenAI => "openai", .Gemini => "gemini", .Anthropic => "anthropic",
+        .Claude => "claude", .Codex => "codex", .Antigravity => "agy", .Grok => "grok", .Prime => "prime-agent", .Pi => "pi", .Mcp => "mcp" }
+}
+
+priv fn engine_name(e: Engine) -> str {
+    match e { .Automatic => "Automatic", .Rules => "Local rules", .OpenAI => "OpenAI", .Gemini => "Google", .Anthropic => "Anthropic",
+        .Claude => "Claude Code", .Codex => "Codex", .Antigravity => "Antigravity", .Grok => "Grok Build", .Prime => "Prime Agent", .Pi => "Pi", .Mcp => "Local MCP" }
+}
+
+priv fn annotation_author(engine: Engine) -> str {
+    if engine == .Automatic { "Apple Intelligence" } else { engine_name(engine) }
+}
+
+priv fn engine_for(value: str) -> Engine {
+    match value { "openai" => .OpenAI, "gemini" => .Gemini, "anthropic" => .Anthropic, "automatic" => .Automatic,
+        "claude" => .Claude, "codex" => .Codex, "agy" => .Antigravity, "grok" => .Grok, "prime-agent" => .Prime, "pi" => .Pi, "mcp" => .Mcp, _ => .Rules }
+}
+
+@derive(std.Json)
+priv struct ProviderKey { key: str = "", model: str = "" }
+
+// Saved independently of mailbox content. This never travels in MCP tool
+// results, Google jobs, snapshots, diagnostics, or environment variables.
+@derive(std.Json)
+priv struct IntelligenceSettings {
+    account: str = "", generation: u64 = 0, provider: str = "automatic", tool: InferenceTool = InferenceTool {},
+    openai: ProviderKey = ProviderKey {}, gemini: ProviderKey = ProviderKey {}, anthropic: ProviderKey = ProviderKey {}
+}
+
+@derive(std.Json)
+priv struct Annotation {
+    id: str, category: str, summary: str, author: str, detail: bool = false, ready: bool = false
+}
+
+@derive(std.Json)
+priv struct AnnotationCache {
+    account: str = "", version: u64 = 0, items: Vec<Annotation> = [],
+    provider: str = "", generation: u64 = 0
+}
+
+@derive(Copy, Eq)
+priv enum Inference { Classify, Ask, DraftReply, PlanWrite }
+
+priv struct AnalysisRequest {
+    purpose: Inference = .Classify, serial: u64 = 0,
+    id: str, engine: Engine, data: str = "", detail: bool = false, trial: bool = false, probe: bool = false, history: bool = false,
+    // These local IDs never enter the prompt. A history cursor advances
+    // only after the entire response has been matched and validated.
+    batch: Vec<str> = [], resume: u64 = 0,
+    // A reply written ahead of time. It never touches the open composer.
+    unattended: bool = false
+}
+
+priv struct Intelligence {
+    settings: IntelligenceSettings = IntelligenceSettings {}, notes: AnnotationCache = AnnotationCache {},
+    lookup: Map<str, u64> = [], oldest: u64 = 0, changed: bool = false,
+    dialogue: ModelDialogue = ModelDialogue {}, queue: Vec<AnalysisRequest> = [], running: Option<AnalysisRequest> = .None, cancelled: bool = false,
+    inspected: str = "", retry: i64 = 0, status: str = "",
+    apple: AppleState = .Unknown, checked: i64 = 0, arrivals: bool = false,
+    selected: Engine = .Automatic, entry: Form = Form {}, testing: bool = false, reveal_until: i64 = 0, removing: bool = false,
+    choosing: bool = false, option: u64 = 0, incoming: u64 = 0, next_scan: i64 = 0
+}
+
+priv fn model_category(value: str) -> Option<Focus> {
+    match value {
+        "priority" => .Some(.Priority), "personal" => .Some(.Personal), "reply" => .Some(.Reply), "receipt" => .Some(.Orders),
+        "notification" => .Some(.Updates), "subscription" => .Some(.Lists), _ => .None
+    }
+}
+
+priv fn restore_intelligence(mut s: App) needs { Platform } {
+    if s.bound.is_empty() || s.demo_only { return }
+    if (try std.json.decode<IntelligenceSettings>(read_slot(MODEL_CONFIG))) is .Ok(saved) {
+        if saved.account == s.bound { s.ai.settings = move saved }
+    }
+    if !s.prefs.keep_cache { return }
+    let notes = std.json.decode<AnnotationCache>(read_slot(MODEL_NOTES)) ?? return
+    if !matching_notes(s, notes, true) || notes.items.len() > 512 { return }
+    for i in 0..notes.items.len() { s.ai.lookup.put(notes.items[i].id.clone(), i) }
+    s.ai.notes = move notes
+}
+
+priv fn save_annotations(mut s: App) -> bool needs { Platform } {
+    if !s.ai.changed { return true }
+    let data = if s.prefs.keep_cache && !s.ai.notes.items.is_empty() { std.json.encode(s.ai.notes) } else { "" }
+    if !save_slot(MODEL_NOTES, data) { return false }
+    s.ai.changed = false
+    true
+}
+
+priv fn record_annotation(mut ai: Intelligence, move item: Annotation) {
+    ai.changed = true
+    ai.notes.version = CLASSIFIER_VERSION
+    ai.notes.provider = ai.settings.provider.clone()
+    ai.notes.generation = ai.settings.generation
+    if (try ai.lookup.get_str(item.id)) is .Ok(i) {
+        if ai.notes.items[i].detail && !item.detail { return }
+        ai.notes.items[i] = move item
+        return
+    }
+    if ai.notes.items.len() < 512 {
+        ai.lookup.put(item.id.clone(), ai.notes.items.len())
+        ai.notes.items.push(move item)
+        return
+    }
+    let i = ai.oldest
+    let _ = ai.lookup.remove(ai.notes.items[i].id)
+    ai.lookup.put(item.id.clone(), i)
+    ai.notes.items[i] = move item
+    ai.oldest = (i + 1) % 512
+}
+
+priv fn clear_annotations(mut ai: Intelligence) {
+    ai.notes = AnnotationCache {}
+    ai.lookup = []
+    ai.oldest = 0
+    ai.inspected = ""
+    ai.changed = true
+}
+
+// Machine labels refine ordinary local categories. The user's own sender
+// rules, calendar, receipts, sign-in codes and junk controls always win.
+priv fn eligible_for_model(m: Mail, base: Insight) -> bool {
+    can_read_part(m) && !m.flags.sent && !m.auth_failed && !m.misleading_link && base.risk == 0 &&
+        base.group != .Review && base.group != .Quiet && base.code.is_empty() && !m.id.starts_with("local-")
+}
+
+priv fn can_enrich(m: Mail, prefs: Preferences, base: Insight) -> bool {
+    if !eligible_for_model(m, base) { return false }
+    if sensitive_excerpt("${m.subject} ${m.snippet}") || (m.loaded && sensitive_excerpt(bounded(m.body, 2048))) { return false }
+    if !sender_mode(prefs.rules, m.address).is_empty() { return false }
+    for rule in prefs.lessons { if rule.address.eq_ignore_ascii_case(m.address) { return false } }
+    true
+}
+
+priv fn annotated_insight(m: Mail, prefs: Preferences, ai: Intelligence) -> Insight {
+    resolve_insight(m, prefs, ai, 0, 0)
+}
+
+priv fn mail_insight(s: App, m: Mail) -> Insight {
+    let base = if (try s.library.lookup.get_str(m.id)) is .Ok(i) {
+        let row = s.library.entries[i]
+        resolve_insight(m, s.prefs, s.ai, row.model, row.reviewed)
+    } else { annotated_insight(m, s.prefs, s.ai) }
+    ranked_insight(s, m, move base)
+}
+
+priv fn resolve_insight(m: Mail, prefs: Preferences, ai: Intelligence, model: u8, reviewed: u8) -> Insight {
+    let base = personal_insight(m, prefs)
+    if !prefs.choices.is_empty() && base.group != .Review && base.group != .Quiet && base.code.is_empty() &&
+        !m.auth_failed && !m.misleading_link && !m.flags.spam && !m.flags.trash {
+        if model_category(choice_for(prefs.choices, m.id)) is .Some(choice) {
+            return Insight { group: choice, reason: "Category chosen for this message", author: "You", risk: base.risk }
+        }
+    }
+    if !m.loaded && reviewed != 0 && base.fixed && (base.group is .Updates | .Reply) {
+        return Insight { group: if reviewed == 1 || automated_review(m) { .Updates } else { .Reply }, reason: "Based on the full code review", fixed: true }
+    }
+    let note = try ai.lookup.get_str(m.id)
+    if note is .Err(_) && (model == 0 || model.to_u64() >= FOCUS.len()) { return base }
+    if !can_enrich(m, prefs, base) || !m.invite.is_empty() || !m.order.is_empty() || m.flags.starred || base.fixed { return base }
+    if note is .Ok(i) {
+        let saved = ai.notes.items[i]
+        let group = inference_category(saved.category) ?? return base
+        return model_insight(m, base, group, saved.author)
+    }
+    let engine = engine_for(ai.settings.provider)
+    model_insight(m, base, FOCUS[model.to_u64()], annotation_author(engine))
+}
+
+priv fn model_insight(m: Mail, base: Insight, group: Focus, author: str) -> Insight {
+    if group == .Lists && !list_message(m) || group is .Quiet | .All { return base.clone() }
+    if group == .Reply {
+        if m.bulk || m.one_click || !m.list_id.is_empty() || base.group == .Lists || automated_review(m) ||
+            purpose(m, "${m.subject} ${m.snippet}".ascii_lower_str()) == .Automated { return base.clone() }
+    }
+    if group == .Review {
+        if m.one_click || !m.list_id.is_empty() || !m.references.is_empty() || !m.in_reply_to.is_empty() { return base.clone() }
+        return Insight { group, reason: "$author flagged possible spam", author: author.clone(), risk: 4 }
+    }
+    Insight { group, reason: "Classified by $author", author: author.clone() }
+}
+
+priv fn load_brief(mut s: App) {
+    if s.page != .Reader || s.current >= s.store.mail.len() || s.current >= s.insights.len() { return }
+    let m = s.store.mail[s.current]
+    if !can_enrich(m, s.prefs, s.insights[s.current]) { return }
+    // A cached preview may summarize the entire quoted thread for a tiny reply.
+    let part = s.reader.reply
+    if folded_reply(part) && part.end - part.start < 240 { return }
+    let i = s.ai.lookup.get_str(m.id) ?? return
+    let item = s.ai.notes.items[i]
+    let source = active_engine(s.ai)
+    if source == .Rules || item.author != annotation_author(source) ||
+        (if m.loaded { !note_fits(m, item) } else { !item.ready || !item.detail || !useful_summary(item.summary) }) ||
+        item.summary == s.reader.summary && item.author == s.reader.author { return }
+    // A reply from the provider can arrive well after reading began.
+    // Keep the passage under the pointer when the panel changes height.
+    if s.scroll > 0 && s.reader.brief_anchor < 0 { s.reader.brief_anchor = brief_space(s) }
+    s.reader.revision += 1
+    s.reader.quotes.clear()
+    s.reader.author = item.author.clone()
+    s.reader.summary = item.summary.clone()
+    s.reader.preview = TextLine { start: 0, end: brief_lead(item.summary) }
+    s.reader.brief = Brief {}
+}

@@ -1,0 +1,79 @@
+namespace ruido
+
+// Frame counts at 1 kHz from Ruido 0.2.4, test/__snapshots__/offline.test.ts.snap.
+// In each row the columns are subtle, normal and strong.
+priv fn compare_timing(theme: Theme, name: str, expected: [u64]) {
+    let .Some(cue) = theme.cues.get_view(name) else {
+        assert false
+        return
+    }
+    let levels: Vec<Emphasis> = [.Subtle, .Normal, .Strong]
+    for i in 0..3 {
+        let options = RenderOptions { play: Play { emphasis: levels[i] }, sample_rate: 1000 }
+        let frames = (duration(cue, theme, options) * 1000.0).ceil().to_u64()
+        assert frames == expected[i]
+    }
+}
+
+test "glass matches every upstream offline duration" {
+    let theme = glass()
+    assert theme.cues.len() == 11
+    compare_timing(theme, "tap", [561, 561, 641])
+    compare_timing(theme, "type", [406, 406, 420])
+    compare_timing(theme, "select", [399, 441, 441])
+    compare_timing(theme, "toggle", [413, 413, 419])
+    compare_timing(theme, "open", [751, 751, 831])
+    compare_timing(theme, "close", [571, 571, 571])
+    compare_timing(theme, "success", [1256, 1256, 1431])
+    compare_timing(theme, "warning", [831, 1021, 1021])
+    compare_timing(theme, "error", [791, 791, 871])
+    compare_timing(theme, "notify", [1481, 1671, 1681])
+    compare_timing(theme, "loading", [2578, 2578, 2778])
+}
+
+test "synth matches every upstream offline duration" {
+    let theme = synth()
+    assert theme.cues.len() == 11
+    compare_timing(theme, "tap", [1062, 1062, 1111])
+    compare_timing(theme, "type", [994, 994, 1002])
+    compare_timing(theme, "select", [1016, 1016, 1032])
+    compare_timing(theme, "toggle", [1022, 1042, 1042])
+    compare_timing(theme, "open", [1234, 1416, 1416])
+    compare_timing(theme, "close", [1175, 1175, 1191])
+    compare_timing(theme, "success", [1776, 1956, 1956])
+    compare_timing(theme, "warning", [1346, 1546, 1546])
+    compare_timing(theme, "error", [1312, 1312, 1425])
+    compare_timing(theme, "notify", [1996, 2096, 2196])
+    compare_timing(theme, "loading", [3170, 3470, 3470])
+}
+
+test "wood matches every upstream offline duration" {
+    let theme = wood()
+    assert theme.cues.len() == 11
+    compare_timing(theme, "tap", [705, 705, 755])
+    compare_timing(theme, "type", [639, 639, 654])
+    compare_timing(theme, "select", [665, 665, 665])
+    compare_timing(theme, "toggle", [654, 679, 679])
+    compare_timing(theme, "open", [1025, 1025, 1085])
+    compare_timing(theme, "close", [845, 845, 845])
+    compare_timing(theme, "success", [1485, 1655, 1825])
+    compare_timing(theme, "warning", [1115, 1115, 1215])
+    compare_timing(theme, "error", [1015, 1015, 1015])
+    compare_timing(theme, "notify", [1515, 1625, 1715])
+    compare_timing(theme, "loading", [2962, 2962, 3212])
+}
+
+test "themes can be extended and registered without changing the original" {
+    let registry = Registry.new()
+    let derived = registry.get_theme("glass").extend("small")
+    derived.define("tap", Cue { layers: [tone(220.0, Options {})] })
+    derived.define("ping", Cue { layers: [knock(170.0, Options {})] })
+    registry.register(move derived)
+    registry.set_theme("small")
+    registry.set_theme("missing")
+    assert registry.list_themes().len() == 4
+    assert registry.get_theme("").cues.get_view("tap") is .Some(cue) && cue.layers.len() == 1
+    assert registry.get_theme("glass").cues.get_view("tap") is .Some(cue) && cue.layers.len() == 5
+    assert !registry.get_theme("glass").cues.contains("ping")
+    for name in cues() { assert registry.get_theme("").cues.contains(name) }
+}

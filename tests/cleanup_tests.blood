@@ -1,0 +1,124 @@
+namespace boltmail
+
+priv fn cleanup_fixture() -> App {
+    let s = App { sample: false, bound: "alex@example.com", store: sample_account(30000000) }
+    s.sync.verified = true
+    s.sync.bucket = "original"
+    s.store.mail[0].flags = Flags { draft: true }
+    s.store.mail[0].draft_id = "saved"
+    s.library.transient = true
+    rebuild_mail(mut s)
+    move s
+}
+
+test "cleanup deletes only the reviewed draft by stable ID after rechecking its message" {
+    let s = cleanup_fixture()
+    let page = r#"{"drafts":[{"id":"saved","message":{"id":"m0"}},{"id":"other","message":{"id":"m1"}}]}"#
+    start_cleanup(mut s, .Drafts, "m0")
+    let list = s.sync.pending.remove(0)?
+    assert list.request.method == "GET" && list.request.url.contains("/drafts?")
+    cleanup_page(mut s, list, page)
+    assert s.cleanup.targets.len() == 1 && s.cleanup.step == .Ready && s.sync.pending.is_empty()
+    confirm_cleanup(mut s)
+    let check = s.sync.pending.remove(0)?
+    cleanup_page(mut s, check, page)
+    let verify = s.sync.pending.remove(0)?
+    assert verify.request.method == "GET" && verify.request.url == "$GMAIL/drafts/saved?fields=id,message(id)"
+    cleanup_page(mut s, verify, r#"{"id":"saved","message":{"id":"m0"}}"#)
+    let job = s.sync.pending.remove(0)?
+    assert job.request.method == "DELETE" && job.request.url == "$GMAIL/drafts/saved"
+    assert finish_before_switch(job) && cleanup_write_matches(s, job)
+    assert find_mail(s.store.mail, "m0").is_some()
+    s.sync.bucket = "another"
+    assert !cleanup_write_matches(s, job)
+    s.sync.bucket = "original"
+    deleted_chunk(mut s, job)
+    assert find_mail(s.store.mail, "m0").is_none() && find_mail(s.store.mail, "m1").is_some()
+    assert s.cleanup.step == .Idle && s.sync.pending.is_empty()
+}
+
+test "cleanup protects open and queued drafts and refuses replaced revisions" {
+    let s = cleanup_fixture()
+    s.tabs.push(ComposeTab { source: "m1" })
+    s.queue.push(Queued { id: "later", when: 100, draft: Draft { draft_id: "queued" } })
+    let page = r#"{"drafts":[{"id":"saved","message":{"id":"m0"}},{"id":"open","message":{"id":"m1"}},{"id":"queued","message":{"id":"m2"}}]}"#
+    start_cleanup(mut s, .Drafts, "")
+    let list = s.sync.pending.remove(0)?
+    cleanup_page(mut s, list, page)
+    assert s.cleanup.targets.len() == 1 && s.cleanup.targets[0].id == "m0"
+    confirm_cleanup(mut s)
+    let check = s.sync.pending.remove(0)?
+    cleanup_page(mut s, check, page.replace("m0", "changed"))
+    assert s.sync.pending.is_empty() && s.cleanup.step == .Idle && find_mail(s.store.mail, "m0").is_some()
+}
+
+test "cleanup walks trash pages without including later arrivals or retrying failed deletes" {
+    let s = cleanup_fixture()
+    start_cleanup(mut s, .Trash, "")
+    let first = s.sync.pending.remove(0)?
+    assert first.request.url.contains("in%3Atrash") && first.request.url.contains("includeSpamTrash=true")
+    cleanup_page(mut s, first, r#"{"messages":[{"id":"a"}],"nextPageToken":"two"}"#)
+    let next = s.sync.pending.remove(0)?
+    assert next.request.url.ends_with("pageToken=two")
+    cleanup_page(mut s, next, r#"{"messages":[{"id":"b"},{"id":"a"}]}"#)
+    assert s.cleanup.targets.len() == 2
+    confirm_cleanup(mut s)
+    let check = s.sync.pending.remove(0)?
+    cleanup_page(mut s, check, r#"{"messages":[{"id":"new"},{"id":"b"},{"id":"a"}]}"#)
+    let job = s.sync.pending.remove(0)?
+    assert job.request.method == "POST" && job.request.url.ends_with("/messages/batchDelete")
+    assert job.request.body == r#"{"ids":["a","b"]}"#
+    cleanup_failed(mut s, job, 429)
+    assert s.cleanup.step == .Idle && s.sync.pending.is_empty()
+}
+
+test "cleanup cancellation prevents stale responses from replacing another confirmation" {
+    let s = cleanup_fixture()
+    s.sync.client.provider = "imap"
+    start_cleanup(mut s, .Trash, "")
+    let stale = s.sync.pending.remove(0)?
+    dismiss(mut s)
+    start_cleanup(mut s, .Spam, "")
+    let page = r#"{"messages":[{"id":"i1_2_SPAM_YQ"}]}"#
+    cleanup_page(mut s, stale, page)
+    assert s.cleanup.step == .Listing && s.cleanup.targets.is_empty()
+    let list = s.sync.pending.remove(0)?
+    cleanup_page(mut s, list, page)
+    confirm_cleanup(mut s)
+    let check = s.sync.pending.remove(0)?
+    cleanup_page(mut s, check, page)
+    let job = s.sync.pending.remove(0)?
+    assert job.request.method == "DELETE" && job.request.url.ends_with("/messages/i1_2_SPAM_YQ?folder=SPAM")
+}
+
+test "cleanup skips a draft whose remote message ID changed before DELETE" {
+    let s = cleanup_fixture()
+    let page = r#"{"drafts":[{"id":"saved","message":{"id":"m0"}}]}"#
+    start_cleanup(mut s, .Drafts, "m0")
+    let list = s.sync.pending.remove(0)?
+    cleanup_page(mut s, list, page)
+    confirm_cleanup(mut s)
+    let check = s.sync.pending.remove(0)?
+    cleanup_page(mut s, check, page)
+    let verify = s.sync.pending.remove(0)?
+    cleanup_page(mut s, verify, r#"{"id":"saved","message":{"id":"m0_revised"}}"#)
+    assert s.sync.pending.is_empty() && s.cleanup.step == .Idle
+    assert find_mail(s.store.mail, "m0").is_some()
+    assert s.toast.contains("Skipped 1")
+}
+
+test "cleanup rejects a batch when a pending Trash target is restored to Inbox" {
+    let s = cleanup_fixture()
+    s.store.mail[0].flags = Flags { trash: true }
+    let page = r#"{"messages":[{"id":"m0"}]}"#
+    start_cleanup(mut s, .Trash, "")
+    let list = s.sync.pending.remove(0)?
+    cleanup_page(mut s, list, page)
+    confirm_cleanup(mut s)
+    let check = s.sync.pending.remove(0)?
+    cleanup_page(mut s, check, page)
+    let job = s.sync.pending.remove(0)?
+    assert cleanup_write_matches(s, job)
+    s.store.mail[0].flags = Flags { inbox: true }
+    assert !cleanup_write_matches(s, job)
+}

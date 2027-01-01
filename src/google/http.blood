@@ -1,0 +1,87 @@
+namespace boltmail
+
+priv const GMAIL: str = "https://gmail.googleapis.com/gmail/v1/users/me"
+priv const UPLOAD: str = "https://gmail.googleapis.com/upload/gmail/v1/users/me"
+priv const CALENDAR: str = "https://www.googleapis.com/calendar/v3"
+priv const TOKEN: str = "https://oauth2.googleapis.com/token"
+priv const SHIPPO: str = "https://api.goshippo.com/tracks"
+
+priv struct Request {
+    url: str, method: str = "GET", body: str = "", form: bool = false,
+    etag: str = "", streaming: bool = false
+}
+
+priv fn encode(s: str) -> str {
+    let result = ""
+    std.url.encode_component(mut result, s)
+    move result
+}
+
+priv fn quote(s: str) -> str { std.json.encode(s) }
+
+priv fn field(c: std.json.Cursor, key: str) -> str {
+    c.str_or(key, "") ?? ""
+}
+
+priv fn sub(c: std.json.Cursor, key: str) -> std.json.Cursor {
+    c.field(key) ?? std.json.Cursor.new("null")
+}
+
+priv fn number_or_text(c: std.json.Cursor, key: str) -> str {
+    let f = sub(c, key)
+    if (f.kind() ?? .Null) == .Number {
+        let raw = f.raw() ?? return ""
+        return std.text.from_utf8_slice(raw) ?? ""
+    }
+    f.as_str() ?? ""
+}
+
+priv fn safe_header(text: str) -> bool {
+    for cp in text.chars() { if cp < 32 || cp == 127 { return false } }
+    true
+}
+
+priv fn email_address(s: str) -> bool {
+    if !safe_header(s) || s.len() > 254 { return false }
+    let parts = s.split("@")
+    if parts.len() != 2 || parts[0].is_empty() || parts[0].len() > 64 { return false }
+    if !parts[1].contains(".") || parts[1].starts_with(".") || parts[1].ends_with(".") { return false }
+    if parts[0].starts_with(".") || parts[0].ends_with(".") || s.contains("..") { return false }
+    for cp in parts[0].chars() {
+        if cp > 127 || !(std.text.is_ascii_alnum(cp.to_u8()) || ".!#$$%&'*+-/=?^_\u{60}{|}~".contains(std.text.from_scalar(cp))) { return false }
+    }
+    for cp in parts[1].chars() {
+        if cp > 127 || !(std.text.is_ascii_alnum(cp.to_u8()) || cp == 45 || cp == 46) { return false }
+    }
+    true
+}
+
+priv fn addresses(s: str) -> bool {
+    if s.len() > 960 || !safe_header(s) { return false }
+    for address in s.split(",") {
+        if !email_address(address.trim()) { return false }
+    }
+    true
+}
+
+// Only open explicit HTTPS links. The actual host is shown before opening
+// links supplied by a message. Never use these URLs for authenticated API calls.
+priv fn https_host(url: str) -> Option<str> {
+    if !url.starts_with("https://") || url.len() > 2048 || !safe_header(url) { return .None }
+    if url.contains("\\") || url.contains(" ") || url.contains("\"") { return .None }
+    let end = url.find_from("/", 8) ?? url.len()
+    let host = url[8..end].clone().ascii_lower_str()
+    if host.len() > 253 || !host.contains(".") || host.starts_with(".") || host.ends_with(".") { return .None }
+    for cp in host.chars() {
+        if cp > 127 || !(std.text.is_ascii_alnum(cp.to_u8()) || cp == 45 || cp == 46) { return .None }
+    }
+    .Some(move host)
+}
+
+priv fn valid_id(id: str) -> bool {
+    if id.is_empty() || id.len() > 512 { return false }
+    for cp in id.chars() {
+        if cp > 127 || !(std.text.is_ascii_alnum(cp.to_u8()) || cp == 45 || cp == 95) { return false }
+    }
+    true
+}

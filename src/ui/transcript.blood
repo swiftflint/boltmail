@@ -1,0 +1,202 @@
+namespace boltmail
+
+priv fn chat_wrap(text: str, width: i64) -> Vec<TextLine> needs { Window } {
+    let form = Form { fields: [text.clone()], multiline: 0 }
+    wrap_text(mut form, width, 0)
+    move form.lines
+}
+
+priv fn chat_layout(mut t: ChatTurn, width: i64) -> i64 needs { Window } {
+    if t.width == -width && width > 12 && t.pending {
+        let form = Form { fields: [t.answer.clone()], multiline: 0, width: -(width - 12) }
+        form.lines = std.mem.replace(mut t.lines, [])
+        if form.lines.len() > 2 { form.lines.truncate(form.lines.len() - 2) }
+        else { form.lines.clear() }
+        wrap_text(mut form, width - 12, 0)
+        t.lines = move form.lines
+        t.width = width
+    } else if t.width != width {
+        t.width = width
+        t.prompt_lines = chat_wrap(t.question, width - 49)
+        t.prompt_width = 0
+        for line in t.prompt_lines {
+            t.prompt_width = std.num.max(t.prompt_width, Window.measure(t.question[line.start..line.end], 14, 400))
+        }
+        let inset = if t.outcome == .Queued { 95 } else if t.outcome != .None { 42 } else { 12 }
+        t.lines = chat_wrap(if t.error.is_empty() { t.answer.clone() } else { t.error.clone() }, width - inset)
+    }
+    let h = 14 + 21 * t.prompt_lines.len().to_i64() + 16
+    if t.outcome == .Ready { return h + review_layout(mut t, width - 2) + 18 }
+    if t.outcome != .None { return h + 19 * t.lines.len().to_i64() + 26 }
+    if t.pending { return h + if t.answer.is_empty() { 40 } else { 21 * t.lines.len().to_i64() + 16 } }
+    h += 21 * t.lines.len().to_i64() + 42
+    if !t.sources.is_empty() && t.error.is_empty() {
+        h += if t.expanded { t.sources.len().to_i64() * 45 } else { 45 }
+    }
+    h + 12
+}
+
+priv fn draw_prompt(t: ChatTurn, f: Frame, view: Rect, top: i64) -> i64 needs { Window } {
+    let w = std.num.min(view.w - 24, t.prompt_width + 25)
+    let x = view.x + view.w - w
+    let h = 14 + 21 * t.prompt_lines.len().to_i64()
+    tint(rect(x, top, w, h), 14, f.p.accent, if f.dark { 22 } else { 15 })
+    let y = top + 17
+    for line in t.prompt_lines {
+        if y >= view.y - 12 && y <= view.y + view.h + 12 { Window.text(t.question[line.start..line.end], x + 12, y, w - 22, 14, 400, f.p.ink, 0) }
+        y += 21
+    }
+    top + h + 16
+}
+
+priv fn thinking_line(mut f: Frame, view: Rect, y: i64, lookup: Option<Lookup>) needs { Window } {
+    let now = f.motion.clock.now
+    let stage = light_pass(mut f.motion.clock, now - now % 1320, 1320)
+    let accent = brief_accent(f.dark)
+    let text = if lookup is .Some(search) {
+        if search.people.query.is_empty() { "Looking through your account" } else { "Finding the recipient" }
+    } else { "Thinking" }
+    let size = if stage <= 500 { tween(13, 17, stage * 2) } else { tween(17, 13, (stage - 500) * 2) }
+    glyph("sparkles", view.x + 14, y + 11, size, accent)
+    illuminated_text(text, TextLine { start: 0, end: text.len() }, view.x + 31, y + 11,
+        Window.measure(text, 13, 510) + 2, 13, 510, f.p.secondary, f.p.raised, accent, stage, view)
+}
+
+priv fn reference_card(mut f: Frame, view: Rect, y: i64, ref: Evidence, action: Action) needs { Window } {
+    let r = rect(view.x + 2, y, view.w - 4, 42)
+    let color = f.p
+    let heat = warmth(f, action)
+    let icon = match ref.kind { .Mail => "envelope", .Event => "calendar-blank", .Order => "package" }
+    tint(r, 10, color.ink, tween(10, 22, heat))
+    glyph(icon, r.x + 19, y + 21, 15, hover_color(color.muted, color.accent, heat))
+    label(ref.title, r.x + 36, y + 14, r.w - 61, 12, 520, color.ink)
+    label(ref.hint, r.x + 36, y + 29, r.w - 61, 11, 420, color.secondary)
+    glyph("chevron-right", r.x + r.w - 15 + tween(0, 2, heat), y + 21, 12, color.icon)
+    hit(mut f, intersect(view, r), action)
+}
+
+priv fn draw_answer(t: ChatTurn, mut f: Frame, view: Rect, i: u64, top: i64, progress: i64, copied: bool, waiting: bool) needs { Window } {
+    let p = f.p
+    let ok = t.error.is_empty()
+    let text = if ok { t.answer } else { t.error }
+    let count = if progress == 1000 { text.len() } else { text.floor_char_boundary(text.len() * progress.to_u64() / 1000) }
+    let y = top
+    for line in t.lines {
+        if line.start >= count { break }
+        let end = std.num.min(count, line.end)
+        if y + 21 >= view.y && y < view.y + view.h {
+            Window.text(text[line.start..end], view.x + 6, y + 10, view.w - 12, 14, 400, if ok { p.ink } else { p.secondary }, 0)
+            if end < line.end && progress < 1000 || t.pending && end == count {
+                let left = Window.measure(text[line.start..end], 14, 400)
+                box(view.x + 9 + left, y + 5, 2, 12, 1, brief_accent(f.dark))
+            }
+        }
+        y += 21
+    }
+    if t.pending || progress < 1000 { return }
+    let label_y = y + 19
+    if !ok {
+        if !t.request.is_empty() && !waiting { return }
+        let retry = Action.ChatRetry(t.number)
+        label("Try again", view.x + 6, label_y, 80, 12, 500, p.accent)
+        review_hit(mut f, view, rect(view.x, y + 5, 79, 27), retry, true)
+        if waiting { chat_cancel(mut f, view, t.number, label_y, true) }
+        return
+    }
+    let n = t.sources.len()
+    if n > 0 {
+        let title = if n == 1 { "Source" } else { "$n sources" }
+        label(title, view.x + 6, label_y, 87, 12, 470, if f.hover == .ChatMore(i) { p.accent } else { p.muted })
+        if n > 1 {
+            glyph(if t.expanded { "chevron-up" } else { "chevron-down" }, view.x + 15 + Window.measure(title, 12, 470), label_y, 11, p.muted)
+            hit(mut f, intersect(view, rect(view.x, y + 4, 107, 30)), .ChatMore(i))
+        }
+    }
+    let end = view.x + view.w - 16
+    if waiting { chat_cancel(mut f, view, t.number, label_y, true) }
+    else {
+        if copied { right("Copied", view.x + 112, label_y, view.w - 145, 11, 450, p.secondary) }
+        glyph(if copied { "check" } else { "copy" }, end, label_y, 14, if f.hover == .ChatCopy(i) || copied { p.accent } else { p.muted })
+        hit(mut f, intersect(view, rect(end - 15, label_y - 15, 30, 30)), .ChatCopy(i))
+        if f.hover == .ChatCopy(i) { hint(mut f, "Copy answer", end, label_y) }
+    }
+    y += 36
+    for j in 0..n {
+        if y >= view.y + view.h { break }
+        if y + 42 > view.y { reference_card(mut f, view, y, t.sources[j], .ChatSource(i, j)) }
+        if !t.expanded { break }
+        y += 45
+    }
+}
+
+priv fn chat_transcript(mut c: Chat, mut f: Frame, view: Rect) needs { Window } {
+    let total = 12i64
+    let heights: Vec<i64> = []
+    let now = f.motion.clock.now
+    let picking = c.task is .Some(task) && task.step == .Pick
+    let waiting = session_wait(c).is_some()
+    for turn in mut c.turns {
+        let h = chat_layout(mut turn, view.w)
+        if picking && turn.number == c.serial && c.task is .Some(task) { h = pick_layout(mut turn, task, view.w) }
+        heights.push(h)
+        total += h
+    }
+    if c.copied != 0 {
+        if now >= c.copied_at + 1500 { c.copied = 0 }
+        else if f.motion.clock.next == 0 || f.motion.clock.next > c.copied_at + 1500 { f.motion.clock.next = c.copied_at + 1500 }
+    }
+    let last = c.turns.len() - 1
+    let progress = 1000i64
+    if !picking && c.turns[last].outcome == .None && !c.turns[last].pending && c.turns[last].error.is_empty() && c.revealed >= 0 {
+        if c.revealed == 0 { c.revealed = now }
+        let duration = std.num.clamp(c.turns[last].answer.len().to_i64() * 4, 180, 1100)
+        progress = light_pass(mut f.motion.clock, c.revealed, duration)
+        if progress >= 1000 { c.revealed = -1 }
+        else {
+            let tail = 21 * c.turns[last].lines.len().to_i64()
+            let final = if c.turns[last].sources.is_empty() { 40 } else { 85 }
+            total -= final + tween(tail, 0, progress)
+        }
+    }
+    f.chat_extent = std.num.max(0, total - view.h)
+    if c.turns[last].state_at == 0 && c.turns[last].review is .Some(card) && card.height + 24 > view.h {
+        // Start a long preview at its header so the user sees the destination
+        // before scrolling down to the decision. Never start on Approve.
+        c.follow = false
+        c.scroll = std.num.max(0, total - card.height - 28)
+    }
+    c.scroll = if c.follow { f.chat_extent } else { std.num.clamp(c.scroll, 0, f.chat_extent) }
+    let y = view.y + 9 - c.scroll
+    clip(view)
+    for i in 0..c.turns.len() {
+        if y >= view.y + view.h { break }
+        if y + heights[i] > view.y {
+            let top = draw_prompt(c.turns[i], f, view, y)
+            if picking && i == last && c.task is .Some(task) {
+                if c.turns[i].state_at == 0 { c.turns[i].state_at = now }
+                let loaded = motion_progress(mut f.motion.clock, c.turns[i].state_at, 170)
+                draw_chat_people(c.turns[i], task, mut f, view, top, loaded)
+                c.revealed = -1
+            } else if c.turns[i].outcome != .None {
+                if c.turns[i].state_at == 0 { c.turns[i].state_at = now }
+                let loaded = motion_progress(mut f.motion.clock, c.turns[i].state_at, 185)
+                if c.turns[i].review is .Some(card) { draw_chat_review(card, mut f, view, top, loaded) }
+                else { draw_chat_receipt(c.turns[i], mut f, view, top, loaded) }
+            } else if c.turns[i].pending && c.turns[i].answer.is_empty() { thinking_line(mut f, view, top, c.lookup) }
+            else { draw_answer(c.turns[i], mut f, view, i, top, if i == last { progress } else { 1000 }, c.copied == i + 1, waiting && i == last) }
+        }
+        y += heights[i]
+    }
+    unclip()
+    if pending_review(c).is_some() && f.chat_extent > 0 {
+        let h = std.num.max(18, view.h * view.h / (view.h + f.chat_extent))
+        let y = view.y + (view.h - h) * c.scroll / f.chat_extent
+        tint(rect(view.x + view.w + 6, y, 3, h), 1, f.p.ink, 64)
+    } else if c.scroll + 96 < f.chat_extent {
+        let x = view.x + view.w / 2
+        let r = rect(x - 15, view.y + view.h - 32, 30, 30)
+        panel_shadow(r, 15, 2, 2, f.dark)
+        fill(r, 15, f.p.raised)
+        tool(mut f, x, r.y + 15, "arrow-down", "Latest message", .ChatBottom, f.p.ink)
+    }
+}

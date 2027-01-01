@@ -1,0 +1,324 @@
+namespace boltmail
+
+// The geometry is rebuilt only for a new article, width or intrinsic
+// image size. Display runs point into the same UTF-8 text used by Copy.
+@derive(Copy)
+priv struct PaperRun {
+    node: u64, bounds: Rect, range: TextLine = TextLine { start: 0, end: 0 }
+}
+
+priv struct PaperCanvas {
+    runs: Vec<PaperRun> = [], failed: bool = false,
+    images: Vec<ImageSize> = []
+}
+
+priv struct PaperLine {
+    x: i64, y: i64, width: i64, align: i64, first: u64,
+    used: i64 = 0, height: i64 = 0
+}
+
+priv fn paper_dim(n: i64, available: i64) -> i64 {
+    if n < 0 { -n * available / 100 } else if n == 0 { available } else { std.num.min(available, n) }
+}
+
+priv fn paper_offset(align: i64, room: i64) -> i64 {
+    if align == 1 { room / 2 } else if align == 2 { room } else { 0 }
+}
+
+priv fn paper_leading(face: PaperFont) -> i64 {
+    if face.leading <= 0 { return (face.size * 7 + 4) / 5 }
+    std.num.clamp(face.leading, face.size + 2, face.size * 2)
+}
+
+priv fn end_paper_line(mut c: PaperCanvas, mut l: PaperLine) {
+    if l.height <= 0 { return }
+    let dx = paper_offset(l.align, std.num.max(0, l.width - l.used))
+    for j in l.first..c.runs.len() {
+        let r = c.runs[j].bounds
+        c.runs[j].bounds.x += dx
+        c.runs[j].bounds.y += (l.height - r.h) / 2
+    }
+    l.y += l.height
+    l.used = 0
+    l.height = 0
+    l.first = c.runs.len()
+}
+
+priv fn paper_run(mut c: PaperCanvas, mut l: PaperLine, i: u64, width: i64, h: i64, start: u64, end: u64) {
+    let w = std.num.clamp(width, 1, std.num.max(1, l.width - l.used))
+    c.runs.push(PaperRun { node: i, bounds: rect(l.x + l.used, l.y, w, h), range: TextLine { start, end } })
+    l.used += w
+    l.height = std.num.max(h, l.height)
+}
+
+priv fn flow_text(mut c: PaperCanvas, mut l: PaperLine, m: Mail, i: u64) needs { Window } {
+    let n = m.paper[i]
+    let text = m.body
+    if n.at >= n.end || n.end > text.len() || !text.is_char_boundary(n.at) || !text.is_char_boundary(n.end) {
+        c.failed = true
+        return
+    }
+    let pos = n.at
+    let size = n.font.size
+    let weight = mail_weight(n.font.weight)
+    if n.link > 0 && l.used > 0 && n.end - n.at < 64 {
+        let w = Window.measure(text[n.at..n.end], size, weight)
+        if w <= l.width / 2 && l.used + w > l.width { end_paper_line(mut c, mut l) }
+    }
+    while pos < n.end {
+        if c.runs.len() >= 8192 { c.failed = true; return }
+        if l.used >= l.width - 2 && l.used > 0 { end_paper_line(mut c, mut l) }
+        if l.used == 0 && text.byte(pos) == 32 { pos += 1; continue }
+        // Never measure an entire pathological paragraph to fit one line.
+        let stop = text.floor_char_boundary(std.num.min(pos + 768, n.end))
+        let end = fit_offset(text, TextLine { start: pos, end: stop }, l.width - l.used, size, weight)
+        if end < n.end {
+            let at = end
+            while at > pos && text.byte(at - 1) != 32 { at -= 1 }
+            if at > pos { end = at }
+            else if l.used > 0 { end_paper_line(mut c, mut l); continue }
+            if end <= pos { end = std.num.min(n.end, std.text.next_grapheme(text, pos)) }
+        }
+        let w = Window.measure(text[pos..end], size, weight)
+        paper_run(mut c, mut l, i, w, paper_leading(n.font), pos, end)
+        pos = end
+        if pos < n.end { end_paper_line(mut c, mut l) }
+    }
+}
+
+priv fn paper_art(n: PaperNode, size: ImageSize, room: i64, fallback: bool) -> (i64, i64) {
+    let available = paper_dim(n.limit, room)
+    let w = paper_dim(n.width, available)
+    let h = n.height
+    if n.width > 0 && h > 0 {
+        h = std.num.max(1, h * w / n.width)
+    } else if size.width > 0 && size.height > 0 {
+        if n.width == 0 && n.limit <= 0 {
+            w = std.num.min(room, if h > 0 { size.width * h / size.height } else { size.width })
+        }
+        h = std.num.max(1, size.height * w / size.width)
+    } else if h <= 0 {
+        if n.width > 0 && n.width <= 64 { h = w }
+        else if fallback { h = 24 }
+        else { return (0, 0) }
+    }
+    if h > 3072 { w = std.num.max(1, w * 3072 / h); h = 3072 }
+    (w, h)
+}
+
+priv fn flow_picture(mut c: PaperCanvas, mut l: PaperLine, m: Mail, i: u64) {
+    let n = m.paper[i]
+    if n.at >= m.pictures.len() { return }
+    let pic = m.pictures[n.at]
+    let size = if n.at < c.images.len() { c.images[n.at] } else { ImageSize {} }
+    let (w, h) = paper_art(n, size, l.width, readable_alt(pic) || pic.link > 0)
+    if w <= 0 || h <= 0 { return }
+    if l.used + w > l.width { end_paper_line(mut c, mut l) }
+    if l.used == 0 && n.align != 0 { l.align = n.align }
+    paper_run(mut c, mut l, i, w, h, 0, 0)
+}
+
+priv fn after_paper(n: PaperNode, i: u64) -> u64 {
+    if n.kind == PAPER_TEXT || n.kind == PAPER_IMAGE || n.kind == PAPER_BREAK { i + 1 } else { n.end }
+}
+
+// Reserve small avatar / icon cells first, then divide remaining space
+// between auto and percentage columns. Impossible grids stack in source
+// order instead of clipping the later columns.
+priv fn paper_columns(nodes: Vec<PaperNode>, start: u64, end: u64, room: i64, gap: i64) -> Vec<i64> {
+    let widths: Vec<i64> = []
+    let i = start
+    let free = room
+    let auto = 0i64
+    while i < end {
+        let cell = nodes[i]
+        if cell.kind != PAPER_CELL && cell.kind != PAPER_BLOCK || widths.len() >= 12 { return [] }
+        let w = if cell.width == 0 { 0i64 } else { paper_dim(cell.width, room) }
+        if w == 0 && i + 1 < cell.end {
+            let child = nodes[i + 1]
+            if child.kind == PAPER_IMAGE && child.width > 0 && child.width < 96 && i + 2 == cell.end {
+                w = child.width + cell.pad.left + cell.pad.right
+            }
+        }
+        if w == 0 { auto += 1 }
+        if !widths.is_empty() { free -= gap }
+        free -= w
+        widths.push(w)
+        i = cell.end
+    }
+    if widths.is_empty() { return [] }
+    if widths.len() == 1 { return [room] }
+    if free < auto * 52 {
+        let total = room - free
+        let available = room - auto * 64 - (widths.len().to_i64() - 1) * gap
+        if available < 24 || total <= 0 { return [] }
+        free = room - gap * (widths.len().to_i64() - 1)
+        for width in mut widths {
+            if width > 0 {
+                let w = width * available / total
+                if w < std.num.min(38, width / 2) { return [] }
+                width = w
+                free -= w
+            }
+        }
+    }
+    for width in mut widths {
+        if width == 0 && auto > 0 {
+            width = free / auto
+            free -= width
+            auto -= 1
+        }
+        if width <= 0 { return [] }
+    }
+    move widths
+}
+
+@derive(Copy)
+priv struct PaperColumn { first: u64, end: u64, height: i64, valign: i64 }
+
+priv fn flow_row(mut c: PaperCanvas, m: Mail, index: u64, area: Rect) -> i64 needs { Window } {
+    let row = m.paper[index]
+    let widths = paper_columns(m.paper, index + 1, row.end, area.w, row.gap)
+    let i = index + 1
+    let h = 0i64
+    let x = area.x
+    let columns: Vec<PaperColumn> = []
+    for w in widths {
+        let first = c.runs.len()
+        let height = flow_box(mut c, m, i, rect(x, area.y, w, 0))
+        if c.failed { return 0 }
+        columns.push(PaperColumn { first, end: c.runs.len(), height, valign: m.paper[i].valign })
+        h = std.num.max(h, height)
+        x += w + row.gap
+        i = m.paper[i].end
+    }
+    if columns.is_empty() { return flow_contents(mut c, m, index + 1, row.end, area, row.font.align) }
+    for col in columns {
+        if col.height >= h || col.first >= col.end { continue }
+        c.runs[col.first].bounds.h += h - col.height
+        let shift = paper_offset(col.valign, h - col.height)
+        if shift > 0 {
+            for j in col.first + 1..col.end { c.runs[j].bounds.y += shift }
+        }
+    }
+    h
+}
+
+priv fn flow_box(mut c: PaperCanvas, m: Mail, i: u64, area: Rect) -> i64 needs { Window } {
+    let n = m.paper[i]
+    let room = std.num.max(1, area.w - n.margin.left - n.margin.right)
+    let w = if n.kind == PAPER_CELL { room } else { paper_dim(n.width, paper_dim(n.limit, room)) }
+    let border = std.num.min(n.border, 4)
+    if n.kind == PAPER_BUTTON && n.width == 0 && i + 1 < n.end {
+        let natural = n.pad.left + n.pad.right + 2 * border
+        for j in i + 1..n.end {
+            let item = m.paper[j]
+            if item.kind == PAPER_TEXT {
+                natural += Window.measure(m.body[item.at..item.end], item.font.size, mail_weight(item.font.weight))
+            } else if item.kind == PAPER_IMAGE { natural += std.num.max(0, item.width) }
+            else { natural = w; break }
+        }
+        w = std.num.min(w, natural + 2)
+    }
+    let x = area.x + n.margin.left + paper_offset(n.align, room - w)
+    let y = area.y + n.margin.top
+    let inner = rect(x + n.pad.left + border, y + n.pad.top + border,
+        w - n.pad.left - n.pad.right - border * 2, 0)
+    if inner.w < 1 { c.failed = true; return 0 }
+    let at = c.runs.len()
+    c.runs.push(PaperRun { node: i, bounds: rect(x, y, w, 0) })
+    let h = if n.kind == PAPER_ROW { flow_row(mut c, m, i, inner) }
+        else { flow_contents(mut c, m, i + 1, n.end, inner, n.font.align) }
+    let height = std.num.max(std.num.min(n.height, 340), h + n.pad.top + n.pad.bottom + border * 2)
+    c.runs[at].bounds.h = height
+    n.margin.top + height + n.margin.bottom
+}
+
+priv fn flow_contents(mut c: PaperCanvas, m: Mail, start: u64, end: u64, area: Rect, align: i64) -> i64 needs { Window } {
+    let l = PaperLine { x: area.x, y: area.y, width: area.w, align, first: c.runs.len() }
+    let i = start
+    let margin = 0i64
+    while i < end && !c.failed {
+        let n = m.paper[i]
+        if n.kind == PAPER_TEXT { flow_text(mut c, mut l, m, i) }
+        else if n.kind == PAPER_IMAGE { flow_picture(mut c, mut l, m, i) }
+        else if n.kind == PAPER_BREAK {
+            if l.height == 0 { l.height = paper_leading(n.font) }
+            end_paper_line(mut c, mut l)
+            l.align = align
+        } else {
+            end_paper_line(mut c, mut l)
+            if n.kind == PAPER_BLOCK { l.y -= std.num.min(margin, n.margin.top) }
+            l.y += flow_box(mut c, m, i, rect(l.x, l.y, l.width, 0))
+            l.first = c.runs.len()
+            l.align = align
+        }
+        margin = if n.kind == PAPER_BLOCK { n.margin.bottom } else { 0 }
+        i = after_paper(n, i)
+    }
+    end_paper_line(mut c, mut l)
+    l.y - area.y
+}
+
+// Validate boundaries before recursion, including data reloaded from disk.
+priv fn paper_valid(m: Mail) -> bool {
+    if m.paper.is_empty() || m.paper.len() > PAPER_LIMIT { return false }
+    let ends: Vec<u64> = []
+    for i in 0..m.paper.len() {
+        while !ends.is_empty() && ends[ends.len()-1] <= i { let _ = ends.pop() ?? return false }
+        let n = m.paper[i]
+        if n.kind == PAPER_TEXT {
+            if n.at >= n.end || n.end > m.body.len() || !m.body.is_char_boundary(n.at) || !m.body.is_char_boundary(n.end) { return false }
+        } else if n.kind == PAPER_IMAGE {
+            if n.at >= m.pictures.len() { return false }
+        } else if n.kind != PAPER_BREAK {
+            if n.end <= i || n.end > m.paper.len() || ends.len() >= 40 ||
+                !ends.is_empty() && n.end > ends[ends.len()-1] { return false }
+            ends.push(n.end)
+        }
+    }
+    true
+}
+
+priv fn paper_geometry(m: Mail, sizes: Vec<ImageSize>, w: i64) -> Vec<i64> {
+    let values: Vec<i64> = []
+    for n in m.paper {
+        if n.kind != PAPER_IMAGE { continue }
+        let size = if n.at < sizes.len() { sizes[n.at] } else { ImageSize {} }
+        let (width, height) = paper_art(n, size, w, true)
+        values.push(width)
+        values.push(height)
+    }
+    move values
+}
+
+priv fn layout_paper(mut form: Form, mut reader: Reader, m: Mail, width: i64) -> bool needs { Window } {
+    !reader.simplified && layout_article(mut form, mut reader.layout, reader.images, m, width)
+}
+
+// A reply owns its own text selection and geometry, but shares the same
+// bounded native image slots with the original while it remains visible.
+priv fn layout_article(mut form: Form, mut layout: ReadingLayout, images: Vec<ImageSize>, m: Mail, width: i64) -> bool needs { Window } {
+    if width < 180 || m.paper.is_empty() || m.flags.spam || m.auth_failed || m.misleading_link ||
+        form.fields.is_empty() || form.fields[0].len() != m.body.len() { return false }
+    if layout.width == width && !layout.reflow { return !layout.printed.is_empty() }
+    let sizes = paper_geometry(m, images, width)
+    if layout.width == width && !layout.printed.is_empty() && layout.metrics == sizes {
+        layout.reflow = false
+        return true
+    }
+    if !paper_valid(m) || form.fields[0] != m.body { return false }
+    let c = PaperCanvas { images: images.clone() }
+    let height = flow_contents(mut c, m, 0, m.paper.len(), rect(0, 0, width, 0), 0)
+    if c.failed || c.runs.is_empty() || height < 1 { return false }
+    form.lines.clear()
+    let rows: Vec<ReadingRow> = []
+    for run in c.runs {
+        if run.range.end <= run.range.start { continue }
+        form.lines.push(run.range)
+        let r = run.bounds
+        rows.push(ReadingRow { y: r.y, natural: r.y, height: r.h, first: 0, end: 0, quote: false })
+    }
+    layout = ReadingLayout { width, height, reflow: false, printed: move c.runs, rows, metrics: move sizes }
+    true
+}

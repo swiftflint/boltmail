@@ -1,0 +1,275 @@
+namespace boltmail
+
+priv fn paged_mailbox() -> App {
+    let s = App { sample: false, store: Store { account: "me@example.com" } }
+    request_folder(mut s)
+    let list = s.sync.pending.remove(0) ?? return s
+    ingest_listing(mut s, list, std.json.Cursor.new(r#"{"messages":[{"id":"a1"}],"nextPageToken":"a+/b="}"#))
+    let batch = s.sync.pending.remove(0) ?? return s
+    ingest_batch(mut s, batch, multipart_message(server_message("a1", "First")))
+    move s
+}
+
+test "Gmail pages switch only once headers arrive, then navigate both ways without network" {
+    let s = paged_mailbox()
+    assert mail_page_count(s.pager) == 2 && s.rows.len() == 1
+    s.list_scroll = 90
+    pick_set(mut s, .All)
+    go_to_mail_page(mut s, 1)
+    go_to_mail_page(mut s, 1)
+    assert s.sync.pending.len() == 1 && s.pager.load.busy
+    let list = s.sync.pending.remove(0)?
+    assert list.request.url.ends_with("pageToken=a%2B%2Fb%3D") && list.page == 1
+    ingest_listing(mut s, list, std.json.Cursor.new(r#"{"messages":[{"id":"b1"},{"id":"b1"}],"nextPageToken":"third"}"#))
+    assert page_caption(s) == "Page 1" && s.pager.current.index == 0
+    assert s.list_scroll == 90 && s.picks.ids.contains("a1") && s.rows.len() == 1
+    let batch = s.sync.pending.remove(0)?
+    assert batch.ids.len() == 1
+    ingest_batch(mut s, batch, multipart_message(server_message("b1", "Second")))
+    assert s.pager.current.index == 1 && mail_page_count(s.pager) == 3 && !s.pager.load.busy
+    assert s.list_scroll == 0 && s.picks.ids.is_empty() && s.selected == 0
+    assert s.store.mail.len() == 2 && s.rows.len() == 1 && s.store.mail[s.rows[0]].id == "b1"
+    go_to_mail_page(mut s, 2)
+    let third = s.sync.pending.remove(0)?
+    assert third.request.url.ends_with("pageToken=third")
+    ingest_listing(mut s, third, std.json.Cursor.new(r#"{"messages":[{"id":"c1"}]}"#))
+    let last = s.sync.pending.remove(0)?
+    ingest_batch(mut s, last, multipart_message(server_message("c1", "Last")))
+    assert s.pager.current.index == 2 && mail_page_count(s.pager) == 3
+    go_to_mail_page(mut s, 3)
+    assert s.pager.current.index == 2 && s.sync.pending.is_empty()
+    s.sync.paused = true
+    go_to_mail_page(mut s, 0)
+    assert s.store.mail[s.rows[0]].id == "a1"
+    go_to_mail_page(mut s, 2)
+    assert s.store.mail[s.rows[0]].id == "c1"
+    go_to_mail_page(mut s, 1)
+    assert s.store.mail[s.rows[0]].id == "b1" && s.sync.pending.is_empty()
+}
+
+test "failed lists, batches and fallback metadata leave the previous page retryable" {
+    let s = paged_mailbox()
+    go_to_mail_page(mut s, 1)
+    let list = s.sync.pending.remove(0)?
+    reject_job(mut s, list, 503)
+    assert !s.pager.load.busy && s.pager.current.index == 0 && mail_page_count(s.pager) == 2
+    go_to_mail_page(mut s, 1)
+    let retry = s.sync.pending.remove(0)?
+    assert list.request.url == retry.request.url
+    let data = r#"{"messages":[{"id":"b1"}]}"#
+    ingest_listing(mut s, retry, std.json.Cursor.new(data))
+    let batch = s.sync.pending.remove(0)?
+    reject_job(mut s, batch, 503)
+    assert !s.pager.load.busy && s.pager.current.index == 0 && s.pager.tokens[1] == "a+/b="
+    go_to_mail_page(mut s, 1)
+    let third = s.sync.pending.remove(0)?
+    ingest_listing(mut s, third, std.json.Cursor.new(data))
+    let fallback = s.sync.pending.remove(0)?
+    reject_job(mut s, fallback, 413)
+    let metadata = s.sync.background.remove(0)?
+    assert metadata.aux == "b1" && s.pager.load.busy
+    reject_job(mut s, metadata, 404)
+    assert !s.pager.load.busy && s.rows.len() == 1 && s.store.mail[s.rows[0]].id == "a1"
+    go_to_mail_page(mut s, 1)
+    let fourth = s.sync.pending.remove(0)?
+    ingest_listing(mut s, fourth, std.json.Cursor.new(data))
+    let partial = s.sync.pending.remove(0)?
+    ingest_batch(mut s, partial, "")
+    let success = s.sync.background.remove(0)?
+    provide { Platform } { ingest_message(mut s, success, std.json.Cursor.new(server_message("b1", "Second"))) }
+    assert !s.pager.load.busy && s.pager.current.index == 1 && s.store.mail[s.rows[0]].id == "b1"
+}
+
+test "a changed query ignores stale lists and header completions, including while typing" {
+    let s = paged_mailbox()
+    go_to_mail_page(mut s, 1)
+    let old = s.sync.pending.remove(0)?
+    ingest_listing(mut s, old, std.json.Cursor.new(r#"{"messages":[{"id":"old"}]}"#))
+    let stale = s.sync.pending.remove(0)?
+    toggle_search(mut s, true)
+    s.query = "larger:10K"
+    request_folder(mut s)
+    let current = s.sync.pending.remove(0)?
+    ingest_batch(mut s, stale, multipart_message(server_message("old", "Stale result")))
+    assert find_mail(s.store.mail, "old").is_none() && s.pager.load.busy
+    ingest_listing(mut s, current, std.json.Cursor.new(r#"{"messages":[{"id":"match"}],"nextPageToken":"remote"}"#))
+    let found = s.sync.pending.remove(0)?
+    ingest_batch(mut s, found, multipart_message(server_message("match", "Gmail result")))
+    assert s.rows.len() == 1 && s.store.mail[s.rows[0]].id == "match"
+    go_to_mail_page(mut s, 1)
+    let remote = s.sync.pending.remove(0)?
+    assert remote.request.url.contains("larger%3A10K") && remote.request.url.ends_with("pageToken=remote")
+    provide { Platform, Window } {
+        let _ = typing(mut s, Input { kind: TEXT, key: 93 }, "]")
+    }
+    assert s.query == "]" && s.pager.tokens.is_empty()
+    ingest_listing(mut s, remote, std.json.Cursor.new(r#"{"messages":[{"id":"late"}],"nextPageToken":"stale"}"#))
+    assert s.pager.tokens.is_empty() && s.sync.pending.is_empty()
+    set_folder(mut s, .Trash)
+    assert !s.searching && !s.pager.load.busy && s.pager.current.index == 0
+}
+
+test "refresh preserves the current Gmail position and retires a changed continuation" {
+    let s = paged_mailbox()
+    go_to_mail_page(mut s, 1)
+    let list = s.sync.pending.remove(0)?
+    ingest_listing(mut s, list, std.json.Cursor.new(r#"{"messages":[{"id":"b1"}],"nextPageToken":"stale"}"#))
+    let batch = s.sync.pending.remove(0)?
+    ingest_batch(mut s, batch, multipart_message(server_message("b1", "Second")))
+    request_folder(mut s)
+    let refresh = s.sync.pending.remove(0)?
+    assert refresh.request.url == list.request.url
+    ingest_listing(mut s, refresh, std.json.Cursor.new(r#"{"messages":[{"id":"b1"}],"nextPageToken":"fresh"}"#))
+    let headers = s.sync.pending.remove(0)?
+    ingest_batch(mut s, headers, multipart_message(server_message("b1", "Updated")))
+    assert s.pager.current.index == 1 && s.pager.tokens[2] == "fresh" && s.store.mail[s.rows[0]].subject == "Updated"
+    go_to_mail_page(mut s, 2)
+    let terminal = s.sync.pending.remove(0)?
+    assert terminal.request.url.ends_with("pageToken=fresh")
+    ingest_listing(mut s, terminal, std.json.Cursor.new("{}"))
+    assert !s.pager.load.busy && mail_page_count(s.pager) == 2 && s.pager.current.index == 1
+    assert s.store.mail[s.rows[0]].id == "b1"
+    go_to_mail_page(mut s, 0)
+    request_folder(mut s)
+    let first = s.sync.pending.remove(0)?
+    ingest_listing(mut s, first, std.json.Cursor.new(r#"{"messages":[{"id":"a1"}],"nextPageToken":"replacement"}"#))
+    let reset = s.sync.pending.remove(0)?
+    ingest_batch(mut s, reset, multipart_message(server_message("a1", "Updated first")))
+    go_to_mail_page(mut s, 1)
+    assert s.sync.pending[0].request.url.ends_with("pageToken=replacement")
+}
+
+test "live history updates the first Gmail page without disturbing an older one" {
+    let s = paged_mailbox()
+    let latest = Job { task: .Batch, request: pending_batch(), id: "history", ids: ["new"], background: true }
+    ingest_batch(mut s, latest, multipart_message(standalone_message("new", "Live arrival")))
+    assert s.rows.len() == 2 && s.pager.current.ids.contains("new")
+    go_to_mail_page(mut s, 1)
+    let list = s.sync.pending.remove(0)?
+    ingest_listing(mut s, list, std.json.Cursor.new(r#"{"messages":[{"id":"b1"}]}"#))
+    let batch = s.sync.pending.remove(0)?
+    ingest_batch(mut s, batch, multipart_message(server_message("b1", "Second")))
+    let update = Job { task: .Batch, request: pending_batch(), id: "history", ids: ["new2"], background: true }
+    ingest_batch(mut s, update, multipart_message(server_message("new2", "More live mail")))
+    assert s.pager.current.index == 1 && s.rows.len() == 1 && s.store.mail[s.rows[0]].id == "b1"
+    go_to_mail_page(mut s, 0)
+    assert s.sync.pending.len() == 1 && !s.sync.pending[0].request.url.contains("pageToken")
+}
+
+test "offline pages are contiguous after sorting, selection is local and last-page removal clamps" {
+    let s = App {}
+    for i in 0..71 {
+        s.store.mail.push(Mail { id: "m$i", subject: "Letter $i", address: "a@example.com", sender: "A", when: i.to_i64(),
+            flags: Flags { inbox: true, unread: i % 2 == 0 } })
+    }
+    rebuild_mail(mut s)
+    assert page_caption(s) == "1–35 of 71" && s.store.mail[s.rows[0]].id == "m70"
+    assert app_shortcut(mut s, Chord { key: 91 }, false) == .Some(.PreviousMailPage)
+    assert app_shortcut(mut s, Chord { key: 93 }, false) == .Some(.NextMailPage)
+    s.list_scroll = 400
+    s.selected = 10
+    pick_set(mut s, .All)
+    assert s.picks.ids.len() == MAIL_PAGE_SIZE && !s.picks.ids.contains("m35")
+    go_to_mail_page(mut s, 1)
+    assert s.list_scroll == 0 && s.selected == 0 && s.picks.ids.is_empty()
+    assert page_caption(s) == "36–70 of 71" && s.store.mail[s.rows[0]].id == "m35"
+    go_to_mail_page(mut s, 2)
+    assert page_caption(s) == "71 of 71" && s.rows.len() == 1 && s.store.mail[s.rows[0]].id == "m0"
+    apply_change(mut s, 0, .Archive, false)
+    assert s.pager.current.index == 1 && mail_page_count(s.pager) == 2 && s.rows.len() == MAIL_PAGE_SIZE
+    for _ in 0..MAIL_PAGE_SIZE { select_mail(mut s, 1) }
+    assert s.selected == 34 && row_position(s, s.selected, 48) + 48 - s.list_scroll <= inbox_bottom(s) - inbox_top(s)
+    set_folder(mut s, .Archive)
+    assert mail_page_count(s.pager) == 1 && inbox_bottom(s) == s.h - 12 && s.rows.len() == 1
+}
+
+test "a direct page jump accepts only known pages and uses one-based input" {
+    let s = App {}
+    open_page_jump(mut s)
+    assert s.popup == .None
+    s.pager = MailPager { local_rows: 35001, current: MailSlice { index: 401 } }
+    open_page_jump(mut s)
+    assert s.popup == .Pages && s.pager.jump.fields[0] == "402" && s.pager.jump.pos != s.pager.jump.anchor
+    for invalid in ["", "0", "1002", "abc", "-1", "25.5", "922337203685477580812"] {
+        s.pager.jump.fields[0] = invalid.clone()
+        assert jump_target(s.pager).is_none()
+    }
+    s.pager.jump.fields[0] = "1001"
+    assert (jump_target(s.pager) ?? 0) == 1000 && page_range(s.pager, 1000) == "35001"
+    dismiss(mut s)
+    assert s.pager.jump.fields.is_empty()
+}
+
+test "full Gmail pages refresh their boundary once after a burst without reloading cached headers" {
+    let s = paged_mailbox()
+    for i in 1..MAIL_PAGE_SIZE {
+        let id = "msg$i"
+        s.pager.current.ids.push(id.clone())
+        s.store.mail.push(Mail { id, subject: "Letter $i", address: "a@example.com", sender: "A", when: i.to_i64(),
+            flags: Flags { inbox: true } })
+    }
+    rebuild_mail(mut s)
+    assert s.rows.len() == MAIL_PAGE_SIZE
+    s.sync.history_work = 2
+    for i in 1..=2 {
+        let id = "live$i"
+        let job = Job { task: .Batch, request: pending_batch(), id: "history", ids: [id.clone()], background: true }
+        ingest_batch(mut s, job, multipart_message(standalone_message(id, "Live arrival")))
+        if i == 1 { assert s.sync.pending.is_empty() }
+    }
+    assert s.sync.pending.len() == 1 && s.pager.load.live
+    let list = s.sync.pending.remove(0)?
+    let messages = "[{\"id\":\"live1\"},{\"id\":\"live2\"}"
+    for i in 1..34 { messages.push(",{\"id\":\"msg$i\"}") }
+    let body = "{\"messages\":$messages],\"nextPageToken\":\"fresh\"}"
+    ingest_listing(mut s, list, std.json.Cursor.new(body))
+    assert !s.pager.load.busy && s.sync.pending.is_empty() && s.pager.tokens[1] == "fresh"
+    assert s.rows.len() == MAIL_PAGE_SIZE && s.pager.current.ids.contains("live2") && !s.pager.current.ids.contains("a1")
+}
+
+test "paging protects older headers at the cache limit and falls back to Gmail on eviction" {
+    let s = paged_mailbox()
+    for i in 1..HEADER_LIMIT {
+        s.store.mail.push(Mail { id: "cache$i", subject: "Letter $i", address: "a@example.com", sender: "A",
+            when: 100 + i.to_i64(), flags: Flags { inbox: true } })
+    }
+    rebuild_mail(mut s)
+    go_to_mail_page(mut s, 1)
+    let list = s.sync.pending.remove(0)?
+    ingest_listing(mut s, list, std.json.Cursor.new(r#"{"messages":[{"id":"old1"},{"id":"old2"}]}"#))
+    let batch = s.sync.pending.remove(0)?
+    let first = multipart_message(server_message("old1", "Earlier"))
+    let data = first.replace("\r\n--batch--", "\r\n${multipart_message(standalone_message("old2", "Earlier again"))}")
+    ingest_batch(mut s, batch, data)
+    assert s.store.mail.len() == HEADER_LIMIT && s.rows.len() == 2 && s.pager.current.index == 1
+    assert find_mail(s.store.mail, "old1").is_some() && find_mail(s.store.mail, "old2").is_some()
+    drop_row(mut s, "a1")
+    go_to_mail_page(mut s, 0)
+    assert s.pager.current.index == 1 && s.pager.load.busy && s.sync.pending.len() == 1
+    let list2 = s.sync.pending.remove(0)?
+    ingest_listing(mut s, list2, std.json.Cursor.new(r#"{"messages":[{"id":"fresh"}],"nextPageToken":"changed"}"#))
+    let new_batch = s.sync.pending.remove(0)?
+    ingest_batch(mut s, new_batch, multipart_message(server_message("fresh", "New first page")))
+    go_to_mail_page(mut s, 1)
+    assert s.sync.pending[0].request.url.ends_with("pageToken=changed")
+}
+
+test "unread and label queries keep their filter across page turns and local sends stay visible" {
+    let request = list_request(.Labelled, "Label_91", "next/2", true)
+    assert request.url.ends_with("labelIds=Label_91&q=is%3Aunread&pageToken=next%2F2")
+    assert list_request(.Inbox, "", "", true).url.contains("in%3Ainbox%20is%3Aunread")
+    let s = paged_mailbox()
+    provide { Window, Platform, Network, std.sys.Host } {
+        activate(mut s, .ToggleUnread, Input {})
+    }
+    assert s.unread && s.pager.tokens.is_empty() && s.pager.current.index == 0
+    assert s.sync.pending[0].request.url.ends_with("is%3Aunread")
+    set_folder(mut s, .Scheduled)
+    s.queue.push(Queued { id: "local-1-2", draft: Draft { to: "team@example.com", subject: "Coming up" }, when: 1000 })
+    add_pending_row(mut s, 0)
+    rebuild_mail(mut s)
+    request_folder(mut s)
+    let list = s.sync.pending.remove(0)?
+    ingest_listing(mut s, list, std.json.Cursor.new("{}"))
+    assert s.rows.len() == 1 && s.store.mail[s.rows[0]].id == "local-1-2"
+}

@@ -1,0 +1,60 @@
+namespace boltmail
+
+test "selecting another message opens only that part and does not lose the inbox position" {
+    let now = 30000000
+    let s = App { now, store: sample_account(now), seconds: now * 60 }
+    rebuild_mail(mut s)
+    read_message(mut s, 2)
+    assert s.conversation.parts.len() == 3 && s.conversation.current == 2
+    let previous = s.selected
+    assert app_shortcut(mut s, Chord { key: 91 }, false) == .Some(.Part(1))
+    open_part(mut s, 1)
+    assert s.store.mail[s.current].flags.sent && s.conversation.current == 1
+    assert s.form.fields[0].contains("bring the new samples") && s.selected == previous
+    assert app_shortcut(mut s, Chord { key: 93 }, false) == .Some(.Part(2))
+    open_part(mut s, 0)
+    assert s.conversation.current == 0 && s.form.fields[0].contains("What day")
+    assert s.sync.pending.is_empty() && s.sync.background.is_empty()
+}
+
+test "Gmail thread metadata remains separate from the mailbox and delayed reads cannot redirect the reader" {
+    let m = sample_message("a1", "Sam", "sam@example.com", "Hi", "Hello", "Hi!", 9, false, false)
+    m.thread = "a"
+    let s = App { sample: false, store: Store { mail: [m] } }
+    rebuild_mail(mut s)
+    read_message(mut s, 0)
+    let request = s.sync.pending.remove(0)?
+    assert request.task == .Thread && request.request.url.contains("/threads/a?format=metadata")
+    assert request.request.url.contains("metadataHeaders=To&")
+    let first = server_message("a1", "Hi")
+    let next = server_message("a2", "Re: Hi")
+    let blocked = server_message("a3", "Spam").replace("INBOX", "SPAM")
+    let data = "{\"id\":\"a\",\"messages\":[$first,$next,$blocked,$next]}"
+    ingest_thread(mut s, request, std.json.Cursor.new(data))
+    assert s.conversation.parts.len() == 2 && s.store.mail.len() == 1
+    open_part(mut s, 1)
+    let stale = s.sync.pending.remove(0)?
+    assert stale.task == .Message && stale.id == "a2" && stale.request.url.contains("format=full")
+    open_part(mut s, 0)
+    provide { Platform } { ingest_message(mut s, stale, std.json.Cursor.new(next)) }
+    assert s.current == 0 && s.store.mail.len() == 1
+    open_part(mut s, 1)
+    let accepted = s.sync.pending.remove(0)?
+    provide { Platform } { ingest_message(mut s, accepted, std.json.Cursor.new(next)) }
+    assert s.store.mail.len() == 2 && s.current == 1 && s.store.mail[1].opened
+    assert !s.store.mail[1].flags.unread && s.form.fields[0] == "Hello"
+    assert s.conversation.current == 1 && s.sync.pending.len() == 1
+    assert s.sync.pending[0].task == .Modify && s.sync.pending[0].id == "a2"
+}
+
+test "reply headers preserve the parent chain and discard malformed or duplicate identifiers" {
+    let m = Mail { id: "m", thread: "thread", sender: "Sam", address: "sam@example.org", subject: "Ideas", when: 1,
+        message_id: "<last@example.org>", references: "<first@example.org> not-a-header <last@example.org> <first@example.org>" }
+    let d = reply_draft(m, false)
+    assert d.thread == "thread" && d.subject == "Re: Ideas"
+    assert reply_headers(d) == "In-Reply-To: <last@example.org>\r\nReferences: <first@example.org> <last@example.org>\r\n"
+    d.references = "<first@example.org>\r\nBcc: other@example.org"
+    assert mime(d, "me@example.org").is_none()
+    assert !valid_mid("<test@example.org> <bad@example.org>") && !valid_mid("<bad>")
+    assert reply_draft(m, true).thread.is_empty()
+}

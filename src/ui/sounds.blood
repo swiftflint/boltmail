@@ -1,0 +1,94 @@
+namespace boltmail
+
+// Never send text, addresses or account IDs to the mixer. The only payload
+// is an index in the bank rendered from the local Ruido package.
+priv fn sound(s: App, cue: i32) needs { Window } {
+    if s.interaction_sounds && cue > 0 { Window.sound(cue) }
+}
+
+priv fn toggle_cue(on: bool) -> i32 { if on { CUE_ON } else { CUE_OFF } }
+
+priv fn change_cue(op: Change) -> i32 {
+    match op {
+        .Archive => CUE_ARCHIVE, .Trash => CUE_DELETE, .Spam => CUE_WARNING,
+        .Restore | .Inbox => CUE_UNDO, .Star => CUE_STAR, .Unstar => CUE_OFF, _ => CUE_SELECT
+    }
+}
+
+priv fn action_cue(s: App, action: Action, before: Tactile, after: Tactile) -> i32 {
+    if !s.interaction_sounds { return 0 }
+    if before == after && before != .Quiet { return 0 }
+    match action {
+        .None | .Drag | .Background | .EventHint(_) | .Field(_) | .EditText(_, _) | .ChatText(_) |
+        .ChatResize | .ResizeEvent(_, _) | .Close | .RevealKey | .ClientReveal | .UseAccount(_) => 0,
+        .New | .Reply | .Forward | .ReplyAll | .ReplyPart(_) | .ResultReply | .EditDraft |
+        .NewEvent | .NewSlot(_) => CUE_COMPOSE,
+        .Open(_) | .OpenThread(_) | .Part(_) | .SelectPart(_) | .Resume(_) | .OpenArrival(_) |
+        .ViewPlan(_) | .ResultRead | .PreviewFile(_) | .ViewAlert | .Original | .SourceMail | .OpenEventFile(_) | .InvitationFile(_) | .EventLocation | .EventWeb => CUE_OPEN,
+        .Back | .CloseTab | .CloseDraft(_) | .CloseMail | .CloseCalendar | .Dismiss | .CloseAppointment |
+        .ChatCancel(_) | .DismissAlert | .DismissArrival | .ChatClose | .ClientBack | .ClientCancel |
+        .ChatReject(_) | .Reject(_) | .CancelLogin | .Minimize => CUE_CLOSE,
+        .Change(op) | .Bulk(op) => change_cue(op),
+        .ResultArchive | .Mute | .MuteList(_) | .MuteSelected => CUE_ARCHIVE,
+        .ConfirmBulk | .ConfirmDelete | .ConfirmCleanup | .ConfirmRemoveLocal | .ConfirmForgetClient |
+        .RemoveLabel | .ConfirmDiscard | .ConfirmRemoveKey | .ConfirmReset => CUE_DELETE,
+        .QuickStar(_) => if after == .Selection(true) { CUE_STAR } else { CUE_OFF },
+        .Undo | .Unqueue(_) | .CancelSend | .ChatUndo(_) | .RestoreMailEvent => CUE_UNDO,
+        .Attach | .Recipient(_) | .InsertTime(_) | .ChooseWhen(_) | .ClientFile => CUE_ATTACH,
+        .Detach(_) | .RemoveGuest(_) | .RemoveRecipient(_, _) => CUE_OFF,
+        .Account | .QuickFind | .Calendars | .CalendarViews | .ShowTabs | .More(_) | .Order(_) | .Event(_) | .Filters |
+        .EventGuests | .EventNotes | .EventReplies | .ShowHighlights | .Search | .Pages | .Schedule | .SlotPicker | .ClientSetup | .ClientDetails |
+        .ChooseFont(_) | .ChooseModel | .SyncDetails | .SentStatus | .Move | .Tags | .View => CUE_PANEL,
+        .Inbox | .Calendar | .Lists | .Review | .Settings | .Folder(_) | .Deliveries | .Preference(_) |
+        .Period(_) | .SetFind(_) | .PlanView(_) | .SubscriptionPage(_) | .NextMailPage | .PreviousMailPage |
+        .MailPage(_) | .GoPage | .SetCalendar(_) | .MiniDay(_) | .ToggleTag(_) | .MailPosition(_) |
+        .Accent(_) | .Design(_) | .Appearance(_) | .SelectModel(_) | .SelectFont(_) | .PickMail(_) | .Previous |
+        .Today | .Next | .Rsvp(_) | .PeekPart(_) | .FoldPart(_) | .PickLabel(_) | .ShowDetails | .Focus(_) => CUE_SELECT,
+        .CopyHighlights | .CopyBlock(_) | .CopyOtp(_) | .CopyTracking | .CopyMeet | .ChatCopy(_) |
+        .CopyAgentKey | .CopyScopes => CUE_COPY,
+        .InteractionSounds => CUE_ON,
+        .ToggleChat => if s.chat.open { CUE_CHAT } else { CUE_CLOSE },
+        .ChatSend | .DraftAssist | .ChatSuggestion(_) | .ChatRetry(_) => CUE_CHAT,
+        .UpdateLater => CUE_CLOSE,
+        .DownloadUpdate | .RestartUpdate | .CheckUpdates | .Refresh | .SyncRetry | .RetryContacts | .CheckCarrier | .ConfirmReindex => CUE_REFRESH,
+        .PreviewArrival => CUE_INBOX,
+        .Logout | .RemoveLocal | .DeleteEvent | .DraftDelete | .DeleteDraft(_) | .EmptyFolder | .Discard | .ForgetModel | .ClientForget |
+        .ClearHistory | .ResetLearning | .Reindex => CUE_WARNING,
+        .MarkDelivered | .ConfirmUnsubscribe | .SaveSignature | .ReplaceKey => CUE_SUCCESS,
+        .Transparency | .ReduceMotion | .AutoOrders | .AutoEvents | .MailAlerts | .EventAlerts |
+        .MailPreviews | .RemoteImages | .AllDay | .ToggleCal(_) | .CopyEvents | .DesktopAlerts |
+        .Cache | .ContactPhotos | .PublicPhotos | .CompanyIcons | .Density | .Theme | .JunkFilter |
+        .SpamRouting | .ToggleTracking | .Haptics | .ToggleMcp | .ToggleAgentActions | .ShareText | .ShareFolders |
+        .ToggleUnread | .ToggleMeet | .NotifyGuests => match after {
+            .Level(on) | .Selection(on) => toggle_cue(on), _ => CUE_TAP
+        },
+        _ => CUE_TAP
+    }
+}
+
+// Limit typing sounds to editable mail, calendar and chat text. An OAuth
+// or API-key sheet cannot produce a cue per character or per paste.
+priv fn edit_length(s: App) -> Option<u64> {
+    if !s.interaction_sounds || !s.foreground || s.popup != .None || onboarding(s) { return .None }
+    if s.chat.open && s.chat.focus && !s.chat.entry.fields.is_empty() { return .Some(s.chat.entry.fields[0].len()) }
+    if (s.page is .Compose | .Edit) && s.form.focus < s.form.fields.len() {
+        return .Some(s.form.fields[s.form.focus].len())
+    }
+    .None
+}
+
+priv fn direct_key_cue(s: App, previous: Option<u64>, selected: u64, input: Input) -> i32 {
+    if !s.interaction_sounds || !s.foreground || input.delta < 0 || input.mods & (ALT | CTRL) != 0 { return 0 }
+    if previous is .Some(n) && edit_length(s) is .Some(m) && n != m {
+        if input.length > 4 { return CUE_ATTACH }
+        if n > m { return CUE_SELECT }
+        return if m % 2 == 0 { CUE_TYPE } else { CUE_KEY }
+    }
+    if s.page == .Mail && s.popup == .None && s.selected != selected { return CUE_SELECT }
+    0
+}
+
+priv fn flush_sound(mut s: App) needs { Window } {
+    let cue = std.mem.replace(mut s.sound_event, 0)
+    if cue > 0 { sound(s, cue) }
+}

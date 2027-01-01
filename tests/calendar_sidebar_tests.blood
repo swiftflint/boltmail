@@ -1,0 +1,54 @@
+namespace boltmail
+
+test "calendar symbols match the display name and Google feed identity" {
+    let labels = ["Work", "Personal", "Health", "Family", "Birthdays", "Holidays in India", "Q4 Builder Pre-Course", "Next trip", "Bills"]
+    let icons = ["briefcase", "heart", "dumbbell", "house", "cake", "globe", "graduation-cap", "plane", "wallet"]
+    for i in 0..labels.len() {
+        let c = Calendar { name: labels[i].clone(), id: "c" }
+        assert calendar_symbol(c) == icons[i]
+        assert calendar_label(c) == labels[i]
+        c.visible = false
+        assert calendar_symbol(c) == icons[i]
+    }
+    assert calendar_symbol(Calendar { name: "Homework", id: "custom" }) == "calendar"
+    assert calendar_symbol(Calendar { name: "Jours fériés", id: "fr.french#holiday@group.v.calendar.google.com" }) == "globe"
+    assert calendar_symbol(Calendar { name: "Geburtstage", id: "person#contacts@group.v.calendar.google.com" }) == "cake"
+    assert calendar_symbol(Calendar { name: "work@example.test", id: "primary", primary: true }) == "heart"
+    assert calendar_label(Calendar { name: " ", id: "primary", primary: true }) == "Personal"
+}
+
+test "calendar picker and sidebar share visibility and keep mail sources separate" {
+    let s = App { page: .Calendar, popup: .Calendars, w: 1140, h: 708 }
+    sample_calendars(mut s)
+    assert calendar_list_extent(s) == 0
+    assert menu_entries(s).len() == 8
+    toggle_calendar(mut s, 0)
+    assert !menu_entries(s)[0].checked && s.prefs.hidden.contains("work")
+    toggle_calendar(mut s, 5)
+    assert menu_entries(s)[5].checked && !s.prefs.hidden.contains("holidays")
+    toggle_calendar(mut s, 6)
+    assert !menu_entries(s)[6].checked && menu_entries(s)[7].checked
+    assert s.prefs.hidden.contains("local_deliveries")
+    assert s.sync.pending.is_empty()
+    s.h = 436
+    assert calendar_list_extent(s) > 0
+    let extent = calendar_list_extent(s)
+    s.prefs.auto_events = false
+    assert calendar_list_extent(s) == extent-CAL_LIST_ROW
+    assert menu_entries(s).len() == 7
+    let before = s.prefs.hidden.len()
+    toggle_calendar(mut s, 7)
+    assert s.prefs.hidden.len() == before
+}
+
+test "adding a calendar uses the selected account and keeps demo data local" {
+    let s = App { page: .Calendar, popup: .Calendars }
+    calendar_action(mut s,.AddCalendar,Input {})
+    assert s.url.is_empty() && s.sync.pending.is_empty()
+    s.sample = false
+    s.store.account = "local+calendar@example.test"
+    assert menu_entries(s)[0].action == .AddCalendar
+    calendar_action(mut s,.AddCalendar,Input {})
+    assert s.popup == .ConfirmLink && s.url == "https://calendar.google.com/calendar/r/settings/createcalendar?authuser=local%2Bcalendar%40example.test"
+    assert s.sync.pending.is_empty()
+}

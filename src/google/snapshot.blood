@@ -1,0 +1,112 @@
+namespace boltmail
+
+// Count once, then let Blood's JSON codecs write into one exact allocation.
+// The output remains compatible with @derive(std.Json) on the reader. A
+// header allowlist keeps bodies, invite data and downloads out of the cache.
+priv struct Snapshot { bytes: Vec<u8> = [], at: u64 = 0 }
+
+priv fn punctuation(mut dst: Snapshot, text: str) {
+    if dst.at + text.len() <= dst.bytes.len() {
+        for i in 0..text.len() { dst.bytes[dst.at + i] = text.byte(i) }
+    }
+    dst.at += text.len()
+}
+
+priv fn json_part<T: std.Json>(mut dst: Snapshot, key: str, value: T) {
+    punctuation(mut dst, key)
+    std.Json.to_json(value, mut dst.bytes, mut dst.at)
+}
+
+priv fn allocate_snapshot(mut dst: Snapshot) -> bool {
+    if dst.at == 0 || dst.at > 16777216 { return false }
+    dst.bytes = Vec.filled(dst.at, 0)
+    dst.at = 0
+    true
+}
+
+priv fn finish_snapshot(move dst: Snapshot) -> str {
+    if dst.at != dst.bytes.len() { return "" }
+    std.Vec.into_str(move dst.bytes) ?? ""
+}
+
+priv fn header_snapshot(mut dst: Snapshot, m: Mail) {
+    json_part(mut dst, "{\"id\":", m.id)
+    json_part(mut dst, ",\"thread\":", m.thread)
+    json_part(mut dst, ",\"sender\":", m.sender)
+    json_part(mut dst, ",\"address\":", m.address)
+    json_part(mut dst, ",\"subject\":", m.subject)
+    json_part(mut dst, ",\"when\":", m.when)
+    if m.millis != 0 { json_part(mut dst, ",\"millis\":", m.millis) }
+    json_part(mut dst, ",\"flags\":", m.flags)
+    if !m.recipient.is_empty() { json_part(mut dst, ",\"recipient\":", m.recipient) }
+    if !m.snippet.is_empty() { json_part(mut dst, ",\"snippet\":", m.snippet) }
+    if !m.draft_id.is_empty() { json_part(mut dst, ",\"draft_id\":", m.draft_id) }
+    if !m.message_id.is_empty() { json_part(mut dst, ",\"message_id\":", m.message_id) }
+    if !m.references.is_empty() { json_part(mut dst, ",\"references\":", m.references) }
+    if !m.in_reply_to.is_empty() { json_part(mut dst, ",\"in_reply_to\":", m.in_reply_to) }
+    if !m.reply_to.is_empty() { json_part(mut dst, ",\"reply_to\":", m.reply_to) }
+    if !m.cc.is_empty() { json_part(mut dst, ",\"cc\":", m.cc) }
+    if !m.bcc.is_empty() { json_part(mut dst, ",\"bcc\":", m.bcc) }
+    if !m.order.is_empty() { json_part(mut dst, ",\"order\":", m.order) }
+    if !m.labels.is_empty() { json_part(mut dst, ",\"labels\":", m.labels) }
+    if !m.unsubscribe.is_empty() { json_part(mut dst, ",\"unsubscribe\":", m.unsubscribe) }
+    if !m.list_id.is_empty() { json_part(mut dst, ",\"list_id\":", m.list_id) }
+    if m.blocked > 0 { json_part(mut dst, ",\"blocked\":", m.blocked) }
+    if m.calendar_hint { punctuation(mut dst, ",\"calendar_hint\":true") }
+    if m.verified { punctuation(mut dst, ",\"verified\":true") }
+    if m.auth_failed { punctuation(mut dst, ",\"auth_failed\":true") }
+    if m.misleading_link { punctuation(mut dst, ",\"misleading_link\":true") }
+    if m.opened { punctuation(mut dst, ",\"opened\":true") }
+    if m.bulk { punctuation(mut dst, ",\"bulk\":true") }
+    if m.one_click { punctuation(mut dst, ",\"one_click\":true") }
+    if !m.attachments.is_empty() {
+        punctuation(mut dst, ",\"attachments\":[")
+        for i in 0..m.attachments.len() {
+            if i > 0 { punctuation(mut dst, ",") }
+            let a = m.attachments[i]
+            json_part(mut dst, "{\"id\":", a.id)
+            json_part(mut dst, ",\"name\":", a.name)
+            json_part(mut dst, ",\"size\":", a.size)
+            json_part(mut dst, ",\"mime\":", a.mime)
+            punctuation(mut dst, "}")
+        }
+        punctuation(mut dst, "]")
+    }
+    punctuation(mut dst, "}")
+}
+
+priv fn write_headers(mut dst: Snapshot, store: Store) {
+    json_part(mut dst, "{\"account\":", store.account)
+    json_part(mut dst, ",\"history\":", store.history)
+    punctuation(mut dst, ",\"events\":[")
+    let event_first = true
+    for event in store.events {
+        if event.calendar == MAIL_CAL { continue }
+        if !event_first { punctuation(mut dst, ",") }
+        event_first = false
+        json_part(mut dst, "", event)
+    }
+    punctuation(mut dst, "]")
+    if !store.invitations.is_empty() { json_part(mut dst, ",\"invitations\":", store.invitations) }
+    json_part(mut dst, ",\"calendars\":", store.calendars)
+    json_part(mut dst, ",\"labels\":", store.labels)
+    json_part(mut dst, ",\"orders\":", store.orders)
+    if !store.order_mail.is_empty() { json_part(mut dst, ",\"order_mail\":", store.order_mail) }
+    punctuation(mut dst, ",\"mail\":[")
+    let first = true
+    for m in store.mail {
+        if m.flags.scheduled && m.id.starts_with("local-") { continue }
+        if !first { punctuation(mut dst, ",") }
+        first = false
+        header_snapshot(mut dst, m)
+    }
+    punctuation(mut dst, "]}")
+}
+
+priv fn cache_mailbox(s: App) -> str {
+    let dst = Snapshot {}
+    write_headers(mut dst, s.store)
+    if !allocate_snapshot(mut dst) { return "" }
+    write_headers(mut dst, s.store)
+    finish_snapshot(move dst)
+}

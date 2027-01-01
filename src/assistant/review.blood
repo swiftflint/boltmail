@@ -1,0 +1,182 @@
+namespace boltmail
+
+// The single live card is session-only. The receipt is just display text.
+// Clicking an old row, a role-played answer or an external proposal is never
+// equivalent to pressing a control on the current card.
+@derive(Copy, Eq)
+priv enum ChatOutcome { None, Ready, Rejected, Replaced, Expired, Failed, Editing, Queued, Approved, Done }
+
+priv struct ReviewField {
+    name: str, text: str, lines: Vec<TextLine> = []
+}
+
+priv struct ChatReview {
+    person: Option<PersonMatch> = .None,
+    account: str, mailbox: u64, zone: str, item: Proposal, mail: Option<Draft> = .None,
+    event: Option<Event> = .None, original: Option<EventHandle> = .None, calendar: str = "",
+    details: Vec<ReviewField> = [], width: i64 = 0, height: i64 = 0, column: i64 = 0
+}
+
+priv fn pending_review(c: Chat) -> Option<i64> {
+    if c.turns.is_empty() { return .None }
+    let last = c.turns[c.turns.len() - 1]
+    if last.outcome == .Ready && last.review is .Some(card) { return .Some(card.item.expires) }
+    .None
+}
+
+priv fn chat_receipt(mut t: ChatTurn, outcome: ChatOutcome, message: str) {
+    t.outcome = outcome
+    t.state_at = 0
+    t.answer = message.clone()
+    t.error = ""
+    t.pending = false
+    t.width = 0
+    t.review = .None
+    t.sources.clear()
+}
+
+priv fn withdraw_review(mut c: Chat, outcome: ChatOutcome, message: str) {
+    if pending_review(c).is_none() { return }
+    let last = c.turns.len() - 1
+    chat_receipt(mut c.turns[last], outcome, message)
+    c.revealed = -1
+}
+
+priv fn expire_review(mut s: App) -> bool {
+    if session_wait(s.chat) is .Some(until) && s.chat.task is .Some(task) &&
+        (s.seconds >= until || !current_session(s, task, if assistant_ready(s) { active_engine(s.ai) } else { .Rules })) {
+        forget_session(mut s.chat)
+        let last = s.chat.turns.len() - 1
+        chat_receipt(mut s.chat.turns[last], .Expired, "Request expired. Nothing changed.")
+        return true
+    }
+    let expires = pending_review(s.chat) ?? return false
+    if expires > s.seconds { return false }
+    withdraw_review(mut s.chat, .Expired, "Approval expired. Nothing changed.")
+    return true
+}
+
+priv fn plan_request(mut s: App, move lookup: Lookup) -> AnalysisRequest {
+    let i = s.chat.turns.len() - 1
+    let engine = s.chat.turns[i].engine
+    let question = quote(write_question(s.chat))
+    let request = quote(s.chat.turns[i].request)
+    let budget = if engine == .Automatic { 3300u64 } else { 6200u64 }
+    let data = "{\"requestedAction\":$request,\"question\":$question,\"asOf\":${quote(agent_time(s.now))}"
+    let extra = session_extras(s.chat, budget)
+    if extra.is_none() || data.len() + (extra ?? "").len() + 16 > budget {
+        return AnalysisRequest { id: "", engine, data: "", purpose: .PlanWrite, serial: s.chat.serial }
+    }
+    if extra is .Some(fields) { data.push(fields) }
+    data.push(",\"excerpts\":[")
+    for source in move lookup.hits {
+        let n = s.chat.turns[i].sources.len() + 1
+        if data.len() + source.input.len() + 48 > budget {
+            if source.score != 200 { continue }
+            // Never promote an older participant if the selected excerpt
+            // was too large for the model. Try just the header preview.
+            if find_mail(s.store.mail, source.id) is .Some(index) {
+                source = assistant_mail(s.store.mail[index], 200, 320)
+            }
+            if data.len() + source.input.len() + 48 > budget { break }
+        }
+        if n > 1 { data.push(",") }
+        data.push("{\"source\":\"$n\",\"item\":${source.input}}")
+        source.input = ""
+        s.chat.turns[i].sources.push(move source)
+    }
+    data.push("]}")
+    AnalysisRequest { id: "", engine, data: move data, purpose: .PlanWrite, serial: s.chat.serial }
+}
+
+priv fn plan_result(mut s: App, job: AnalysisRequest, result: Reply) -> bool needs { Platform } {
+    if !chat_busy(s.chat) || job.serial != s.chat.serial || job.purpose != .PlanWrite || !can_process(s) ||
+        job.engine != active_engine(s.ai) || s.chat.turns[s.chat.turns.len() - 1].engine != job.engine { return false }
+    let kind = s.chat.turns[s.chat.turns.len() - 1].request.clone()
+    if kind.is_empty() || job.data.is_empty() { return false }
+    if s.chat.task is .Some(task) && !current_session(s, task, job.engine) {
+        end_turn(mut s.chat, "This request expired or the account changed. Please ask again.", "")
+        return true
+    }
+    let plan: Option<WritePlan> = if result.status == 200 { write_response(job, result.data, kind) } else { .None }
+    if plan is .Some(item) {
+        if item.action == "clarify" {
+            let question = clean_line(item.body)
+            if s.chat.task is .Some(task) && redundant_prompt(task, question) {
+                if local_note(task) is .Some(note) { prepare_review_card(mut s, move note); return true }
+            }
+            let prompt = if question.len() <= 280 && question.ends_with("?") { question }
+                else { "Please specify one action and its details. Nothing has changed." }
+            wait_for(mut s.chat, .Details, prompt)
+        } else { prepare_review_card(mut s, item) }
+    } else {
+        let error = if result.status == 200 { "I couldn’t verify that preview. Nothing changed." }
+            else { assistant_failure(job.engine, result.status) }
+        end_turn(mut s.chat, "", error)
+    }
+    true
+}
+
+priv fn review_note(mut card: ChatReview, name: str, text: str) {
+    if !text.is_empty() { card.details.push(ReviewField { name: name.clone(), text: text.clone() }) }
+}
+
+priv fn review_time(t: i64) -> str { "${iso(day_of(t))} · ${clock_text(t)}" }
+
+priv fn review_source(s: App, plan: WritePlan) -> Option<u64> {
+    let n = std.num.parse_i64(plan.source) ?? return .None
+    if n < 1 || n > 10 || "$n" != plan.source || s.chat.turns.is_empty() { return .None }
+    let t = s.chat.turns[s.chat.turns.len() - 1]
+    let i = n.to_u64() - 1
+    if i >= t.sources.len() || !evidence_visible(s, t.sources[i]) { return .None }
+    // A reference to this open message cannot be silently changed to an
+    // older message or another participant in the conversation.
+    if !t.sources.is_empty() && t.sources[0].score == 200 && i != 0 { return .None }
+    .Some(i)
+}
+
+priv fn prepare_review_card(mut s: App, move plan: WritePlan) needs { Platform } {
+    if !chat_busy(s.chat) { return }
+    let i = s.chat.turns.len() - 1
+    if plan.action.is_empty() || plan.action != s.chat.turns[i].request || s.chat.turns[i].number != s.chat.serial { return }
+    let item = Proposal { number: s.chat.serial, kind: plan.action.clone(), expires: s.seconds + 600 }
+    let card = ChatReview { account: s.store.account.clone(), mailbox: s.accounts.serial, zone: s.zone.clone(), item }
+    let question = write_question(s.chat)
+    if std.mem.replace(mut s.chat.task, .None) is .Some(task) {
+        if !current_session(s, task, s.chat.turns[i].engine) || task.step != .Preparing || task.action != plan.action {
+            end_turn(mut s.chat, "This request changed. Please ask again.", "")
+            return
+        }
+        if !task.text.is_empty() && writing_mail(plan.action) { plan.body = task.text.clone() }
+        else if task.engine != .Rules && (plan.action is "send" | "draft" | "schedule_send") {
+            keep_note_details(mut plan, task)
+            if !task.brief.is_empty() && stated_subject("${task.original} saying ", task.original.len()) is .Some(title) {
+                plan.subject = move title
+            }
+        }
+        if task.person is .Some(person) {
+            if !directs_mail(plan.action) || !live_contact(s, person) || (plan.to != "selected" &&
+                (plan.to.contains("@") || plan.to.is_empty() || recipient_hint(question) != plan.to.lower())) {
+                end_turn(mut s.chat, "I couldn’t verify the selected recipient. Please check the address and try again.", "")
+                return
+            }
+            card.person = .Some(move person)
+        }
+    }
+    if writing_mail(plan.action) { preserve_wording(mut plan, question) }
+    if (plan.action is "send" | "draft" | "schedule_send") &&
+        (plan.subject.trim().ascii_lower_str() is "" | "no subject" | "(no subject)" | "untitled") &&
+        stated_subject(question, spoken_note(question.ascii_lower_str()).end).is_none() {
+        plan.subject = note_subject(plan.body)
+    }
+    let problem = if plan.action == "event" || plan.action == "reschedule" || plan.action == "rsvp" {
+        calendar_review(s, mut card, plan, question)
+    } else { mail_review(s, mut card, plan, question) }
+    if !problem.is_empty() { end_turn(mut s.chat, problem, ""); return }
+    end_turn(mut s.chat, "", "")
+    s.chat.turns[i].sources.clear()
+    s.chat.turns[i].review = .Some(move card)
+    s.chat.turns[i].outcome = .Ready
+    s.chat.revealed = -1
+    s.chat.follow = true
+}

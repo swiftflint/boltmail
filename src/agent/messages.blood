@@ -1,0 +1,145 @@
+namespace boltmail
+
+priv fn agent_visible(s: App, index: u64) -> bool {
+    index < s.store.mail.len() && index < s.insights.len() && s.insights[index].code.is_empty() &&
+        agent_allowed(s, s.store.mail[index], s.insights[index].group)
+}
+
+priv fn agent_text_status(s: App, m: Mail) -> str {
+    if !s.prefs.share_text { return "permission_required" }
+    if !m.opened { return "not_opened" }
+    if !m.loaded { return "not_cached" }
+    "cached"
+}
+
+priv fn shared_mail(s: App, m: Mail, group: Focus, read: bool) -> str {
+    let category = quote(focus_name(group))
+    let name = quote(bounded(m.sender, 120))
+    let subject = quote(bounded(m.subject, 300))
+    let folder = if m.flags.draft { "drafts" } else if m.flags.sent { "sent" } else if m.flags.inbox { "inbox" } else { "archive" }
+    let detail = ""
+    if s.prefs.share_folders && (m.flags.sent || m.flags.draft) {
+        detail.push(",\"to\":${quote(bounded(m.recipient, 250))}")
+        if m.flags.sent && read { detail.push(agent_receipt(s, m.id)) }
+    }
+    if read {
+        let labels: Vec<str> = []
+        for id in m.labels {
+            if labels.len() >= 64 { break }
+            if label_index(s.store.labels, id).is_some() { labels.push(id.clone()) }
+        }
+        let status = agent_text_status(s, m)
+        detail.push(",\"labels\":${std.json.encode(labels)},\"textStatus\":${quote(status)}")
+        if status == "cached" {
+            let content = quote(bounded(m.body, 8500))
+            detail.push(",\"text\":$content,\"truncated\":${m.body.len() > 8500}")
+        }
+    }
+    "{\"id\":${quote(m.id)},\"sender\":$name,\"domain\":${quote(sender_domain(m.address))},\"subject\":$subject,\"received\":${quote(agent_time(m.when))},\"folder\":\"$folder\",\"unread\":${m.flags.unread},\"starred\":${m.flags.starred},\"important\":${m.flags.important},\"category\":$category,\"categoryId\":${quote(agent_category(group))}$detail}"
+}
+
+priv fn agent_detail(s: App, m: Mail, info: Insight, name: str) -> ToolReply {
+    if !info.code.is_empty() || !agent_allowed(s, m, info.group) { return tool_error("Message unavailable.") }
+    if name == "mail_get" { return tool_ok(shared_mail(s, m, info.group, true)) }
+    let status = agent_text_status(s, m)
+    if status != "cached" { return tool_error(status) }
+    let items: Vec<str> = []
+    if name == "mail_attachments" {
+        for a in m.attachments {
+            if items.len() >= 64 { break }
+            if !a.cid.is_empty() || private_topic(a.name) { continue }
+            items.push("{\"name\":${quote(bounded(a.name, 240))},\"type\":${quote(bounded(a.mime, 100))},\"bytes\":${a.size}}")
+        }
+    } else {
+        let (summary, _) = notice_summary(m)
+        let author = "Boltmail"
+        if (try s.ai.lookup.get_str(m.id)) is .Ok(i) {
+            let note = s.ai.notes.items[i]
+            if note_fits(m, note) && can_enrich(m, s.prefs, info) {
+                summary = note.summary.clone()
+                author = note.author.clone()
+            }
+        }
+        if !summary.is_empty() {
+            items.push("{\"summary\":${quote(summary)},\"source\":${quote(author)}}")
+        }
+        for span in ranked_excerpts(m.body, m.spans) {
+            items.push("{\"excerpt\":${quote(m.body[span.start..span.end])}}")
+        }
+    }
+    agent_items(s, items)
+}
+
+priv fn agent_labels(s: App, name: str, args: std.json.Cursor) -> ToolReply {
+    let list: Vec<str> = []
+    let term = field(args, "query").lower().trim()
+    if name == "mail_categories" {
+        for group in [Focus.Priority, Focus.Reply, Focus.Personal, Focus.Orders, Focus.Updates, Focus.Lists] {
+            list.push("{\"id\":${quote(agent_category(group))},\"name\":${quote(focus_name(group))}}")
+        }
+    } else {
+        for item in s.store.labels {
+            if !text_match(item.name, term) || private_topic(item.name) { continue }
+            list.push("{\"id\":${quote(item.id)},\"name\":${quote(bounded(item.name, 200))}}")
+            if list.len() >= 100 { break }
+        }
+    }
+    agent_items(s, list)
+}
+
+priv fn stored_header(s: App, id: str, body: bool) -> Option<Mail> needs { Platform } {
+    let i = s.library.lookup.get_str(id) ?? return .None
+    let row = s.library.entries[i]
+    if row.removed || !agent_scope(row.flags, s.prefs.share_folders) || row.file == 0 { return .None }
+    let ref = expand_ref(s.library, i)
+    if body && s.prefs.share_text && row.opened && row.body != 0 {
+        let block = library_read(s.library, MAIL_BODIES + row.file.to_i32())
+        let raw = cached_payload(block, row.body.to_u64()) ?? return .None
+        let parsed = parse_gmail(std.json.Cursor.new(raw), s.offset, true) ?? return .None
+        if parsed.mail.id != id { return .None }
+        overlay_ref(mut parsed.mail, ref)
+        return .Some(move parsed.mail)
+    }
+    let header = library_read(s.library, MAIL_HEADERS + row.file.to_i32())
+    cached_header(header, ref)
+}
+
+// Reload targets from the protected cache before reviewing an old message.
+// Read-only details use a temporary value and never enter the visible reader.
+priv fn prepare_agent_target(mut s: App, id: str) -> bool needs { Platform } {
+    if find_mail(s.store.mail, id).is_some() { return true }
+    let m = stored_header(s, id, false) ?? return false
+    let info = mail_insight(s, m)
+    if !info.code.is_empty() || !agent_allowed(s, m, info.group) { return false }
+    reserve_headers(mut s, 1)
+    reserve_mail_slots(mut s, 1, [])
+    if s.store.mail.len() >= HEADER_LIMIT + s.queue.len() { return false }
+    s.store.mail.push(move m)
+    s.insights.push(move info)
+    count_and_filter(mut s)
+    true
+}
+
+priv fn agent_cached(mut s: App, name: str, args: std.json.Cursor) -> Option<ToolReply> needs { Platform } {
+    if name == "calendar_list" {
+        let (first, until) = agent_dates(s, args)?
+        record_access(mut s, name)
+        let cached = archived_events(s, first, until)
+        return .Some(calendar_for_agent(mut s, args, move cached))
+    }
+    let id = field(args, "id")
+    if id.is_empty() { return .None }
+    if name == "mail_get" || name == "mail_attachments" || name == "mail_highlights" {
+        if find_mail(s.store.mail, id) is .Some(i) {
+            if !agent_visible(s, i) || s.store.mail[i].loaded || !s.prefs.share_text || !s.store.mail[i].opened { return .None }
+        }
+        let m = stored_header(s, id, true) ?? return .None
+        record_access(mut s, name)
+        let info = mail_insight(s, m)
+        return .Some(agent_detail(s, m, info, name))
+    }
+    if name == "mail_thread" || name.starts_with("propose_") {
+        if !prepare_agent_target(mut s, id) { return .Some(tool_error("Message unavailable.")) }
+    }
+    .None
+}

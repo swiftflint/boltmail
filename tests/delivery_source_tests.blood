@@ -1,0 +1,172 @@
+namespace boltmail
+
+test "structured orders and parcel histories preserve cancelled, returned and rescheduled milestones" {
+    let m = parcel_mail("json", "shop.example", "2026-12-28", "An update", "")
+    let returned = r#"{"@type":"Order","orderNumber":"EXAMPLE123","orderStatus":"https://schema.org/OrderReturned"}"#
+    let order = extract_order(m, [returned], 0) ?? return assert_failed()
+    assert delivery_badge(order) == "Returned" && !pending_delivery(order)
+    let moved = r#"{"@type":"ParcelDelivery","trackingNumber":"EXAMPLE123","expectedArrivalUntil":"2027-01-03","deliveryStatus":[{"description":"Order dispatched"},{"description":"Delivery rescheduled"}]}"#
+    let parcel = extract_order(m, [moved], 0) ?? return assert_failed()
+    assert delivery_badge(parcel) == "Rescheduled" && day_of(parcel.start) == (date_key("2027-01-03") ?? 0)
+    assert delivery_timeline(parcel).labels == ["Ordered", "Packed", "Shipped", "Rescheduled", "Delivered"]
+    let closed = r#"{"@type":"ParcelDelivery","trackingNumber":"EXAMPLE123","deliveryStatus":{"description":"Shipment canceled"}}"#
+    let stop = extract_order(m, [closed], 0) ?? return assert_failed()
+    assert delivery_timeline(stop).labels == ["Ordered", "Cancelled"]
+}
+
+priv fn scan_order(day: i64) -> App {
+    let s = App { day, sample: false, page: .Deliveries, now: (day - 2) * DAY, period: .Day }
+    let m = flipkart_notice()
+    m.body.push("\nFedEx tracking number: EXAMPLE100004")
+    ingest_parcel(mut s, move m)
+    s.store.orders[0].live = true
+    s
+}
+
+test "a real carrier revision survives later scans, local replay and a final delivery email" {
+    let day = date_key("2026-12-31") ?? return assert_failed()
+    let s = scan_order(day)
+    let scan = r#"{"tracking_number":"EXAMPLE100004","tracking_status":{"status":"TRANSIT","substatus":{"code":"delivery_rescheduled"}},"eta":"2026-12-31"}"#
+    assert update_carrier(mut s.store.orders[0], scan, 0, s.now)
+    assert delivery_badge(s.store.orders[0]) == "Rescheduled"
+    assert update_carrier(mut s.store.orders[0], scan, 0, s.now + 12)
+    assert s.store.orders[0].rescheduled_at == s.now
+    let route = r#"{"tracking_number":"EXAMPLE100004","tracking_status":{"status":"TRANSIT","substatus":{"code":"out_for_delivery"}}}"#
+    assert update_carrier(mut s.store.orders[0], route, 0, s.now + 60)
+    s.store = std.json.decode<Store>(cache_mailbox(s))?
+    rebuild_orders(mut s)
+    rebuild_calendar(mut s)
+    let path = delivery_timeline(s.store.orders[0])
+    assert path.labels == ["Ordered", "Packed", "Shipped", "Rescheduled", "Out for delivery", "Delivered"]
+    assert path.current == 4 && s.shown.len() == 1 && s.shown[0].start == day * DAY
+    ingest_parcel(mut s, parcel_change("final", "2026-12-31", "Your order has been delivered."))
+    rebuild_orders(mut s)
+    rebuild_calendar(mut s)
+    let done = delivery_timeline(s.store.orders[0])
+    assert done.current == 4 && done.labels == ["Ordered", "Packed", "Shipped", "Rescheduled", "Delivered"]
+    assert s.shown.is_empty()
+}
+
+test "a carrier asking the customer to reschedule differs from a confirmed revision without an ETA" {
+    let day = date_key("2026-12-30") ?? return assert_failed()
+    for changed in [true, false] {
+        let s = scan_order(day)
+        let scan = r#"{"tracking_number":"EXAMPLE100004","tracking_status":{"status":"TRANSIT","substatus":{"code":"delivery_rescheduled"}}}"#
+        if !changed { scan = scan.replace("delivery_rescheduled", "reschedule_delivery") }
+        assert update_carrier(mut s.store.orders[0], scan, 0, s.now)
+        rebuild_orders(mut s)
+        rebuild_calendar(mut s)
+        let o = s.store.orders[0]
+        if changed { assert delivery_badge(o) == "Rescheduled" && o.rescheduled_at == s.now }
+        else { assert delivery_badge(o) == "Reschedule needed" && o.rescheduled_at == 0 }
+        assert pending_delivery(o) && o.start == 0 && s.shown.is_empty()
+    }
+}
+
+test "a carrier cancellation closes a parcel, while a generic failure is not a cancellation" {
+    let day = date_key("2026-12-30") ?? return assert_failed()
+    for cancel in [true, false] {
+        let s = scan_order(day)
+        let scan = r#"{"tracking_number":"EXAMPLE100004","tracking_status":{"status":"FAILURE","status_details":"Shipment was cancelled"}}"#
+        if !cancel { scan = scan.replace("Shipment was cancelled", "Address issue") }
+        assert update_carrier(mut s.store.orders[0], scan, 0, s.now)
+        rebuild_orders(mut s)
+        rebuild_calendar(mut s)
+        let o = s.store.orders[0]
+        if cancel {
+            assert delivery_badge(o) == "Cancelled" && !pending_delivery(o) && s.shown.is_empty()
+            assert !update_carrier(mut s.store.orders[0], scan, 0, s.now + 180)
+        } else { assert pending_delivery(o) && delivery_badge(o) == "Delivery issue" }
+    }
+}
+
+test "a live ETA change keeps its exact date across mark, restart and undo and ignores older scans" {
+    let day = date_key("2026-12-31") ?? return assert_failed()
+    let s = scan_order(day)
+    s.popup = .Order
+    let scan = r#"{"tracking_number":"EXAMPLE100004","tracking_status":{"status":"TRANSIT","status_date":"2026-12-28T12:00:00Z","status_details":"Departed hub"},"eta":"2026-12-31"}"#
+    assert update_carrier(mut s.store.orders[0], scan, 0, s.now)
+    assert delivery_badge(s.store.orders[0]) == "Rescheduled" && s.store.orders[0].start == day * DAY
+    order_action(mut s, .MarkDelivered)
+    s.store = std.json.decode<Store>(cache_mailbox(s))?
+    rebuild_orders(mut s)
+    assert delivery_badge(s.store.orders[0]) == "Delivered"
+    order_action(mut s, .MarkDelivered)
+    let old = scan.replace("2026-12-28", "2026-12-27").replace("2026-12-31", "2026-12-30")
+    assert !update_carrier(mut s.store.orders[0], old, 0, s.now + 180)
+    assert s.shown.len() == 1 && s.shown[0].start == day * DAY && delivery_badge(s.store.orders[0]) == "Rescheduled"
+}
+
+test "scans cannot carry forecasts across different waybills and a newer email can replace them" {
+    let day = date_key("2026-12-31") ?? return assert_failed()
+    let s = scan_order(day)
+    let scan = r#"{"tracking_number":"EXAMPLE100004","tracking_status":{"status":"TRANSIT","substatus":{"code":"delivery_rescheduled"}},"eta":"2026-12-31"}"#
+    assert update_carrier(mut s.store.orders[0], scan, 0, s.now)
+    let other = s.store.order_mail[0].clone()
+    other.tracking = "DIFFERENT0145"
+    carry_tracking(mut other, s.store.orders)
+    assert !other.live && other.rescheduled_at == 0 && other.start == (day - 1) * DAY
+    ingest_parcel(mut s, parcel_change("change", "2026-12-30", "Updated delivery date: January 2, 2027"))
+    rebuild_orders(mut s)
+    assert s.store.orders[0].start == (day + 2) * DAY && !s.store.orders[0].carrier_revision
+    assert delivery_badge(s.store.orders[0]) == "Rescheduled" && s.store.orders[0].live
+}
+
+test "an attempted drop and an unexpected delay do not close a shipment" {
+    for subcode in ["notice_left", "delivery_attempted", "delayed"] {
+        let day = date_key("2026-12-30") ?? return assert_failed()
+        let s = scan_order(day)
+        let scan = r#"{"tracking_number":"EXAMPLE100004","tracking_status":{"status":"TRANSIT","substatus":{"code":"SUBCODE"}}}"#
+        assert update_carrier(mut s.store.orders[0], scan.replace("SUBCODE", subcode), 0, s.now)
+        let o = s.store.orders[0]
+        let label = if subcode == "delayed" { "Delayed" } else { "Delivery attempted" }
+        assert delivery_badge(o) == label && pending_delivery(o) && o.rescheduled_at == 0
+    }
+}
+
+test "a shop cancellation keeps a dispatch known only to the same courier even after replay" {
+    let day = date_key("2026-12-30") ?? return assert_failed()
+    for dispatched in [true, false] {
+        let s = App { day, sample: false, page: .Deliveries, now: (day - 2) * DAY }
+        let receipt = parcel_mail("purchase", "shop.example", "2026-12-27", "Order confirmation #STORE1234",
+            "FedEx tracking number: EXAMPLE100004\nDelivery by Dec 30")
+        ingest_parcel(mut s, move receipt)
+        s.store.orders[0].live = true
+        let scan = r#"{"tracking_number":"EXAMPLE100004","tracking_status":{"status":"TRANSIT"}}"#
+        if !dispatched { scan = scan.replace("TRANSIT", "PRE_TRANSIT") }
+        assert update_carrier(mut s.store.orders[0], scan, 0, s.now)
+        assert s.store.orders[0].stage == (if dispatched { SHIPPED } else { ORDERED })
+        ingest_parcel(mut s, parcel_mail("change", "shop.example", "2026-12-29", "Order #STORE1234 update",
+            "Your order was rescheduled for Dec 31"))
+        ingest_parcel(mut s, parcel_mail("stop", "shop.example", "2026-12-30", "Order #STORE1234 cancelled", ""))
+        s.store = std.json.decode<Store>(cache_mailbox(s))?
+        rebuild_orders(mut s)
+        assert s.store.orders.len() == 1
+        let path = delivery_timeline(s.store.orders[0])
+        if dispatched { assert path.labels == ["Ordered", "Packed", "Shipped", "Rescheduled", "Cancelled"] }
+        else { assert path.labels == ["Ordered", "Rescheduled", "Cancelled"] }
+    }
+}
+
+test "routine scans do not contradict the current rescheduled step on the list" {
+    let s = scan_order(date_key("2026-12-31") ?? 0)
+    let scan = r#"{"tracking_number":"EXAMPLE100004","tracking_status":{"status":"TRANSIT","status_details":"Departed hub"},"eta":"2026-12-31"}"#
+    assert update_carrier(mut s.store.orders[0], scan, 0, s.now)
+    assert update_carrier(mut s.store.orders[0], scan, 0, s.now + 12)
+    let o = s.store.orders[0]
+    let path = delivery_timeline(o)
+    assert delivery_badge(o) == "Rescheduled" && path.labels[path.current] == delivery_badge(o)
+}
+
+test "a cancellation synced late cannot gain courier steps dated after it ended" {
+    let day = date_key("2026-12-30") ?? return assert_failed()
+    let s = App { day, sample: false, page: .Deliveries, now: day * DAY }
+    ingest_parcel(mut s, parcel_mail("purchase", "shop.example", "2026-12-27", "Order confirmation #STORE1234",
+        "FedEx tracking number: EXAMPLE100004\nDelivery by Dec 30"))
+    s.store.orders[0].live = true
+    let scan = r#"{"tracking_number":"EXAMPLE100004","tracking_status":{"status":"TRANSIT","substatus":{"code":"delivery_rescheduled"}},"eta":"2026-12-31"}"#
+    assert update_carrier(mut s.store.orders[0], scan, 0, s.now)
+    ingest_parcel(mut s, parcel_mail("stop", "shop.example", "2026-12-28", "Order #STORE1234 cancelled", ""))
+    rebuild_orders(mut s)
+    assert delivery_timeline(s.store.orders[0]).labels == ["Ordered", "Cancelled"]
+}

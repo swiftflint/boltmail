@@ -1,0 +1,67 @@
+namespace ruido
+
+priv fn twice(mut state: Vec<f64>, x: Stereo, rate: f64) -> Stereo {
+    state[0] += 1.0 / rate
+    scale(x, 2.0)
+}
+
+priv fn probe(key: str, mode: Mode) -> Effect {
+    define_effect(CustomEffect { key: key.clone(), state: [0.0], process: twice }, mode, 1.0, 0.0)
+}
+
+test "sends tap before and after each insert, and equivalent sends share a bus" {
+    let sends = std.SlotMap.new<Send>()
+    let fx: Vec<Effect> = [probe("a", .Send), probe("twice", .Insert), probe("b", .Send), probe("a", .Send)]
+    let stages = chain(fx, mut sends, 48000.0)
+    let block = Vec.filled(BLOCK, Stereo { left: 0.1 })
+    let levels: Vec<f64> = Vec.filled(BLOCK, 0.5)
+    route(mut stages, mut block, mut sends, 48000.0, panner(0.0), levels)
+    assert sends.len() == 2 && block[0].left == 0.2
+    assert (sends.values_view()[0].input[0].left - 0.15).abs() < 0.000001
+    assert sends.values_view()[1].input[0].left == 0.1
+    mix_sends(mut sends, mut block, 48000.0)
+    assert (block[0].left - 0.7).abs() < 0.000001
+}
+
+test "reverb starts after predelay with normalized decorrelated channels" {
+    let seed: u32 = 7
+    let r = Reverb { decay: 0.1, predelay: 0.005 }
+    let ir = impulse_channel(r, 48000.0, mut seed)
+    let energy = 0.0
+    for i in 0..ir.len() {
+        if i < 240 { assert ir[i] == 0.0 }
+        energy += ir[i].to_f64() * ir[i].to_f64()
+    }
+    assert (energy - 1.0).abs() < 0.000001
+    let bus = convolution(r, 48000.0)
+    let input = Vec.filled(BLOCK, Stereo {})
+    let out = Vec.filled(BLOCK, Stereo {})
+    input[0] = Stereo { left: 1.0, right: 1.0 }
+    convolve(mut bus, input, mut out)
+    assert (out[240].left - ir[240].to_f64()).abs() < 0.00001
+    assert (out[240].left - out[240].right).abs() > 0.00001
+}
+
+test "ping-pong echo alternates channels and an idle send expires" {
+    let sends = std.SlotMap.new<Send>()
+    let fx = echo(Echo { time: 0.01, feedback: 0.5 })
+    let key = acquire(mut sends, fx, 8000.0)
+    assert sends.contains(key)
+    let out = Vec.filled(BLOCK, Stereo {})
+    let buses = sends.values_mut()
+    buses[0].input[0] = Stereo { left: 1.0, right: 1.0 }
+    mix_sends(mut sends, mut out, 8000.0)
+    assert out[79].left == 0.0 && out[80].left > 0.1 && out[80].right == 0.0
+    assert (out[160].right - out[80].left * 0.5).abs() < 0.000001
+    for _ in 0..24 { mix_sends(mut sends, mut out, 8000.0) }
+    assert sends.is_empty()
+}
+
+test "disabled sends allocate nothing and excluded layers do not extend the tail" {
+    let sends = std.SlotMap.new<Send>()
+    let effects: Vec<Effect> = [echo(Echo { mix: 0.0 }), reverb(Reverb { mix: 0.0 })]
+    assert chain(effects, mut sends, 48000.0).is_empty() && sends.is_empty()
+    let cue = Cue { layers: [tone(440.0, Options { minimum: .Strong, effects: [hall()] })], effects: move effects }
+    let theme = Theme { name: "dry", room: 0.0 }
+    assert tails_for(cue, theme, .Normal).tail == 0.0
+}

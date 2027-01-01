@@ -1,0 +1,890 @@
+namespace boltmail
+
+priv fn transport_kind(task: Task) -> i32 {
+    match task {
+        .Discover => 12, .Callback => 5, .Exchange | .Refresh => 1, .Batch => 2, .Carrier => 3,
+        .Unsubscribe => 4, _ => 0
+    }
+}
+
+priv fn google_api(task: Task) -> bool { transport_kind(task) == 0 || task == .Batch }
+
+// Fastmail and Google exchange tokens over HTTPS, outside the mail adapter.
+priv fn provider_transport(client: Client, token_form: bool) -> bool {
+    if token_form { return client.provider is "imap" | "microsoft" }
+    external_client(client)
+}
+
+priv fn job_title(task: Task) -> str {
+    match task {
+        .Callback | .Exchange | .Profile => "Signing in…", .Refresh => "Connecting…",
+        .Events | .Calendars => "Syncing calendar…", .SaveDraft => "Saving draft…",
+        .CleanupList => "Checking messages…", .CleanupDelete => "Deleting messages…",
+        .MarkRead => "Marking as read…", .Send => "Sending…", .SaveEvent | .DeleteEvent | .Respond => "Updating calendar…",
+        .Attachment => "Downloading…", .DraftPart => "Opening draft attachments…", .Message => "Loading message…", .Thread => "Loading conversation…",
+        .Carrier => "Tracking delivery…", .Unsubscribe => "Unsubscribing…", _ => "Syncing mail…"
+    }
+}
+
+priv fn rewrite_body_id(raw: str, old_id: str, new_id: str) -> str {
+    let needle = "\"id\":${quote(old_id)}"
+    let replacement = "\"id\":${quote(new_id)}"
+    if !raw.contains(needle) { return "" }
+    let updated = raw.replace(needle, replacement)
+    if field(std.json.Cursor.new(updated), "id") != new_id { return "" }
+    move updated
+}
+
+priv fn rekey_mail(mut s: App, old_id: str, new_id: str) needs { Platform } {
+    if old_id.is_empty() || new_id.is_empty() || old_id == new_id || !valid_id(new_id) { return }
+    let resident = find_mail(s.store.mail, old_id)
+    if resident is .Some(i) { s.store.mail[i].id = new_id.clone() }
+    if (try s.library.lookup.get_str(old_id)) is .Ok(at) && !s.library.entries[at].removed {
+        if !s.library.lookup.contains(new_id) {
+            let entry = expand_ref(s.library, at)
+            if entry.file == 0 {
+                entry.id = new_id.clone()
+                forget_ref(mut s.library, old_id)
+                insert_ref(mut s.library, move entry)
+                s.library.book.count = s.library.entries.len()
+                s.library.sorted = false
+            } else {
+                let header: Option<Mail> = if resident is .Some(i) {
+                    .Some(s.store.mail[i].clone())
+                } else {
+                    let hblock = library_read(s.library, MAIL_HEADERS + entry.file.to_i32())
+                    if cached_header(hblock, entry.clone()) is .Some(m) {
+                        m.id = new_id.clone()
+                        .Some(move m)
+                    } else { .None }
+                }
+                let body_data = ""
+                if entry.body > 0 {
+                    let bblock = library_read(s.library, MAIL_BODIES + entry.file.to_i32())
+                    if cached_payload(bblock, entry.body) is .Some(raw) {
+                        let rewritten = rewrite_body_id(raw.to_owned(), old_id, new_id)
+                        if rewritten.len() + 10 <= MAIL_SLOT_LIMIT { body_data = move rewritten }
+                    }
+                }
+                if header is .Some(m) {
+                    let chunk = MailBlock {}
+                    if pack_mail(mut chunk, m, FOCUS[entry.group], body_data) && !chunk.refs.is_empty() {
+                        chunk.refs[0].when = entry.when
+                        chunk.refs[0].flags = entry.flags
+                        chunk.refs[0].opened = entry.opened
+                        chunk.refs[0].model = entry.model
+                        chunk.refs[0].publication = entry.publication
+                        chunk.refs[0].billing = entry.billing
+                        chunk.refs[0].reviewed = entry.reviewed
+                        chunk.refs[0].campaign = entry.campaign.clone()
+                        chunk.refs[0].labels = entry.labels.clone()
+                        chunk.refs[0].order = entry.order.clone()
+                        chunk.refs[0].draft = entry.draft.clone()
+                        if publish_block(mut s.library, move chunk) {
+                            forget_ref(mut s.library, old_id)
+                            s.library.book.count = s.library.entries.len()
+                            s.library.sorted = false
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if s.undo_id == old_id { s.undo_id = new_id.clone() }
+    for p in mut s.picks.undo {
+        for id in mut p.ids { if id == old_id { id = new_id.clone() } }
+    }
+    for j in mut s.sync.pending {
+        if j.task == .CleanupDelete { continue }
+        if j.task != .Bulk && j.task != .MarkRead && j.id == old_id {
+            j.id = new_id.clone()
+            j.request.url = j.request.url.replace(old_id, new_id)
+        }
+        let touched = false
+        for id in mut j.ids {
+            if id == old_id { id = new_id.clone(); touched = true }
+        }
+        if touched && j.task == .Bulk {
+            j.request = batch_labels(LabelPatch { ids: j.ids.clone(), add: j.id.clone(), remove: j.aux.clone() })
+        }
+        if touched && j.task == .MarkRead {
+            j.request = batch_labels(LabelPatch { ids: j.ids.clone(), add: "", remove: "UNREAD" })
+        }
+    }
+    note_change(mut s)
+}
+
+priv fn rollback(mut s: App, job: Job) {
+    let i = find_mail(s.store.mail, job.id) ?? return
+    if s.store.mail[i].flags == job.after {
+        s.store.mail[i].flags = job.before
+        if job.before.spam != job.after.spam { s.prefs.lessons.retain { v => v.id != job.id }; reset_categories(mut s) }
+    }
+    if job.task == .Label {
+        if external_client(s.sync.client) && (!job.ids.is_empty() || !job.aux.is_empty()) {
+            s.store.mail[i].labels = job.ids.clone()
+        } else if !job.aux.is_empty() {
+            if job.removing_label {
+                if !s.store.mail[i].labels.contains(job.aux) { s.store.mail[i].labels.push(job.aux.clone()) }
+            } else { s.store.mail[i].labels.retain { v => v != job.aux } }
+        }
+    }
+    rebuild_mail(mut s)
+    note_change(mut s)
+}
+
+priv fn subscription_result(mut s: App, job: Job, success: bool) {
+    let remaining: u64 = 0
+    let errors: u64 = 0
+    let done: u64 = 0
+    for list in mut s.lists {
+        if list.sender == job.id && list.list == job.aux && list.endpoint == job.request.url {
+            list.completed = success
+            list.pending = false
+            list.error = !success
+            list.selected = false
+        }
+        if list.pending { remaining += 1 }
+        if list.error { errors += 1 }
+        if list.completed { done += 1 }
+    }
+    if remaining == 0 {
+        if errors > 0 { notice(mut s, "$done accepted · $errors need review") }
+        else if done == 1 { notice(mut s, "Unsubscribe request accepted") }
+        else if done > 0 { notice(mut s, "Unsubscribe requests accepted") }
+    }
+}
+
+priv fn reject_job(mut s: App, job: Job, status: i32) {
+    if s.sync.detached && finish_before_switch(job) { s.sync.write_failed = true }
+    if job.intent is .Part(_) && !part_owner(s, job) { return }
+    if job.task == .ThreadBody { missing_sibling(mut s, job); return }
+    if job.agent_write && (job.task is .SaveDraft | .SaveEvent) {
+        notice(mut s, if job.task == .SaveDraft { "Couldn’t confirm the agent’s draft" } else { "Couldn’t confirm the agent’s event" })
+        return
+    }
+    if job.chat_turn != 0 {
+        chat_job_result(mut s.chat, job, false, "")
+        if job.task == .SaveEvent { notice(mut s, "Check Calendar before creating the event again"); return }
+    }
+    if job.task == .MoveEvent { reject_shift(mut s, job, status); return }
+    if job.task == .FilePreview { failed_preview(mut s, job); return }
+    if job.task == .InlineImage { missing_image(mut s, job); return }
+    if job.task == .DraftPart { draft_part_failed(mut s, job); return }
+    if job.task is .CleanupList | .CleanupDelete { cleanup_failed(mut s, job, status); return }
+    if job.task == .Folder && job.id == "draft-ids" {
+        if !s.sync.draft_intent.is_empty() { notice(mut s, request_error(status)) }
+        s.sync.draft_intent = ""
+        return
+    }
+    if job.task == .Watch { push_failed(mut s, status, true); return }
+    if job.automatic_spam {
+        if s.toast_end <= s.seconds { notice(mut s, "Gmail didn’t confirm the move to Spam") }
+        return
+    }
+    if job.task == .MarkRead { read_result(mut s, job, false); return }
+    if job.task == .Bulk { reject_many(mut s, job) }
+    if job.task == .Modify || job.task == .Label { rollback(mut s, job) }
+    if job.task == .Send {
+        s.sound_event = CUE_ERROR
+        chat_outbox_result(mut s.chat, job.id, "on_hold")
+        notice(mut s, "Send on hold. Check Sent, then review Scheduled.")
+        return
+    }
+    if job.task == .Unsubscribe { subscription_result(mut s, job, false); return }
+    if job.task == .Carrier {
+        if !job.background { notice(mut s, "Tracking unavailable. Try the carrier’s website.") }
+        return
+    }
+    if job.task == .DeleteLabel { s.saving = false; dismiss(mut s); notice(mut s, write_error(status)); return }
+    if job.task == .SaveDraft || job.task == .SaveEvent || job.task == .SaveLabel {
+        s.saving = false
+        s.error = write_error(status)
+        return
+    }
+    if job.task == .History && status == 404 { reset_history(mut s); return }
+    if job.task == .Metadata && job.bodies && (status == -3 || status == 413) {
+        // A large MIME tree must not stall the history cursor or lose a row.
+        let next = job.clone()
+        next.bodies = false
+        next.request = message_get(next.aux, false)
+        enqueue(mut s, move next)
+        return
+    }
+    if job.task == .Batch && (status == 400 || status == 404 || status == 413 || status == -3 && job.bodies) {
+        fallback_metadata(mut s, job, job.ids)
+        if job.id == "history" { history_finished(mut s) }
+        return
+    }
+    page_failure(mut s, job)
+    if job.task == .Metadata && status == 404 {
+        drop_row(mut s, job.aux)
+        if job.id == "history" { history_finished(mut s) }
+        return
+    }
+    if (job.task is .Batch | .Metadata) && job.id == "history" { history_failed(mut s) }
+    if archive_job(job) { skip_archive_job(mut s, job); return }
+    if job.task == .Events { s.sync.cal_events.clear() }
+    if job.task == .Calendars { s.sync.cal_next.clear() }
+    if job.task == .Thread && s.conversation.id != job.id { return }
+    fail_section(mut s, job)
+    if job.task == .Message && status == 404 { drop_row(mut s, job.id) }
+    let text = if job.task is .Bulk | .Modify | .Label | .DeleteEvent { write_error(status) } else { request_error(status) }
+    if !job.background || job.task == .Calendars { notice(mut s, text) }
+}
+
+priv fn abandon_work(mut s: App, status: i32) {
+    let jobs = std.mem.replace(mut s.sync.pending, [])
+    // Undo tentative changes in reverse order when credentials expire.
+    let count = jobs.len()
+    while count > 0 {
+        count -= 1
+        let j = jobs[count]
+        if j.chat_turn != 0 || (j.task is .Bulk | .MarkRead | .CleanupList | .CleanupDelete | .Modify | .Label | .SaveLabel | .DeleteLabel | .SaveDraft | .SaveEvent | .MoveEvent | .Unsubscribe | .Send) { reject_job(mut s, j, status) }
+    }
+    s.sync.background.clear()
+    // Reconnect can discard a queued pagination token. Re-read only that
+    // incomplete range after verification, preserving committed progress.
+    if s.sync.archive.loading {
+        s.sync.archive.staged.clear()
+        s.sync.archive.next = s.seconds
+    }
+    s.media.awaiting = false
+    if s.files.waiting { preview_result(mut s.files, ImageSize { requested: true, width: -1 }) }
+    s.pager.load = PageLoad {}
+    s.sync.delta.clear()
+    s.sync.draft_intent = ""
+    s.sync.history_id = ""
+    s.sync.history_next = ""
+    s.sync.history_work = 0
+    s.sync.cal_events.clear()
+    s.sync.cal_next.clear()
+    s.busy = ""
+    s.saving = false
+}
+
+priv fn auth_failure(mut s: App, status: i32) needs { Network, Platform } {
+    if s.sync.detached {
+        // Global photo, push and sign-in workers now belong to another
+        // mailbox. Only unwind this owner's tentative edits.
+        if account_writing(s) { s.sync.write_failed = true }
+        abandon_work(mut s, status)
+        s.sync.token = ""
+        s.sync.verified = false
+        s.sync.paused = true
+        s.seed.reconnect = status == 401 || status == 400
+        return
+    }
+    if s.sync.validating && s.sync.reauthorizing {
+        end_login(mut s, if s.accounts.adding.active { "Couldn’t add this account. Try signing in again." }
+            else { "Google access wasn’t updated. Mail will keep syncing." })
+        return
+    }
+    let interactive = s.sync.validating
+    cancel_push(mut s)
+    cancel_photos(mut s)
+    abandon_work(mut s, status)
+    s.sync.token = ""
+    s.sync.verified = false
+    s.sync.validating = false
+    s.sync.login = .None
+    if importing(s) {
+        s.sync.paused = true
+        s.sync.next_sync = 0
+        if !interactive && !s.sync.refresh.is_empty() && (status == -1 || status == 429 || status == 408 || status >= 500) {
+            let profile = Job { task: .Profile, request: Request { url: "$GMAIL/profile" }, id: "resume", background: s.seed.background }
+            import_retry(mut s, profile, status)
+            return
+        }
+        s.seed.reconnect = status == 401 || status == 400
+        import_issue(mut s, if s.seed.reconnect { "Sign in again to continue syncing." } else { request_error(status) })
+        return
+    }
+    if !s.sample && !interactive && (status < 0 || status == 408 || status == 429 || status >= 500) {
+        // A sleeping network adapter can lose the very first refresh.
+        // Recover quickly without a retry storm during a longer outage.
+        let waits = [2i64, 5i64, 10i64, 20i64, 30i64, 60i64]
+        s.sync.retries = std.num.min(waits.len(), s.sync.retries + 1)
+        let wait = if status == 429 { 120i64 } else { waits[s.sync.retries - 1] }
+        s.sync.next_sync = std.num.max(s.seconds + wait, s.library.book.budget.limited_until)
+        s.sync.paused = true
+        notice(mut s, "Offline. Boltmail will reconnect automatically.")
+    } else {
+        let reason = if status == 400 || status == 401 { "Sign in again to continue syncing." } else { request_error(status) }
+        end_login(mut s, reason)
+    }
+}
+
+priv fn write_result(mut s: App, job: Job, root: std.json.Cursor) needs { Platform } {
+    let sent = job.task == .Send
+    let id = if sent { field(root, "id") } else { field(sub(root, "message"), "id") }
+    let drafts: Vec<Label> = []
+    if sent {
+        chat_outbox_result(mut s.chat, job.id, if valid_id(id) { "sent" } else { "on_hold" })
+        agent_outbox_done(mut s, job.id, if valid_id(id) { "sent" } else { "on_hold" }, id)
+        if !valid_id(id) {
+            s.sound_event = CUE_ERROR
+            if s.sync.detached { s.sync.write_failed = true }
+            notice(mut s, "Check Sent before retrying. No message ID was returned.")
+            return
+        }
+        s.sound_event = CUE_SENT
+        let saved = true
+        if queue_index(s.queue, job.id) is .Some(i) {
+            register_sent(mut s, i, id)
+            let item = s.queue.remove(i) ?? return
+            publish_sent(mut s, item, id, field(root, "threadId"))
+            saved = store_queue(s)
+            if saved { let _ = retire_parts(mut s, false) }
+        } else { drop_row(mut s, job.id) }
+        if !saved { notice(mut s, "Sent. Couldn’t update the outbox.") }
+        else if thread_mode(s) && s.conversation.flow.arrival == id {
+            if s.undo_send == job.id { s.undo_send = ""; s.toast_end = 0 }
+        } else { notice(mut s, "Message sent") }
+    } else {
+        if !job.id.is_empty() { drop_row(mut s, job.id) }
+        let draft_id = field(root, "id")
+        if valid_id(id) && valid_id(draft_id) { drafts.push(Label { id: id.clone(), name: draft_id }) }
+        if !job.agent_write {
+            let tab = s.tab
+            agent_editor_done(mut s, tab, "draft_saved", "")
+            finish_compose(mut s)
+        }
+        notice(mut s, if job.agent_write && drafts.is_empty() { "Checking the agent’s draft…" } else { "Saved to Drafts" })
+    }
+    if valid_id(id) {
+        let request = message_get(id, false)
+        let next = Job { task: .Metadata, request, aux: id, drafts, background: true }
+        s.sync.background.insert(0, move next) ?? return
+    } else { request_folder(mut s) }
+    note_change(mut s)
+}
+
+priv fn successful_job(mut s: App, job: Job, data: str) needs { Platform, Network, std.sys.Fs } {
+    if seed_job(job) { import_response(mut s, job, data); return }
+    if offline_job(job) { store_offline(mut s, job, data); return }
+    let root = std.json.Cursor.new(data)
+    match job.task {
+        .Discover => {},
+        .Callback => sign_in_exchange(mut s, data),
+        .Exchange | .Refresh => {
+            let imap = s.sync.imap
+            let grants = s.photos.scopes
+            let rotated = job.task == .Refresh && !field(root, "refresh_token").is_empty()
+            let requested: Option<str> = if job.task == .Exchange { .Some(job.aux.clone()) } else { .None }
+            if !accept_token(mut s, root, requested) {
+                if job.task == .Exchange && s.sync.candidate.is_some() {
+                    end_login(mut s, "Allow ${provider_name(login_client(s))} mail access and sign in again.")
+                } else { auth_failure(mut s, 401) }
+                return
+            }
+            if job.task == .Refresh && !s.sync.detached && !s.sample && grants != s.photos.scopes {
+                apply_contact_grant(mut s)
+                refresh_photos(mut s)
+            }
+            if job.task == .Refresh && !s.sync.detached && !s.sample && !s.sync.session_only && !s.sync.storage.is_empty() &&
+                (rotated || imap != s.sync.imap || grants != s.photos.scopes) && !remember_account(mut s) {
+                notice(mut s, "Couldn’t save the updated login")
+            }
+        },
+        .Profile => {
+            let owner = if grant_profile(job) || job.id == "identity" { login_client(s) } else { s.sync.client.clone() }
+            if owner.provider == "fastmail" {
+                let address = if job.id is "identity" | "add-identity" | "reconnect-identity" { field(root, "email") }
+                    else { field(root, "emailAddress") }
+                if !address.eq_ignore_ascii_case(owner.id) { auth_failure(mut s, 401); return }
+            }
+            if s.sync.detached {
+                let email = field(root, "emailAddress")
+                if email.is_empty() || !email.eq_ignore_ascii_case(s.bound) { auth_failure(mut s, 401); return }
+                s.sync.verified = true
+                s.sync.retries = 0
+            } else if job.id == "add-identity" { verify_added_identity(mut s, root) }
+            else if job.id == "reconnect-identity" { verify_reconnect(mut s, root) }
+            else if job.id == "connect" && s.accounts.adding.active { verify_added_profile(mut s, root, data) }
+            else if job.id == "identity" { verify_returning_account(mut s, root) }
+            else { accept_profile(mut s, root, job.id) }
+        },
+        .Watch => watched(mut s, root),
+        .Labels => ingest_labels(mut s, root),
+        .LabelInfo => ingest_tone(mut s, job.id, root),
+        .SaveLabel | .DeleteLabel => finish_label(mut s, job, root),
+        .History => ingest_history(mut s, root),
+        .Folder => ingest_listing(mut s, job, root),
+        .Batch => {
+            ingest_batch(mut s, job, data)
+            if job.bodies { retain_arrivals(mut s, job, data) }
+        },
+        .Message | .Metadata => {
+            ingest_message(mut s, job, root)
+            if job.bodies || job.task == .Message { retain_arrivals(mut s, job, data) }
+        },
+        .Thread => ingest_thread(mut s, job, root),
+        .ThreadBody => receive_sibling(mut s, job, root),
+        .Bulk => {
+            let moved = sub(root, "moved")
+            while (moved.next_elem() ?? .None) is .Some(pair) {
+                rekey_mail(mut s, field(pair, "from"), field(pair, "to"))
+            }
+            note_change(mut s)
+        },
+        .MarkRead => read_result_data(mut s, job, true, data),
+        .Modify | .Label => {
+            let moved_id = field(root, "id")
+            let target_id = job.id.clone()
+            if !moved_id.is_empty() && moved_id != job.id && valid_id(moved_id) {
+                rekey_mail(mut s, job.id, moved_id)
+                target_id = moved_id
+            }
+            if !bulk_write_pending(s.sync, target_id) && !fetching(s.sync, .Modify, target_id) && !fetching(s.sync, .Label, target_id) {
+                if find_mail(s.store.mail, target_id) is .Some(i) {
+                    if (try sub(root, "labelIds").decode<Vec<str>>()) is .Ok(labels) {
+                        let flags = gmail_flags(labels)
+                        if job.automatic_spam {
+                            if !flags.spam || flags.inbox { return }
+                            spam_moved(mut s, job)
+                        }
+                        if mark_read_pending(s.sync, target_id) && !s.store.mail[i].flags.unread && flags.unread {
+                            flags.unread = false
+                            labels.retain { v => v != "UNREAD" }
+                        }
+                        s.store.mail[i].flags = flags
+                        s.store.mail[i].labels = move labels
+                        rebuild_mail(mut s)
+                        note_change(mut s)
+                    }
+                }
+            }
+        },
+        .CleanupList => cleanup_page(mut s, job, data),
+        .CleanupDelete => deleted_chunk(mut s, job),
+        .SaveDraft | .Send => write_result(mut s, job, root),
+        .Attachment => notice(mut s, "Saved attachment"),
+        .DraftPart => receive_draft_part(mut s, job, root),
+        .InlineImage => receive_image(mut s, job, root),
+        .FilePreview => receive_preview(mut s, job, root),
+        .Calendars => ingest_calendars(mut s, root),
+        .Events => ingest_events(mut s, job, root),
+        .Invite => ingest_invitation(mut s, job, root),
+        .InviteFile => ingest_invite_file(mut s, job, root),
+        .EventProbe => receive_probe(mut s, job, root),
+        .ImportEvent | .ReviseEvent | .RemoveCopy => private_event_result(mut s, job, root),
+        .MeetCheck => meet_result(mut s, job, root),
+        .MoveEvent => shift_saved(mut s, job, root),
+        .SaveEvent | .DeleteEvent | .Respond => {
+            calendar_write_result(mut s, job, root)
+            if s.error.is_empty() { s.sound_event = CUE_SUCCESS }
+        },
+        .Carrier => {
+            if order_index(s.store.orders, job.id) is .Some(i) {
+                if !s.store.orders[i].live || s.store.orders[i].tracking != job.aux || !pending_delivery(s.store.orders[i]) { return }
+                let offset = s.offset
+                let now = s.now
+                if update_carrier(mut s.store.orders[i], data, offset, now) {
+                    refresh_calendar_view(mut s)
+                    note_change(mut s)
+                    if !job.background { notice(mut s, "Tracking updated") }
+                } else if !job.background { notice(mut s, "No new tracking details") }
+            }
+        },
+        .Unsubscribe => subscription_result(mut s, job, true)
+    }
+}
+
+priv fn apply_bulk_partial(mut s: App, job: Job, data: str) -> Set<str> needs { Platform } {
+    let confirmed: Set<str> = []
+    if data.is_empty() { return move confirmed }
+    let root = std.json.Cursor.new(data)
+    let moved = sub(root, "moved")
+    let remap: Map<str, str> = []
+    while (moved.next_elem() ?? .None) is .Some(pair) {
+        let from = field(pair, "from")
+        let to = field(pair, "to")
+        if !from.is_empty() && !to.is_empty() && valid_id(to) {
+            rekey_mail(mut s, from, to)
+            remap.insert(from, to)
+        }
+    }
+    if (try sub(root, "confirmed").decode<Vec<str>>()) is .Ok(list) {
+        for id in list {
+            if job.ids.contains(id) {
+                confirmed.insert(id.clone())
+                if remap.get_cloned(id) is .Some(dst) { confirmed.insert(move dst) }
+            }
+        }
+    }
+    move confirmed
+}
+
+priv fn finish_request(mut s: App, move job: Job, reply: Reply) needs { Platform, Network, std.sys.Fs } {
+    s.busy = ""
+    if job.task == .Discover { found_servers(mut s, job, reply); return }
+    if page_job(job) && job.generation != s.sync.mailbox { return }
+    if !s.prefs.auto_orders && receipt_scan(job) { return }
+    if !s.prefs.auto_events && invitation_scan(job) { return }
+    let mail_job = job.task == .Batch || job.request.url.starts_with(GMAIL) || job.request.url.starts_with(UPLOAD)
+    let calendar = job.request.url.starts_with(CALENDAR)
+    let status = if mail_job || calendar { gmail_status(reply.status, reply.data) } else { reply.status }
+    if status == 429 && job.task == .Refresh { delay_import(mut s, throttle_delay(job, reply.retry_after)) }
+    if status == 429 && (mail_job || calendar) {
+        let wait = throttle_delay(job, reply.retry_after)
+        if calendar { s.sync.calendar_limit = s.seconds + wait }
+        else { delay_import(mut s, wait) }
+        if !seed_job(job) && !offline_job(job) && !s.sync.detached && !(job.task is .Profile | .History) &&
+            (job.request.method == "GET" || job.task == .Batch) && !finish_before_switch(job) {
+            job.throttles += 1
+            if job.background { s.sync.background.insert(0, move job) ?? return }
+            else { s.sync.pending.insert(0, move job) ?? return }
+            return
+        }
+    } else if (mail_job || job.task == .Refresh) && status >= 500 {
+        delay_import(mut s, reply.retry_after)
+    }
+    if status >= 200 && status < 300 {
+        // A 2xx may carry no usable representation or a stale item. Never
+        // apply a different item's state or claim a confirmed change for it.
+        if job.chat_turn != 0 {
+            let id = field(std.json.Cursor.new(reply.data), "id")
+            let adapted = external_client(s.sync.client) && (job.task is .Label | .Modify)
+            if !valid_document(reply.data) || (if adapted { !confirmed_provider_change(job, reply.data) }
+                else { !job.id.is_empty() && id != job.id }) {
+                let accepted = adapted && valid_document(reply.data) &&
+                    (sub(std.json.Cursor.new(reply.data), "unverified").decode<Vec<str>>() ?? []).contains(job.id)
+                if accepted {
+                    chat_job_result(mut s.chat, job, false, reply.data)
+                    s.sync.next_sync = s.seconds
+                    return
+                }
+                reject_job(mut s, job, -1)
+                if job.task is .SaveEvent | .MoveEvent | .Respond { request_events(mut s) }
+                return
+            }
+            chat_job_result(mut s.chat, job, true, reply.data)
+        }
+        if job.task == .Send && !valid_document(reply.data) { reject_job(mut s, job, -1); return }
+        successful_job(mut s, job, reply.data)
+        return
+    }
+    let problem = client_failure(s, job, status, reply.data)
+    if !problem.is_empty() {
+        let missing = job.task == .Exchange && login_client(s).secret.is_empty()
+        if s.sample && s.sync.candidate.is_none() { s.sync.candidate = .Some(s.sync.client.clone()) }
+        end_login(mut s, problem)
+        if missing && s.popup == .GoogleClient { focus_field(mut s.oauth.entry, 0, false) }
+        return
+    }
+    if status == 401 && job.task == .Profile && s.sync.grant.is_some() {
+        auth_failure(mut s, status)
+        return
+    }
+    if status == 401 && google_api(job.task) && !job.retry && !s.sync.refresh.is_empty() {
+        if job.task == .MarkRead && !reply.data.is_empty() && read_scope_matches(s, s.reading) &&
+            s.reading.total != 0 && job.page == s.reading.index && job.id == s.bound && job.aux == s.sync.bucket {
+            let applied = apply_confirmed_read(mut s, job.ids, reply.data)
+            if !applied.is_empty() {
+                s.reading.done += applied.len()
+                let remaining: Vec<str> = []
+                for id in job.ids { if !applied.contains(id) { remaining.push(id.clone()) } }
+                if remaining.is_empty() {
+                    s.reading.index += 1
+                    if s.reading.index == s.reading.chunks.len() { finish_read_plan(mut s, true) }
+                    else { queue_read_chunk(mut s) }
+                    return
+                }
+                let patch = LabelPatch { ids: remaining.clone(), add: "", remove: "UNREAD" }
+                job.request = batch_labels(patch)
+                job.ids = move remaining
+            }
+        }
+        if job.task == .Bulk && !reply.data.is_empty() {
+            let confirmed = apply_bulk_partial(mut s, job, reply.data)
+            if !confirmed.is_empty() {
+                let remaining: Vec<str> = []
+                for id in job.ids { if !confirmed.contains(id) { remaining.push(id.clone()) } }
+                if remaining.is_empty() { note_change(mut s); return }
+                job.request = batch_labels(LabelPatch { ids: remaining.clone(), add: job.id.clone(), remove: job.aux.clone() })
+                job.ids = move remaining
+            }
+        }
+        job.retry = true
+        s.sync.token = ""
+        s.sync.pending.insert(0, move job) ?? return
+        return
+    }
+    if job.task == .Watch { push_failed(mut s, status, true); return }
+    if job.task == .Profile && job.id == "rebuild" && status != 401 {
+        notice(mut s, "Couldn’t reach the mailbox. Your index is unchanged.")
+        return
+    }
+    if (job.task is .Callback | .Refresh | .Exchange | .Profile) || (status == 401 && google_api(job.task)) {
+        if job.task == .MarkRead {
+            if s.sync.detached { s.sync.write_failed = true }
+            read_result_data(mut s, job, false, reply.data)
+        } else if job.task == .Bulk && !reply.data.is_empty() {
+            if s.sync.detached { s.sync.write_failed = true }
+            let confirmed = apply_bulk_partial(mut s, job, reply.data)
+            reject_many_partial(mut s, job, confirmed)
+        } else if !(job.task is .Callback | .Refresh | .Exchange | .Profile) { reject_job(mut s, job, status) }
+        auth_failure(mut s, status)
+        return
+    }
+    if seed_job(job) { import_failure(mut s, job, status); return }
+    if offline_job(job) { offline_failure(mut s, job, status); return }
+    if job.task == .History && status != 404 || (job.task is .Batch | .Metadata) && job.id == "history" ||
+        status == 429 && mail_job { slow_history(mut s, status) }
+    if job.task == .MarkRead {
+        if s.sync.detached { s.sync.write_failed = true }
+        read_result_data(mut s, job, false, reply.data)
+        return
+    }
+    if job.task == .Bulk && !reply.data.is_empty() {
+        if s.sync.detached { s.sync.write_failed = true }
+        let confirmed = apply_bulk_partial(mut s, job, reply.data)
+        reject_many_partial(mut s, job, confirmed)
+        if !job.background { notice(mut s, write_error(status)) }
+        return
+    }
+    reject_job(mut s, job, status)
+}
+
+priv fn grant_profile(job: Job) -> bool {
+    job.task == .Profile && (job.id == "connect" || job.id == "add-identity" || job.id == "reconnect-identity")
+}
+
+priv fn send_request(s: App, job: Job) -> bool needs { Network } {
+    if s.demo_only { return false }
+    if s.sample && !(job.task is .Exchange | .Refresh | .Profile) { return false }
+    if !s.sync.verified && !(job.task is .Exchange | .Refresh | .Profile) { return false }
+    if job.task == .CleanupDelete && !cleanup_write_matches(s, job) { return false }
+    let request = job.request
+    if job.task == .MarkRead && (job.id != s.bound || job.aux != s.sync.bucket || !read_scope_matches(s, s.reading)) { return false }
+    if request.streaming && !(job.task is .SaveDraft | .Send) { return false }
+    let kind = if request.streaming { 6i32 } else { transport_kind(job.task) }
+    let candidate = job.task == .Exchange || grant_profile(job) || job.task == .Profile && job.id == "identity"
+    let owner = if candidate { login_client(s) } else { s.sync.client.clone() }
+    let token_form = job.task is .Exchange | .Refresh
+    if (google_api(job.task) || token_form) && provider_transport(owner, token_form) {
+        let access = if token_form { if owner.provider == "imap" { request.body.clone() } else { "" } }
+            else if grant_profile(job) && s.sync.grant is .Some(grant) { grant.token.clone() } else { s.sync.token.clone() }
+        let auth = provider_auth(owner, access, s.bound)
+        if job.task == .Attachment {
+            return !job.aux.is_empty() && Network.submit(14, "GET", request.url, job.aux, auth, "") == 1
+        }
+        if job.task == .Batch {
+            if job.ids.is_empty() || job.ids.len() > HEADER_BATCH { return false }
+            let batch = gmail_batch_prefix(job.ids, batch_body_count(s, job), false)
+            return Network.submit(12, batch.method, batch.url, batch.body, auth, "") == 1
+        }
+        return Network.submit(if request.streaming { 13 } else { 12 }, request.method, request.url, request.body, auth, request.etag) == 1
+    }
+    if job.task == .Attachment {
+        if s.sync.token.is_empty() || job.aux.is_empty() { return false }
+        return Network.submit(7, "GET", request.url, job.aux, s.sync.token, "") == 1
+    }
+    if job.task == .Carrier {
+        if s.sync.shippo.is_empty() { return false }
+        return Network.submit(kind, request.method, request.url, request.body, s.sync.shippo, "") == 1
+    }
+    if google_api(job.task) {
+        if grant_profile(job) && s.sync.grant is .Some(grant) {
+            return Network.submit(kind, request.method, request.url, request.body, grant.token, "") == 1
+        }
+        if s.sync.token.is_empty() { return false }
+        if job.task == .Batch {
+            if job.ids.is_empty() || job.ids.len() > HEADER_BATCH { return false }
+            let batch = gmail_batch_prefix(job.ids, batch_body_count(s, job), thread_index_job(job))
+            return Network.submit(kind, batch.method, batch.url, batch.body, s.sync.token, "") == 1
+        }
+        return Network.submit(kind, request.method, request.url, request.body, s.sync.token, request.etag) == 1
+    }
+    Network.submit(kind, request.method, request.url, request.body, "", "") == 1
+}
+
+priv fn next_request(mut s: App) -> Option<Job> {
+    if s.sync.detached || s.accounts.target.is_some() {
+        // A recently opened account may still be verifying its identity.
+        // Never skip that check to drain an edit made against cached mail.
+        if s.sync.detached && !s.sync.verified {
+            if account_writing(s) && !s.sync.paused {
+                for i in 0..s.sync.pending.len() {
+                    if s.sync.pending[i].task == .Profile { let profile = s.sync.pending.remove(i) ?? return .None; return .Some(move profile) }
+                }
+                return .Some(Job { task: .Profile, request: Request { url: "$GMAIL/profile" }, id: "resume" })
+            }
+            return .None
+        }
+        for i in 0..s.sync.pending.len() {
+            if finish_before_switch(s.sync.pending[i]) { let job = s.sync.pending.remove(i) ?? return .None; return .Some(move job) }
+        }
+        for i in 0..s.sync.background.len() {
+            if finish_before_switch(s.sync.background[i]) { let job = s.sync.background.remove(i) ?? return .None; return .Some(move job) }
+        }
+        return .None
+    }
+    s.sync.request_wake = 0
+    while !s.sync.pending.is_empty() || !s.sync.background.is_empty() {
+        let wake = 0i64
+        let job = if ready_request(s, s.sync.pending, mut wake) is .Some(at) { s.sync.pending.remove(at) ?? return .None }
+            else if ready_request(s, s.sync.background, mut wake) is .Some(at) { s.sync.background.remove(at) ?? return .None }
+            else { s.sync.request_wake = wake; return .None }
+        if job.task == .ThreadBody && nearby_body(s, job).is_none() { continue }
+        if job.task == .DraftPart && !current_draft_part(s, job) { continue }
+        if job.task == .CleanupList && !cleanup_listing(s, job) { continue }
+        if job.task == .CleanupDelete && !cleanup_write_matches(s, job) { cleanup_aborted(mut s, job); continue }
+        if job.task == .CleanupDelete && job.folder == .Drafts && !external_client(s.sync.client) && s.seconds > job.day + 5 {
+            queue_deletion(mut s)
+            continue
+        }
+        if offline_job(job) && !offline_enabled(s) { continue }
+        if job.automatic_spam && !still_spam(s, job) { continue }
+        if seed_job(job) {
+            let due = import_due(s, job)
+            if due > s.seconds {
+                s.seed.held = .Some(move job)
+                s.seed.wake = due
+                continue
+            }
+        }
+        return .Some(move job)
+    }
+    .None
+}
+
+priv fn pick_request(mut s: App) -> Option<Job> needs { Platform } {
+    if s.sync.paused || s.sync.active.is_some() || s.sync.cancelled || s.demo_only { return .None }
+    if !s.sync.verified && s.accounts.target.is_some() { return .None }
+    // A refresh may have started on the inactive worker just before this
+    // account opened. Local reads remain available until its token arrives.
+    if s.accounts.background.active == .Refresh && s.accounts.background.owner == s.bound { return .None }
+    // Foreground reads, writes, account changes and the first inbox page
+    // never wait behind a later history or indexing batch.
+    if !s.sync.detached && s.accounts.target.is_none() && s.sync.pending.is_empty() &&
+        !s.sync.background.is_empty() && background_index_batch(s.sync.background[0], s.seed.background) &&
+        !index_ready(mut s.index_budget) { return .None }
+    let job = next_request(mut s) ?? (if s.sync.detached || s.accounts.target.is_some() { return .None } else { offline_request(mut s) ?? return .None })
+    if job.request.streaming && s.files.busy {
+        s.sync.pending.insert(0, move job) ?? return .None
+        return .None
+    }
+    if grant_profile(job) && s.sync.grant.is_some() { return .Some(move job) }
+    if google_api(job.task) && (s.sync.token.is_empty() || s.seconds >= s.sync.expires - 20) {
+        if !usable_client(s.sync.client) && !s.sync.refresh.is_empty() {
+            s.sync.paused = true
+            s.sync.pending.insert(0, move job) ?? return .None
+            return .None
+        }
+        let request = refresh_access(s.sync.client, s.sync.refresh)
+        s.sync.pending.insert(0, move job) ?? return .None
+        return .Some(Job { task: .Refresh, request, background: s.seed.background })
+    }
+    .Some(move job)
+}
+
+// Report whether a native redraw is needed. A cursor check with nothing
+// new should only wake the network worker, never flash a status or repaint.
+priv fn network_step(mut s: App) -> bool needs { Network, Platform, std.sys.Fs } {
+    s.sync.continue_cache = false
+    if s.demo_only { return false }
+    let redraw = false
+    // A cached read is independent of the status of the HTTPS worker and
+    // remains available while offline, including behind a queued read receipt.
+    if local_mail(s) {
+        let i: u64 = 0
+        while i < s.sync.pending.len() {
+            if !(s.sync.pending[i].task is .Message | .ThreadBody) { i += 1; continue }
+            let job = s.sync.pending.remove(i) ?? break
+            if job.task == .ThreadBody && nearby_body(s, job).is_none() { continue }
+            if read_local_body(mut s, job) { redraw = true }
+            else if job.task == .ThreadBody && s.sync.paused { missing_sibling(mut s, job); redraw = true }
+            else { s.sync.pending.insert(i, move job) ?? break; i += 1 }
+        }
+    }
+    if s.sync.active.is_some() || s.sync.cancelled {
+        let keep_partial = if s.sync.active is .Some(job) { job.task == .MarkRead || job.task == .Bulk } else { false }
+        let reply = collect_reply_for(keep_partial) ?? return redraw
+        let large = reply.data.len() >= 131072
+        let active = std.mem.replace(mut s.sync.active, .None)
+        if s.sync.cancelled {
+            s.sync.cancelled = false
+            s.busy = ""
+            s.sync.validating = false
+            stop_watch(mut s)
+            redraw = true
+        }
+        else if active is .Some(job) {
+            let count = s.store.mail.len()
+            let errors = s.sync.clock.failures
+            redraw = job.task != .History && !offline_job(job) || !s.busy.is_empty() || reply.status != 200
+            finish_request(mut s, move job, reply)
+            if count != s.store.mail.len() || errors != s.sync.clock.failures { redraw = true }
+        }
+        // Keep small, frequently reused allocations warm. Large MIME and
+        // calendar responses can otherwise pin pages until the app exits.
+        if large { let _ = std.mem.trim_heap() }
+    }
+    // Do not drain pages of cached MIME in one frame during a repair.
+    let budget = Platform.millis() + 4
+    while !s.sync.paused && !s.sync.waiting_login && s.sync.active.is_none() {
+        let job = pick_request(mut s) ?? break
+        if job.task == .FilePreview && !current_file(s, job) { continue }
+        if job.task == .InlineImage && !current_image(s, job) { continue }
+        if job.background && read_local_body(mut s, job) {
+            redraw = true
+            if Platform.millis() >= budget {
+                s.sync.continue_cache = true
+                break
+            }
+            continue
+        }
+        if job.task == .Refresh && s.sync.refresh.is_empty() { auth_failure(mut s, 401); return true }
+        if (job.task is .ImportEvent | .ReviseEvent | .RemoveCopy) && !valid_calendar_copy(s, job) { continue }
+        if send_request(s, job) {
+            spend_mail(mut s, job)
+            s.busy = if job.background || job.task == .ThreadBody { "" } else if job.task == .Profile && job.id == "rebuild" { "Checking Gmail…" } else { job_title(job.task) }
+            if !s.busy.is_empty() { redraw = true }
+            s.sync.active = .Some(move job)
+            break
+        }
+        finish_request(mut s, move job, Reply { status: -1, data: "" })
+        redraw = true
+    }
+    redraw
+}
+
+priv fn refresh_account(mut s: App, manual: bool) {
+    if s.sample {
+        if manual { notice(mut s, "Sample account · Offline") }
+        return
+    }
+    if s.sync.clock.blocked_until > s.seconds {
+        s.sync.next_sync = s.sync.clock.blocked_until
+        if manual { notice(mut s, "Sync will retry in ${s.sync.next_sync - s.seconds} seconds") }
+        return
+    }
+    next_history(mut s)
+    if s.sync.validating { return }
+    if s.seed.background && !manual && s.seed.held is .Some(held) {
+        if held.task == .Profile { return }
+    }
+    if s.sync.paused || !s.sync.verified || s.store.history.is_empty() && !s.seed.background {
+        if fetching(s.sync, .Profile, "resume") { return }
+        s.sync.paused = false
+        let job = Job { task: .Profile, request: Request { url: "$GMAIL/profile" }, id: "resume" }
+        s.sync.pending.insert(0, move job) ?? return
+        return
+    }
+    if manual || s.sync.check_inbox {
+        s.sync.check_inbox = false
+        check_latest(mut s)
+    }
+    refresh_photos(mut s)
+    request_history(mut s, "")
+    if manual {
+        request_folder(mut s)
+        request_calendars(mut s)
+        get_labels(mut s)
+        if s.page == .Calendar { scan_calendar_mail(mut s) }
+        if s.page == .Deliveries { supplemental_mail(mut s, true); check_carriers(mut s) }
+        if s.page == .Lists { supplemental_mail(mut s, false) }
+    }
+}

@@ -1,0 +1,267 @@
+namespace boltmail
+
+priv const FASTMAIL_IMAP: str = "imap.fastmail.com:993"
+priv const FASTMAIL_SMTP: str = "smtp.fastmail.com:465"
+
+priv fn provider_page(page: SetupPage) -> bool { page is .Accounts | .Microsoft | .Fastmail | .Mailbox | .Services }
+
+priv fn open_provider(mut s: App, page: SetupPage, client: Client) {
+    if s.demo_only || s.bound == "locked" || s.sync.validating || s.sync.waiting_login || s.accounts.target.is_some() { return }
+    let incoming = if page == .Fastmail { FASTMAIL_IMAP.clone() } else { client.incoming.clone() }
+    let outgoing = if page == .Fastmail { FASTMAIL_SMTP.clone() } else { client.outgoing.clone() }
+    let id = client.id.clone()
+    if page == .Microsoft && id.is_empty() {
+        for item in s.accounts.book.items {
+            if item.login.client.provider == "microsoft" { id = item.login.client.id.clone(); break }
+        }
+    }
+    s.oauth = GoogleSetup { page, prior_contacts: s.photos.ask_contacts,
+        saved_smtp_host: client.outgoing.clone(), saved_smtp_user: client.smtp_user.clone(), saved_smtp_secret: client.smtp_secret.clone(),
+        entry: Form { fields: [
+            "", id, incoming, outgoing, client.username.clone(), client.smtp_user.clone(), client.caldav.clone(), client.carddav.clone()
+        ] } }
+    focus_field(mut s.oauth.entry, 1, true)
+    s.popup = .GoogleClient
+    s.error = ""
+    s.welcome_focus = .None
+}
+
+priv fn server_field(s: str) -> bool {
+    if s.len() > 259 || !s.is_ascii() { return false }
+    let parts = s.split(":")
+    if parts.is_empty() || parts.len() > 2 || parts[0].is_empty() || parts[0].len() > 253 { return false }
+    if parts.len() == 2 {
+        let n = std.num.parse_u64(parts[1]) ?? return false
+        if n == 0 || n > 65535 { return false }
+    }
+    for label in parts[0].split(".") {
+        if label.is_empty() || label.len() > 63 || label.starts_with("-") || label.ends_with("-") { return false }
+        for c in label.chars() { if c != 45 && !std.text.is_ascii_alnum(c.to_u8()) { return false } }
+    }
+    true
+}
+
+priv fn server_default(email: str, outgoing: bool) -> str {
+    let domain = email.rsplit_once("@") ?? return ""
+    if !server_field(domain.after) { return "" }
+    if outgoing { "smtp.${domain.after}:465" } else { "imap.${domain.after}:993" }
+}
+
+priv fn dav_collection(url: str) -> bool {
+    if url.is_empty() { return true }
+    if !url.starts_with("https://") || url.len() > 1024 || !safe_header(url) || url.contains("@") ||
+        url.contains("?") || url.contains("#") || url.contains("\\") || url.contains(" ") { return false }
+    let end = url.find_from("/", 8) ?? return false
+    server_field(url[8..end])
+}
+
+priv fn fastmail_login(fields: Vec<str>) -> Option<Client> {
+    if fields.len() != 8 { return .None }
+    let email = fields[1].trim()
+    let password = fields[0]
+    if !email_address(email) || password.len() > 1024 || !safe_header(password) { return .None }
+    .Some(Client { id: email, provider: if password.is_empty() { "fastmail" } else { "imap" }, personal: true,
+        incoming: FASTMAIL_IMAP.clone(), outgoing: FASTMAIL_SMTP.clone(), secret: password.clone() })
+}
+
+priv fn server_login(fields: Vec<str>) -> Option<Client> {
+    if fields.len() != 8 { return .None }
+    let email = fields[1].trim()
+    let incoming = if fields[2].is_empty() { server_default(email, false) } else { fields[2].trim() }
+    let outgoing = if fields[3].is_empty() { server_default(email, true) } else { fields[3].trim() }
+    if !email_address(email) || fields[0].is_empty() || !server_field(incoming) || !server_field(outgoing) { return .None }
+    for field in fields { if field.len() > 1024 || !safe_header(field) { return .None } }
+    let caldav = fields[6].trim()
+    let carddav = fields[7].trim()
+    if !dav_collection(caldav) || !dav_collection(carddav) { return .None }
+    if !caldav.is_empty() && !caldav.ends_with("/") { caldav.push("/") }
+    if !carddav.is_empty() && !carddav.ends_with("/") { carddav.push("/") }
+    .Some(Client { id: email, provider: "imap", personal: true, incoming, outgoing,
+        username: fields[4].trim(), smtp_user: fields[5].trim(), secret: fields[0].clone(), caldav, carddav })
+}
+
+priv fn provider_input(mut s: App, input: Input, insert: str) -> Action needs { Window } {
+    if input.key == 27 { return .ClientBack }
+    if s.oauth.page == .Accounts { return .None }
+    if input.key == 13 && input.delta == 0 { return if s.oauth.page == .Services { .ClientDetails } else { .ClientSubmit } }
+    if s.oauth.entry.focus == 0 && input.mods & CTRL != 0 && (input.key == 99 || input.key == 120) { return .None }
+    if insert.len() > 1024 || !safe_header(insert) { return .None }
+    if edit_key(mut s.oauth.entry, input, insert, false) {
+        s.oauth.entry.edits.clear()
+        s.oauth.entry.step = 0
+        s.oauth.entry.memory = 0
+        s.error = ""
+        s.oauth.reveal_until = 0
+    }
+    .None
+}
+
+priv fn provider_tab(mut s: App, mut f: Frame, reverse: bool) {
+    let reveal = !s.oauth.entry.fields[0].is_empty()
+    let order: Vec<Action> = match s.oauth.page {
+        .Fastmail => if reveal {
+            [.Field(1), .Field(0), .ClientReveal, .ClientSubmit, .ClientHelp, .ClientCancel]
+        } else { [.Field(1), .Field(0), .ClientSubmit, .ClientHelp, .ClientCancel] },
+        .Mailbox => if reveal {
+            [.Field(1), .Field(0), .ClientReveal, .Field(2), .Field(3), .FindServers, .ClientDetails, .ClientSubmit, .ClientHelp, .ClientCancel]
+        } else {
+            [.Field(1), .Field(0), .Field(2), .Field(3), .FindServers, .ClientDetails, .ClientSubmit, .ClientHelp, .ClientCancel]
+        },
+        .Services => if reveal {
+            [.Field(4), .Field(5), .Field(0), .ClientReveal, .Field(6), .Field(7), .ClientDetails, .ClientHelp, .ClientCancel]
+        } else {
+            [.Field(4), .Field(5), .Field(0), .Field(6), .Field(7), .ClientDetails, .ClientHelp, .ClientCancel]
+        },
+        .Microsoft => [.Field(1), .ClientSubmit, .ClientHelp, .ClientCancel],
+        _ => [.ChooseMailbox(0), .ChooseMailbox(1), .ChooseMailbox(2), .ChooseMailbox(3), .ClientCancel]
+    }
+    let current = if f.control == .None { Action.Field(s.oauth.entry.focus) } else { f.control }
+    let index = order.len() - 1
+    for i in 0..order.len() { if order[i] == current { index = i; break } }
+    let next = if reverse { (index + order.len() - 1) % order.len() } else { (index + 1) % order.len() }
+    s.oauth.reveal_until = 0
+    if order[next] is .Field(field) { f.control = .None; focus_field(mut s.oauth.entry, field, true) }
+    else { f.control = order[next]; f.control_at = f.motion.clock.now }
+}
+
+priv fn choose_mail(mut s: App, which: u64) needs { Platform, Window, Network } {
+    if s.demo_only || s.sync.validating || s.sync.waiting_login || s.accounts.target.is_some() { return }
+    dismiss(mut s)
+    if !s.sample && (s.sync.session_only || s.sync.storage.is_empty() || s.sync.refresh.is_empty()) {
+        notice(mut s, "Reconnect this account and unlock your keyring first")
+        return
+    }
+    if which == 0 {
+        if s.sample {
+            if client_ready(s) { begin_login(mut s) } else { open_client_setup(mut s) }
+        } else if !external_client(s.sync.client) { add_google_account(mut s, false) }
+        else {
+            for item in s.accounts.book.items {
+                if !external_client(item.login.client) && usable_client(item.login.client) {
+                    let saved = item.login.client.clone()
+                    s.sync.candidate = .Some(move saved)
+                    add_google_account(mut s, false)
+                    return
+                }
+            }
+            add_google_account(mut s, true)
+        }
+        return
+    }
+    if !s.sample {
+        s.accounts.adding = AddingAccount { active: true, paused: s.sync.paused }
+        s.sync.reauthorizing = true
+    }
+    open_provider(mut s, if which == 1 { .Microsoft } else if which == 2 { .Fastmail } else { .Mailbox }, Client {})
+}
+
+priv fn provider_action(mut s: App, a: Action) needs { Platform, Window, Network } {
+    let page = s.oauth.page
+    match a {
+        .FindServers => find_servers(mut s),
+        .ChooseMailbox(i) => choose_mail(mut s, i),
+        .ClientCancel | .Dismiss | .CloseTab | .CancelLogin => cancel_login(mut s),
+        .ClientHelp => {
+            if page == .Fastmail {
+                let _ = Window.link("https://www.fastmail.com/settings/security/devicekeys")
+                return
+            }
+            if page == .Microsoft {
+                let _ = Window.link("https://learn.microsoft.com/entra/identity-platform/quickstart-register-app")
+            } else { open_site(mut s, "custom-mail") }
+        },
+        .ClientDetails | .ClientBack => {
+            s.oauth.reveal_until = 0
+            if page == .Services || a == .ClientDetails && page == .Mailbox {
+                // Both forms use the protected field. Only one password can be
+                // visible and no secret is ever restored to a visible editor.
+                let current = std.mem.replace(mut s.oauth.entry.fields[0], "")
+                s.oauth.entry.fields[0] = std.mem.replace(mut s.oauth.alternate_password, move current)
+                s.oauth.entry.edits.clear()
+            }
+            if page == .Services { s.oauth.page = .Mailbox; focus_field(mut s.oauth.entry, 1, false) }
+            else if a == .ClientDetails && page == .Mailbox { s.oauth.page = .Services; focus_field(mut s.oauth.entry, 4, false) }
+            else if s.accounts.adding.active && page != .Accounts {
+                cancel_login(mut s)
+                open_provider(mut s, .Accounts, Client {})
+            } else { cancel_login(mut s) }
+        },
+        .ClientReveal => s.oauth.reveal_until = if s.oauth.reveal_until > s.seconds { 0i64 } else { s.seconds + 15 },
+        .ClientSubmit => {
+            if s.oauth.entry.fields.len() != 8 || !(page is .Microsoft | .Fastmail | .Mailbox) { return }
+            let client = if page == .Microsoft {
+                let id = s.oauth.entry.fields[1].trim()
+                if !ms_client_id(id) { s.error = "Enter the application ID from Microsoft Entra."; return }
+                Client { id, personal: true, provider: "microsoft" }
+            } else if page == .Fastmail {
+                if !email_address(s.oauth.entry.fields[1].trim()) {
+                    s.error = "Enter your Fastmail email address."
+                    focus_field(mut s.oauth.entry, 1, true)
+                    return
+                }
+                if !FASTMAIL_BROWSER && s.oauth.entry.fields[0].trim().is_empty() {
+                    s.error = "Enter a Fastmail app password."
+                    focus_field(mut s.oauth.entry, 0, true)
+                    return
+                }
+                fastmail_login(s.oauth.entry.fields) ?? { s.error = "Check your Fastmail app password."; return }
+            } else { server_login(s.oauth.entry.fields) ?? {
+                s.error = if !dav_collection(s.oauth.entry.fields[6]) || !dav_collection(s.oauth.entry.fields[7]) {
+                    "Check the HTTPS collection URLs in Advanced."
+                } else { "Check the email, password and server addresses." }
+                return
+            } }
+            if (s.sync.active.is_some() || s.sync.cancelled) && !s.sync.reauthorizing && s.sample && s.accounts.key.is_empty() {
+                s.error = "Wait for the current request to finish."
+                return
+            }
+            if page == .Mailbox {
+                if s.oauth.alternate_password.len() > 1024 || !safe_header(s.oauth.alternate_password) { s.error = "Check your SMTP password."; return }
+                let smtp_secret = std.mem.replace(mut s.oauth.alternate_password, "")
+                if smtp_secret.is_empty() && !s.oauth.saved_smtp_secret.is_empty() &&
+                    client.outgoing == s.oauth.saved_smtp_host && client.smtp_user == s.oauth.saved_smtp_user {
+                    smtp_secret = std.mem.replace(mut s.oauth.saved_smtp_secret, "")
+                } else {
+                    s.oauth.saved_smtp_secret = ""
+                }
+                client.smtp_secret = move smtp_secret
+            }
+            s.sync.candidate = .Some(move client)
+            dismiss(mut s)
+            s.popup = .Connect
+            begin_login(mut s)
+        },
+        _ => {}
+    }
+}
+
+// No password, local part or access token is sent in a settings lookup.
+priv fn find_servers(mut s: App) needs { Network } {
+    if s.oauth.page != .Mailbox || s.oauth.entry.fields.len() != 8 { return }
+    let email = s.oauth.entry.fields[1].trim()
+    if !email_address(email) { s.error = "Enter your email address first."; return }
+    if s.sync.active.is_some() || s.sync.cancelled { s.error = "Please wait for the current request to finish."; return }
+    let domain = email.rsplit_once("@") ?? return
+    let req = Request { url: "mailbox:servers" }
+    if Network.submit(12, "GET", req.url, "", provider_auth(Client { id: domain.after.clone(), provider: "imap" }, "", ""), "") == 0 {
+        s.error = "Couldn’t start a lookup. Check the server names manually."
+        return
+    }
+    s.sync.active = .Some(Job { task: .Discover, id: email, request: req, ids: [s.oauth.entry.fields[2].clone(), s.oauth.entry.fields[3].clone()] })
+}
+
+priv fn found_servers(mut s: App, job: Job, reply: Reply) {
+    if s.popup != .GoogleClient || s.oauth.page != .Mailbox || s.oauth.entry.fields.len() != 8 ||
+        s.oauth.entry.fields[1].trim() != job.id || job.ids.len() != 2 || s.oauth.entry.fields[2] != job.ids[0] || s.oauth.entry.fields[3] != job.ids[1] { return }
+    let root = std.json.Cursor.new(reply.data)
+    let incoming = field(root, "incoming")
+    let outgoing = field(root, "outgoing")
+    if reply.status != 200 || !server_field(incoming) || !server_field(outgoing) {
+        s.error = "No published settings found. Check both hosts manually."
+        return
+    }
+    s.oauth.entry.fields[2] = move incoming
+    s.oauth.entry.fields[3] = move outgoing
+    focus_field(mut s.oauth.entry, 0, false)
+    s.error = ""
+}

@@ -1,0 +1,423 @@
+namespace boltmail
+
+priv fn fastmail_fixture() -> Client {
+    Client { id: "reader@example.org", provider: "fastmail", personal: true,
+        incoming: "imap.fastmail.com:993", outgoing: "smtp.fastmail.com:465" }
+}
+
+test "Fastmail exchanges and refreshes with its public metadata client ID" {
+    let client = fastmail_fixture()
+    assert usable_client(client)
+    let login = Login { state: "state", verifier: "proof", challenge: "challenge", redirect: "http://127.0.0.1:4567/fastmail" }
+    let client_id = encode(FASTMAIL_CLIENT)
+    let link = authorize_url(client, login)
+    assert link.starts_with("https://api.fastmail.com/oauth/authorize?") && link.contains("client_id=$client_id")
+    assert link.contains(encode("urn:ietf:params:oauth:scope:mail offline_access")) && link.contains("code_challenge_method=S256")
+    let auth = exchange(client, login, "test&code")
+    assert auth.url == "https://api.fastmail.com/oauth/refresh" && auth.form
+    assert auth.body.contains("code=test%26code") && auth.body.contains("code_verifier=proof")
+    assert auth.body.contains(encode(login.redirect))
+    let renewal = refresh_access(client, "first&token")
+    assert renewal.url == auth.url && renewal.form && renewal.body.contains("refresh_token=first%26token")
+    for request in [auth, renewal] {
+        assert request.body.contains("client_id=$client_id") && !request.body.contains("client_secret") && !request.body.contains("reader")
+    }
+}
+
+test "Fastmail callback checks the provider-specific path, issuer and state" {
+    let issuer = encode("https://api.fastmail.com")
+    let suffix = "?code=a%26b&state=state&iss=$issuer"
+    assert oauth_callback_code("/fastmail$suffix", "state", true) == .Some("a&b")
+    assert oauth_callback_code("/$suffix", "state", true).is_none()
+    assert oauth_callback_code("/fastmail$suffix", "another", true).is_none()
+    assert oauth_callback_code("/fastmail?code=a&state=state&iss=https%3A%2F%2Fexample.org", "state", true).is_none()
+    assert callback_code("/fastmail$suffix", "state").is_none()
+}
+
+test "Fastmail refresh preserves omitted refresh tokens and adopts a rotated token" {
+    let s = App { seconds: 100 }
+    s.sync.client = fastmail_fixture()
+    s.sync.refresh = "saved"
+    let first = r#"{"access_token":"first","expires_in":120}"#
+    assert accept_token(mut s, std.json.Cursor.new(first), .None)
+    assert s.sync.token == "first" && s.sync.refresh == "saved" && s.sync.expires == 220
+    let rotation = r#"{"access_token":"second","refresh_token":"rotated"}"#
+    assert accept_token(mut s, std.json.Cursor.new(rotation), .None)
+    assert s.sync.token == "second" && s.sync.refresh == "rotated"
+    let wrong = r#"{"access_token":"bad","refresh_token":"bad","scope":"offline_access"}"#
+    assert !accept_token(mut s, std.json.Cursor.new(wrong), .None)
+    assert s.sync.token == "second" && s.sync.refresh == "rotated"
+}
+
+test "Fastmail reconnect rejects a different OAuth mailbox before replacing the verified login" {
+    provide { Platform, Network, std.sys.Host } {
+        let s = App { sample: false, bound: "reader@example.org" }
+        s.sync.client = fastmail_fixture()
+        s.sync.candidate = .Some(fastmail_fixture())
+        s.sync.token = "current"
+        s.sync.refresh = "current-refresh"
+        s.sync.verified = true
+        s.sync.validating = true
+        s.sync.reauthorizing = true
+        s.sync.subject = "verified-subject"
+        let exchange = r#"{"access_token":"next","refresh_token":"next-refresh"}"#
+        assert accept_token(mut s, std.json.Cursor.new(exchange), .Some(FASTMAIL_SCOPES.clone()))
+        let identity = s.sync.pending.remove(0) ?? return assert_failed()
+        assert identity.id == "reconnect-identity" && s.sync.token == "current"
+        successful_job(mut s, identity, r#"{"email":"other@example.org","email_verified":true,"sub":"verified-subject"}"#)
+        assert s.sync.grant.is_none() && s.sync.verified
+        assert s.sync.token == "current" && s.sync.refresh == "current-refresh"
+    }
+}
+
+priv fn personal_client() -> Client {
+    Client { id: "123-example.apps.googleusercontent.com", secret: "fixture-only", personal: true }
+}
+
+test "desktop OAuth JSON accepts only the installed credentials and ignores supplied endpoints" {
+    let raw = r#"{"installed":{"client_id":"123-example.apps.googleusercontent.com","client_secret":"fixture-only","project_id":"test","auth_uri":"https://example.test/authorize","token_uri":"https://example.test/token","redirect_uris":["https://example.test/redirect"],"scopes":["invalid"]}}"#
+    let client = desktop_json(raw) ?? return assert_failed()
+    assert client.id == personal_client().id && client.secret == "fixture-only" && client.personal
+    let login = Login { state: "state", verifier: "proof", challenge: "challenge", redirect: "http://127.0.0.1:4567/" }
+    let link = authorize_url(client, login)
+    assert link.starts_with("https://accounts.google.com/") && link.contains(client.id)
+    assert !link.contains("example.test") && !link.contains(client.secret) && !link.contains(login.verifier)
+    let request = exchange(client, login, "code")
+    assert request.url == TOKEN && request.body.contains("client_secret=fixture-only")
+    assert request.body.contains(encode(login.redirect)) && request.body.contains("code_verifier=proof")
+    let bare = desktop_json(r#"{"installed":{"client_id":"123-example.apps.googleusercontent.com"}}"#) ?? return assert_failed()
+    assert !exchange(bare, login, "code").body.contains("client_secret")
+    assert !refresh_access(bare, "test").body.contains("client_secret")
+    for bad in ["", "null", "[]", "{}", "$raw $raw", r#"{"web":{"client_id":"123.apps.googleusercontent.com"}}"#,
+        r#"{"installed":{"client_id":"123.apps.googleusercontent.com","client_id":"444.apps.googleusercontent.com"}}"#,
+        r#"{"installed":{"client_id":"123.apps.googleusercontent.com","client_secret":null}}"#,
+        r#"{"installed":{"client_id":"123.apps.googleusercontent.com","client_secret":"bad\nsecret"}}"#,
+        r#"{"installed":{"client_id":"123.apps.googleusercontent.com"},"installed":{}}"#,
+        r#"{"type":"service_account","private_key":"not-an-oauth-client"}"#] {
+        assert desktop_json(bad).is_none()
+    }
+    for id in ["", ".apps.googleusercontent.com", "x.apps.googleusercontent.com.evil", "x/.apps.googleusercontent.com",
+        "x\n.apps.googleusercontent.com", "a%3Fb.apps.googleusercontent.com", "a@b.apps.googleusercontent.com"] {
+        assert !desktop_id(id)
+    }
+}
+
+test "all client choices use the same mail, calendar and optional contacts and PubSub grants" {
+    let s = App {}
+    s.sync.client.id = "built-in"
+    s.sync.candidate = .Some(personal_client())
+    for contacts in [false, true] {
+        for live in [false, true] {
+            let login = Login { contacts, live, state: "random", verifier: "verifier", challenge: "proof", redirect: "http://127.0.0.1:1234/" }
+            let original = authorize_url(s.sync.client, login)
+            let custom = authorize_url(login_client(s), login)
+            let scopes = encode(login_scopes(login))
+            assert original.contains("&scope=$scopes&") && custom.contains("&scope=$scopes&")
+            assert custom.contains(encode(IMAP_SCOPE)) && custom.contains("calendar.events")
+            assert custom.contains("calendar.calendarlist.readonly")
+            assert custom.contains(encode(CONTACTS_SCOPE)) == contacts && custom.contains(encode(OTHERS_SCOPE)) == contacts
+            assert custom.contains(encode(PUBSUB_SCOPE)) == live
+        }
+    }
+}
+
+test "client changes verify identity before replacing the old token and survive neither cancellation nor failure" {
+    provide { Network } {
+        let s = App { sample: false, bound: "me@example.org" }
+        s.sync.client = Client { id: "current", secret: "original" }
+        s.sync.token = "access"
+        s.sync.refresh = "refresh"
+        s.sync.subject = "me"
+        s.sync.verified = true
+        for mismatch in [true, false] {
+            s.sync.validating = true
+            s.sync.reauthorizing = true
+            s.sync.candidate = .Some(personal_client())
+            let bad = r#"{"access_token":"test","scope":"openid email","refresh_token":"other"}"#
+            assert !accept_token(mut s, std.json.Cursor.new(bad), .Some(SCOPES))
+            let grant = r#"{"access_token":"new","refresh_token":"other"}"#
+            assert accept_token(mut s, std.json.Cursor.new(grant), .Some(SCOPES))
+            assert s.sync.pending[0].id == "reconnect-identity"
+            s.sync.pending.clear()
+            assert login_client(s).personal && current_credential(s).client.id == "current"
+            if mismatch {
+                let identity = r#"{"email":"me@example.org","sub":"other","email_verified":true}"#
+                verify_reconnect(mut s, std.json.Cursor.new(identity))
+            } else { cancel_login(mut s) }
+            assert s.sync.candidate.is_none() && s.sync.grant.is_none()
+            assert s.sync.verified && !s.sync.paused && s.sync.client.id == "current"
+            assert s.sync.refresh == "refresh" && s.sync.token == "access"
+        }
+    }
+}
+
+test "only owner-configured clients can refresh an active or inactive mailbox" {
+    provide { Platform } {
+        let c = personal_client()
+        let stored = std.json.decode<Client>(std.json.encode(c)) ?? return assert_failed()
+        assert usable_client(stored) && stored.secret == c.secret
+        let old = std.json.decode<Client>(r#"{"id":"123-example.apps.googleusercontent.com","secret":"legacy"}"#) ?? return assert_failed()
+        assert !usable_client(old)
+        let s = App { sample: false, bound: "b@example.test" }
+        s.sync.client = c.clone()
+        s.accounts.book = test_book()
+        s.accounts.book.items[0].login.client = old.clone()
+        standby_init(mut s)
+        assert s.accounts.background.boxes[0].reconnect
+        assert standby_due(mut s.accounts, 400000).is_none()
+        assert passive_request(s.accounts, 0, .Refresh).is_none()
+        let blank = fresh_session(mut s)
+        assert blank.sync.client.id.is_empty() && blank.sync.client.secret.is_empty()
+    }
+}
+
+test "a second Google account stores its own client without changing active or standby refresh credentials" {
+    provide { Platform } {
+        let s = App { sample: false, bound: "b@example.test" }
+        s.accounts.book = test_book()
+        s.accounts.key = "test"
+        s.sync.email = s.bound.clone()
+        s.sync.client = Client { id: "original", secret: "old-secret" }
+        s.sync.refresh = "second"
+        s.sync.storage = s.accounts.book.items[1].login.storage.clone()
+        s.sync.bucket = s.accounts.book.items[1].login.bucket.clone()
+        s.sync.candidate = .Some(personal_client())
+        s.sync.grant = .Some(Reauthorization { token: "new", refresh: "next", contacts: 7, expires: 3600, push: false })
+        s.accounts.adding = AddingAccount { active: true, profile: "verified", subject: "first-id", email: "a@example.test" }
+        let book = switch_book(s, 0) ?? return assert_failed()
+        assert book.items[0].login.client.personal && book.items[0].login.refresh == "next"
+        assert book.items[1].login.client.id == "original" && book.items[1].login.refresh == "second"
+        assert current_credential(s).client.secret == "old-secret"
+        let second = new_account_profile(s) ?? return assert_failed()
+        assert second.login.client.personal && second.login.client.secret == "fixture-only"
+    }
+}
+
+test "OAuth errors explain the client fix without displaying credentials or Google response text" {
+    let s = App {}
+    s.sync.validating = true
+    let bare = personal_client()
+    bare.secret = ""
+    s.sync.candidate = .Some(move bare)
+    let job = Job { task: .Exchange, request: Request { url: TOKEN } }
+    let raw = r#"{"error":"invalid_client","error_description":"do not display"}"#
+    let message = client_failure(s, job, 400, raw)
+    assert message.contains("secret") && !message.contains("do not display")
+    assert client_failure(s, job, 400, r#"{"error":"invalid_grant"}"#).contains("expired")
+    s.sync.candidate = .None
+    assert client_failure(s, job, 400, raw).is_empty()
+}
+
+test "the setup guide follows selected permissions without including credentials or extra APIs" {
+    let s = App {}
+    s.sync.client = personal_client()
+    for contacts in [false, true] {
+        for live in [false, true] {
+            s.photos.ask_contacts = contacts
+            s.sync.push.config.topic = if live { "projects/test/topics/mail" } else { "" }
+            let scopes = console_scopes(s)
+            let apis = google_setup_link(s, .APIs)
+            assert apis.starts_with("https://console.cloud.google.com/flows/enableapi?apiid=gmail.googleapis.com,calendar-json.googleapis.com")
+            assert apis.contains("people.googleapis.com") == contacts
+            assert apis.contains("pubsub.googleapis.com") == live
+            assert scopes.contains("userinfo.profile") && scopes.contains("userinfo.email")
+            assert scopes.contains(OTHERS_SCOPE) == contacts && scopes.contains(PUBSUB_SCOPE) == live
+            assert scopes.contains(IMAP_SCOPE) && !scopes.contains("cloud-platform")
+            assert !scopes.contains(s.sync.client.id) && !scopes.contains(s.sync.client.secret)
+            for link in [SetupLink.APIs, .Clients, .Scopes, .Audience] {
+                let url = google_setup_link(s, link)
+                assert url.starts_with("https://console.cloud.google.com/")
+                assert !url.contains(s.sync.client.id) && !url.contains(s.sync.client.secret)
+            }
+        }
+    }
+}
+
+test "OAuth form isolates the secret from the ID, clipboard, undo history and dismissal" {
+    provide { Window, Platform, Network } {
+        let s = App { welcome: .Main }
+        open_client_setup(mut s)
+        let json = r#"{"installed":{"client_id":"123-example.apps.googleusercontent.com","client_secret":"synthetic"}}"#
+        let text = Input { kind: TEXT }
+        assert client_input(mut s, text, json) == .None
+        assert s.oauth.imported && s.oauth.entry.fields[1] == personal_client().id
+        assert s.oauth.entry.fields[0] == "synthetic" && s.oauth.reveal_until == 0
+        focus_field(mut s.oauth.entry, 0, true)
+        let _ = client_input(mut s, Input { kind: KEY, key: 120, mods: CTRL }, "")
+        assert s.oauth.entry.fields[0] == "synthetic"
+        client_action(mut s, .ClientReveal)
+        assert s.oauth.reveal_until > s.seconds
+        let _ = client_input(mut s, Input { kind: KEY, key: 9 }, "")
+        assert s.oauth.entry.focus == 1 && s.oauth.reveal_until == 0
+        let _ = client_input(mut s, text, "444-updated.apps.googleusercontent.com")
+        assert s.oauth.entry.fields[1] == "444-updated.apps.googleusercontent.com"
+        assert !s.oauth.imported && s.oauth.entry.fields[0].is_empty() && s.oauth.entry.edits.is_empty()
+        let _ = client_input(mut s, text, r#"{"web":{"client_secret":"must-stay-hidden"}}"#)
+        assert !s.error.is_empty() && s.oauth.entry.fields[1] == "444-updated.apps.googleusercontent.com"
+        client_action(mut s, .ClientHelp)
+        let _ = client_input(mut s, text, "\u{feff}$json")
+        assert s.oauth.imported && s.oauth.page == .Credentials && s.oauth.entry.fields[0] == "synthetic"
+        client_action(mut s, .Dismiss)
+        assert s.popup == .None && s.oauth.entry.fields.is_empty() && s.sync.candidate.is_none()
+        assert s.sync.client.id.is_empty() && s.sync.client.secret.is_empty()
+    }
+}
+
+test "managing a saved client never puts the stored secret into an editable or visible field" {
+    provide { Window, Platform, Network } {
+        let s = App { sample: false, bound: "me@example.org" }
+        s.sync.client = personal_client()
+        open_client_setup(mut s)
+        assert s.oauth.entry.fields[0].is_empty() && reuse_secret(s)
+        client_action(mut s, .ClientReveal)
+        assert s.oauth.entry.fields[0].is_empty()
+        import_desktop_json(mut s, r#"{"installed":{"client_id":"123-example.apps.googleusercontent.com"}}"#)
+        assert !reuse_secret(s) && s.oauth.entry.fields[0].is_empty()
+        client_action(mut s, .Dismiss)
+        assert s.sync.client.secret == "fixture-only" && s.oauth.entry.fields.is_empty()
+    }
+}
+
+test "keyboard navigation reaches every OAuth control and keeps the sheet inside a compact window" {
+    let s = App { welcome: .Main }
+    open_client_setup(mut s)
+    assert s.oauth.page == .Guide
+    s.oauth.page = .Credentials
+    let f = Frame { p: palette(true), dark: true, w: 560, h: 420, side: 0 }
+    let r = client_sheet(f)
+    assert r.x >= 0 && r.y >= 0 && r.x + r.w <= f.w && r.y + r.h <= f.h
+    assert s.oauth.entry.focus == 1
+    client_tab(mut s, mut f, false)
+    assert s.oauth.entry.focus == 0 && f.control == .None
+    s.oauth.entry.fields[0] = "fixture"
+    for target in [Action.ClientReveal, .ContactPhotos, .ClientSubmit, .ClientFile, .ClientHelp, .ClientCancel, .CancelLogin] {
+        client_tab(mut s, mut f, false)
+        assert f.control == target
+    }
+    client_tab(mut s, mut f, false)
+    assert s.oauth.entry.focus == 1 && f.control == .None
+    client_tab(mut s, mut f, true)
+    assert f.control == .CancelLogin
+}
+
+test "the device setup contains only a desktop client and contact preference, never a mailbox grant" {
+    let saved = DeviceClient { client: personal_client(), contacts: false }
+    let raw = std.json.encode(saved)
+    let restored = stored_desktop_client(raw) ?? return assert_failed()
+    assert !restored.contacts && restored.client.id == saved.client.id && restored.client.secret == saved.client.secret
+    for secret in ["refresh", "token", "account", "storage", "redirect", "verifier"] { assert !raw.contains(secret) }
+    for bad in ["", "not-json", "{}", r#"{"client":{"personal":true,"id":"https://example.test"}}"#,
+        r#"{"client":{"personal":false,"id":"123.apps.googleusercontent.com"}}"#,
+        r#"{"client":{"personal":true,"id":"123.apps.googleusercontent.com","secret":"bad\nsecret"}}"#] {
+        assert stored_desktop_client(bad).is_none()
+    }
+}
+
+test "personal Google setup discards unsaved contact and secret edits even after an import" {
+    provide { Window, Platform, Network } {
+        let s = App { welcome: .Main }
+        s.sync.saved_client = true
+        s.sync.client = personal_client()
+        s.photos.ask_contacts = false
+        open_client_setup(mut s)
+        assert show_forget_client(s)
+        client_action(mut s, .ClientForget)
+        assert s.oauth.page == .Forget
+        assert client_input(mut s, Input { kind: KEY, key: 13 }, "") == .ClientBack
+        client_action(mut s, .ClientBack)
+        assert s.oauth.page == .Credentials && s.sync.saved_client
+        client_action(mut s, .ContactPhotos)
+        assert !show_forget_client(s)
+        import_desktop_json(mut s, r#"{"installed":{"client_id":"999-different.apps.googleusercontent.com","client_secret":"other"}}"#)
+        assert s.photos.ask_contacts && !reuse_secret(s) && !show_forget_client(s)
+        client_action(mut s, .ClientForget)
+        assert s.oauth.page == .Credentials && s.sync.saved_client
+        client_action(mut s, .Dismiss)
+        assert s.popup == .None && s.oauth.entry.fields.is_empty()
+        assert !s.photos.ask_contacts && s.sync.saved_client && s.sync.client.id == personal_client().id
+        assert s.sync.candidate.is_none() && !s.sync.once
+    }
+}
+
+test "signed-in sessions and the offline demo cannot rewrite the device sign-in shortcut" {
+    provide { Platform, Network, Window } {
+        let s = App { demo_only: true }
+        assert !save_device_client(mut s, personal_client())
+        open_client_setup(mut s)
+        assert s.popup == .None
+        s.demo_only = false
+        s.bound = "locked"
+        assert !save_device_client(mut s, personal_client())
+        open_client_setup(mut s)
+        assert s.popup == .None
+        s.sample = false
+        s.bound = "me@example.org"
+        assert !save_device_client(mut s, personal_client())
+        s.sync.saved_client = true
+        open_client_setup(mut s)
+        client_action(mut s, .ClientForget)
+        assert s.oauth.page == .Guide && s.sync.saved_client
+        s.sync.once = true
+        cancel_login(mut s)
+        assert !s.sync.once
+    }
+}
+
+test "no desktop client can be used until the user completes the save step" {
+    provide { Window, Network, Platform } {
+        let s = App { welcome: .Main }
+        assert welcome_login(s) == .ClientSetup
+        s.sync.client = personal_client()
+        assert welcome_login(s) == .ClientSetup
+        s.sync.saved_client = true
+        assert welcome_login(s) == .SignIn
+        s.sync.client = Client {}
+        assert welcome_login(s) == .UnlockClient
+        s.sync.client = personal_client()
+        s.sync.once = true
+        open_client_setup(mut s)
+        assert !show_forget_client(s) && welcome_login(s) == .SignIn
+        client_action(mut s, .ClientForget)
+        assert s.oauth.page == .Credentials && s.sync.saved_client
+        client_action(mut s, .ClientCancel)
+        assert s.popup == .None
+        s.sync.saved_client = false
+        s.sync.once = false
+        s.sync.client = Client {}
+        open_client_setup(mut s)
+        assert s.oauth.page == .Guide
+        client_action(mut s, .ClientDetails)
+        assert s.oauth.page == .Credentials
+        client_action(mut s, .ClientCancel)
+        assert s.popup == .None && !client_ready(s)
+    }
+}
+
+test "the guide and the credential sheet fit before and after a live resize" {
+    let frame = Frame { p: palette(true), dark: true, w: 560, h: 420, side: 0 }
+    for width in [560i64, 820, 1200, 1440] {
+        frame.w = width
+        for height in [420i64, 440, 470, 510, 555, 720, 980] {
+            frame.h = height
+            for sheet in [client_sheet(frame), setup_guide_sheet(frame)] {
+                assert sheet.x >= 12 && sheet.y >= 12
+                assert sheet.x + sheet.w <= width - 12 && sheet.y + sheet.h <= height - 12
+                assert sheet.x + sheet.w / 2 == width / 2
+            }
+        }
+    }
+}
+
+test "changing Contacts clears feedback for the old Google scopes" {
+    provide { Window, Platform, Network } {
+        let s = App { welcome: .Main }
+        open_client_setup(mut s)
+        s.photos.ask_contacts = true
+        s.oauth.opened = .Some(SetupLink.Scopes)
+        s.copied_id = "google-scopes"
+        s.copied_until = 3
+        client_action(mut s, .ContactPhotos)
+        assert !s.photos.ask_contacts && !console_scopes(s).contains(CONTACTS_SCOPE)
+        assert s.oauth.opened.is_none() && s.copied_until == 0 && s.copied_id.is_empty()
+    }
+}

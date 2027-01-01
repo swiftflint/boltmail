@@ -1,0 +1,175 @@
+namespace boltmail
+
+priv fn file_columns(s: App) -> i64 {
+    let count = s.draft.attachments.len().to_i64()
+    let limit = if beside_thread(s) || s.w < 810 { 4i64 } else { 6i64 }
+    if count <= limit { std.num.max(1, count) } else { (count + 1) / 2 }
+}
+
+priv fn file_card_height(s: App) -> i64 {
+    if short_writer(s) { 32 } else if s.h < 510 { 38 } else { 56 }
+}
+
+priv fn file_space(s: App) -> i64 {
+    if s.draft.attachments.is_empty() { return 0 }
+    let rows = if s.draft.attachments.len().to_i64() > file_columns(s) { 2i64 } else { 1i64 }
+    rows * (file_card_height(s) + 6) + 3
+}
+
+priv fn file_fit(size: ImageSize, area: Rect) -> Rect {
+    if size.width <= 0 || size.height <= 0 || area.w <= 0 || area.h <= 0 { return rect(0, 0, 0, 0) }
+    let w = std.num.max(1, std.num.min(area.w, area.h * size.width / size.height))
+    let h = std.num.max(1, std.num.min(area.h, area.w * size.height / size.width))
+    rect(area.x + (area.w - w) / 2, area.y + (area.h - h) / 2, w, h)
+}
+
+priv fn file_card(s: App, mut f: Frame, a: Attachment, i: u64, r: Rect, draft: bool) needs { Window } {
+    let p = f.p
+    let preview = preview_kind(a) != .None
+    let action: Action = if preview { .PreviewFile(i) } else if draft { .Background } else { .Download(i) }
+    let active = if action == .Background { 0i64 } else { warmth(f, action) }
+    let border = hover_color(blend(p.ink, p.paper, 89), blend(p.ink, p.paper, 77), active)
+    fill(r, 10, border)
+    let paper = hover_color(blend(p.paper, p.ink, if f.dark { 5 } else { 2 }), p.hover, active)
+    box(r.x + 1, r.y + 1, r.w - 2, r.h - 2, 9, paper)
+    hit(mut f, r, action)
+    let cy = r.y + r.h / 2
+    let x = r.x + 7
+    let tight = r.w < 121
+    let room = if tight { r.w - 38 } else if r.w < 178 { 30i64 } else { 54i64 }
+    let art = rect(x, r.y + 6, room, r.h - 12)
+    let thumb = if i < s.files.thumbs.len() { s.files.thumbs[i] } else { ImageSize {} }
+    let slot = THUMB_BASE + i
+    if shared_picture(s, i) is .Some(k) { thumb = s.reader.images[k]; slot = k }
+    if thumb.width > 0 {
+        let fit = file_fit(thumb, art)
+        Window.picture(slot.to_i32(), fit.x, fit.y, fit.w, fit.h)
+    } else {
+        let icon = if preview_kind(a) == .Text { "file-text" } else { attachment_icon(a.name) }
+        let ink = file_ink(p, icon)
+        let side = std.num.min(34, std.num.min(art.w, art.h))
+        let cx = art.x + art.w / 2
+        tint(rect(cx - side / 2, cy - side / 2, side, side), 7, ink, 21)
+        glyph(icon, cx, cy, std.num.min(19, side - 4), ink)
+    }
+    let tx = art.x + art.w + (if tight { 0i64 } else { 7i64 })
+    let label_w = r.x + r.w - tx - 30
+    if !tight {
+        let meta = r.h >= 50
+        label(a.name, tx, cy - (if meta { 9 } else { 0 }), label_w, 12, 530, p.ink)
+        if meta { label(file_size(a.size), tx, cy + 10, label_w, 11, 440, p.secondary) }
+    }
+    if f.hover == action && action != .Background {
+        hint(mut f, if preview { "Preview ${a.name}" } else { "Save ${a.name}" }, r.x + r.w / 2, cy)
+    }
+    let close = if draft { Action.Detach(i) } else { Action.Download(i) }
+    let cx = r.x + r.w - 16
+    let heat = warmth(f, close)
+    hit(mut f, rect(cx - 14, cy - 15, 28, 30), close)
+    if heat > 0 { tint(rect(cx - 10, cy - 10, 20, 20), 10, p.ink, tween(0, 18, heat)) }
+    glyph(if draft { "x" } else { "download" }, cx, cy, 14, hover_color(p.icon, p.ink, heat))
+    if f.hover == close {
+        hint(mut f, if draft { "Remove ${a.name} · ${file_size(a.size)}" } else { "Save ${a.name}" }, cx, cy)
+    }
+}
+
+priv fn draft_files(s: App, mut f: Frame, body: Rect, y: i64) needs { Window } {
+    let cols = file_columns(s)
+    let w = std.num.min(234, (body.w + 6) / cols - 6)
+    let h = file_card_height(s)
+    for i in 0..s.draft.attachments.len() {
+        let x = body.x + (w + 6) * (i.to_i64() % cols)
+        let top = y + (h + 6) * (i.to_i64() / cols)
+        file_card(s, mut f, s.draft.attachments[i], i, rect(x, top, w, h), true)
+    }
+}
+
+priv fn file_panel(s: App) -> Rect {
+    let w = std.num.min(818, s.w - 68)
+    let h = std.num.min(714, s.h - 98)
+    rect((s.w - w) / 2, (s.h - h) / 2 + 12, w, h)
+}
+
+priv fn prepare_file_text(mut s: App) needs { Window } {
+    let panel = file_panel(s)
+    let w = panel.w - 54
+    if s.files.text.is_empty() || w == s.files.width { return }
+    s.files.width = w
+    s.files.lines.clear()
+    let text = s.files.text
+    let at = 0u64
+    while at < text.len() {
+        let stop = text.floor_char_boundary(std.num.min(text.len(), at + 512))
+        let line = at + (text[at..stop].find("\n") ?? stop - at)
+        let end = fit_offset(text, TextLine { start: at, end: line }, w, 13, MONO)
+        if end == at && line > at { end = std.text.next_grapheme(text, at) }
+        s.files.lines.push(TextLine { start: at, end })
+        at = end
+        if at < text.len() && text.byte(at) == 10 { at += 1 }
+    }
+    scroll_file(mut s, 0)
+}
+
+priv fn scroll_file(mut s: App, by: i64) {
+    let max = std.num.max(0, s.files.lines.len().to_i64() - (file_panel(s).h - 92) / 21)
+    s.files.top = std.num.clamp(s.files.top + by, 0, max)
+}
+
+priv fn draw_file_preview(s: App, mut f: Frame) needs { Window } {
+    let i = s.files.selected
+    if i >= file_count(s) { return }
+    let panel = file_panel(s)
+    panel.y += f.motion.rise
+    let p = f.p
+    let draft = s.page == .Compose
+    let a = if draft { s.draft.attachments[i] } else { s.store.mail[s.current].attachments[i] }
+    let size = file_size(a.size)
+    let cy = panel.y + 26
+    let end = panel.x + panel.w
+    let x = panel.x + 20
+    overlay(mut f, panel)
+    tint(rect(0, 0, f.w, f.h), 14, 0x000000, if f.dark { 115 } else { 65 })
+    let _ = floating(mut f, panel, 16, false)
+    let tools = end - 26
+    tool(mut f, tools, cy, "x", "Close preview", .Dismiss, p.icon)
+    if !draft {
+        tools -= 36
+        tool(mut f, tools, cy, "download", "Save file", .Download(i), p.icon)
+    }
+    let next = step_file(s, true)
+    if next != .None {
+        tools -= 36
+        tool(mut f, tools, cy, "chevron-right", "Next file", next, p.icon)
+        tools -= 32
+        tool(mut f, tools, cy, "chevron-left", "Previous file", step_file(s, false), p.icon)
+    }
+    let title_w = std.num.min(tools - x - 112, Window.measure(a.name, 14, 560) + 1)
+    label(a.name, x, cy, title_w, 14, 560, p.ink)
+    label(size, x + title_w + 12, cy, 86, 12, 420, p.secondary)
+    line(panel.x + 1, cy + 25, panel.w - 2, p.line)
+    let area = rect(panel.x + 16, panel.y + 68, panel.w - 32, panel.h - 84)
+    let full = s.files.full
+    let slot = DETAIL_SLOT
+    if shared_picture(s, i) is .Some(k) { full = s.reader.images[k]; slot = k }
+    if !s.files.text.is_empty() {
+        let first = s.files.top.to_u64()
+        let rows = ((panel.h - 92) / 21).to_u64()
+        for row in first..std.num.min(s.files.lines.len(), first + rows) {
+            let item = s.files.lines[row]
+            label(s.files.text[item.start..item.end].clone(), x + 7, area.y + 13 + (row - first).to_i64() * 21, area.w - 16, 13, MONO, p.ink)
+        }
+        let n = s.files.lines.len().to_i64()
+        if n > rows.to_i64() {
+            let height = std.num.max(20, area.h * rows.to_i64() / n)
+            let y = area.y + (area.h - height) * s.files.top / (n - rows.to_i64())
+            tint(rect(end - 10, y, 3, height), 2, p.ink, 66)
+        }
+    } else if full.width > 0 {
+        let fit = file_fit(full, area)
+        Window.picture(slot.to_i32(), fit.x, fit.y, fit.w, fit.h)
+    } else {
+        let mid = area.y + area.h / 2
+        glyph(attachment_icon(a.name), area.x + area.w / 2, mid - 18, 30, p.icon)
+        center(if full.width < 0 { "Preview unavailable" } else { "Opening preview…" }, area.x, mid + 20, area.w, 14, 460, p.secondary)
+    }
+}

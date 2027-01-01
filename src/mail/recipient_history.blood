@@ -1,0 +1,76 @@
+namespace boltmail
+
+// Recent recipients are derived locally from safe Sent headers. A mailbox
+// page eviction shouldn't make a person vanish from the composer.
+priv struct Correspondent {
+    name: str, email: str, search: str, row: u64, when: i64
+}
+
+priv struct RecipientHistory {
+    cursor: u64 = 0, file: u32 = 0, headers: str = "", revision: u64 = 0,
+    addresses: Map<str, u64> = [], people: Vec<Correspondent> = []
+}
+
+priv fn eligible_correspondent(address: str) -> bool {
+    !address.contains("noreply") && !address.contains("no-reply") &&
+        !address.starts_with("notifications@") && !address.starts_with("updates@") &&
+        !address.starts_with("automated@") && !address.starts_with("calendar-notification@")
+}
+
+priv fn sent_contact_row(row: MailRow) -> bool {
+    row.flags.sent && !row.removed && !row.flags.trash && !row.flags.spam &&
+        !row.flags.draft && !row.flags.scheduled && row.file != 0
+}
+
+priv fn remember_sent_list(mut contacts: RecipientHistory, list: str, own: str, row: u64, when: i64) {
+    if list.is_empty() { return }
+    for part in list.split(",") {
+        let (name, email) = parse_sender(part.trim())
+        if !email_address(email) || email.eq_ignore_ascii_case(own) { continue }
+        let key = email.ascii_lower_str()
+        if !eligible_correspondent(key) { continue }
+        let i = contacts.addresses.get_str(key) ?? contacts.people.len()
+        if i < contacts.people.len() && contacts.people[i].when >= when { continue }
+        let person = Correspondent { name: name.clone(), email: email.clone(),
+            search: contact_search_key(name, email), row, when }
+        if i < contacts.people.len() { contacts.people[i] = move person }
+        else {
+            contacts.addresses.put(move key, i)
+            contacts.people.push(move person)
+        }
+        contacts.revision += 1
+    }
+}
+
+priv fn scanning_recipients(s: App) -> bool {
+    !s.sample && !s.library.broken && s.welcome != .Syncing && s.library.book.account == s.bound &&
+        s.library.recipients.cursor < s.library.entries.len()
+}
+
+priv fn scan_recipients(mut s: App) -> bool needs { Platform } {
+    let before = s.library.recipients.revision
+    let until = Platform.millis() + 2
+    let stop = std.num.min(s.library.entries.len(), s.library.recipients.cursor + 1024)
+    while s.library.recipients.cursor < stop {
+        let i = s.library.recipients.cursor
+        let row = s.library.entries[i]
+        s.library.recipients.cursor += 1
+        if !sent_contact_row(row) { continue }
+        if s.library.recipients.file != row.file {
+            s.library.recipients.file = row.file
+            s.library.recipients.headers = library_read(s.library, MAIL_HEADERS + row.file.to_i32())
+        }
+        if cached_header(s.library.recipients.headers, expand_ref(s.library, i)) is .Some(m) &&
+            !m.auth_failed && !m.bulk && !m.misleading_link {
+            remember_sent_list(mut s.library.recipients, m.recipient, s.bound, i, m.when)
+            remember_sent_list(mut s.library.recipients, m.cc, s.bound, i, m.when)
+            remember_sent_list(mut s.library.recipients, m.bcc, s.bound, i, m.when)
+        }
+        if Platform.millis() >= until { break }
+    }
+    if s.library.recipients.cursor >= s.library.entries.len() {
+        s.library.recipients.file = 0
+        s.library.recipients.headers = ""
+    }
+    s.page == .Compose && before != s.library.recipients.revision
+}

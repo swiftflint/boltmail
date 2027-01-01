@@ -1,0 +1,162 @@
+namespace boltmail
+
+priv struct Finder {
+    kind: FindKind = .Mail, local: bool = false,
+    form: Form = Form {}, rows: Vec<u64> = [], current: u64 = 0, skip: u64 = 0, anchor: str = ""
+}
+
+// Spaces inside a pair of quotes are part of the phrase. Keep incomplete
+// quotes useful as the user types. Gmail still receives the original query.
+priv fn search_terms(query: str) -> Vec<str> {
+    let text = query.lower()
+    if !text.contains("\"") { return text.split_whitespace() }
+    let quoted = false
+    let terms: Vec<str> = []
+    let term = ""
+    let start: u64 = 0
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c == 34 || (!quoted && c <= 32) {
+            term.push(text[start..i])
+            start = i + 1
+            if c == 34 { quoted = !quoted }
+            else if !term.is_empty() { terms.push(move term); term = "" }
+        }
+    }
+    term.push(text[start..text.len()])
+    if !term.is_empty() { terms.push(move term) }
+    move terms
+}
+
+priv fn result_limit(s: App) -> u64 { std.num.clamp((s.h - 187) / 58, 3, 7).to_u64() }
+
+priv fn result_anchor(s: App, i: u64) -> str {
+    if s.finder.kind == .Events {
+        if i >= s.store.events.len() { return "" }
+        let e = s.store.events[i]
+        return "${e.calendar}/${e.id}"
+    }
+    if s.finder.kind == .Orders {
+        if i >= s.store.orders.len() { return "" }
+        return s.store.orders[i].key.clone()
+    }
+    if s.finder.kind == .Free { return "$i" }
+    if i >= s.store.mail.len() { return "" }
+    s.store.mail[i].id.clone()
+}
+
+priv fn result_open(s: App, index: u64) -> Action {
+    if index >= s.finder.rows.len() { return .None }
+    let i = s.finder.rows[index]
+    if index == s.finder.current && result_anchor(s, i) != s.finder.anchor { return .None }
+    match s.finder.kind {
+        .Orders => .Order(i), .Events => .LocateEvent(i), .Free => .MakeTime(i.to_i64()),
+        _ => .Open(i)
+    }
+}
+
+priv fn move_result(mut s: App, offset: i64) {
+    let n = s.finder.rows.len()
+    if n == 0 { s.finder.anchor = ""; return }
+    let next = std.num.clamp(s.finder.current.to_i64() + offset, 0, n.to_i64() - 1).to_u64()
+    let count = result_limit(s)
+    s.finder.current = next
+    s.finder.anchor = result_anchor(s, s.finder.rows[next])
+    if next < s.finder.skip { s.finder.skip = next }
+    else if next >= s.finder.skip + count { s.finder.skip = next - count + 1 }
+}
+
+priv fn find_local(mut s: App, keep: bool) {
+    if s.popup != .Find || s.finder.form.fields.is_empty() { return }
+    let value = s.finder.form.fields[0].trim()
+    let plan = find_plan(value, s.store.labels, day_of(s.now))
+    s.finder.kind = plan.kind
+    s.finder.local = plan.local
+    let rows = if value.is_empty() { s.rows.clone() }
+        else if mail_kind(plan.kind) { find_mail_rows(s, plan) }
+        else { special_rows(s, plan) }
+    s.finder.current = 0
+    if keep && !s.finder.anchor.is_empty() {
+        for i in 0..rows.len() {
+            if result_anchor(s, rows[i]) == s.finder.anchor { s.finder.current = i; break }
+        }
+    }
+    s.finder.rows = move rows
+    if !keep { s.finder.skip = 0 }
+    move_result(mut s, 0)
+}
+
+priv fn quick_find(mut s: App) {
+    clear_picks(mut s)
+    let query = if s.searching { s.query.clone() } else { "" }
+    s.finder = Finder { form: Form { fields: [query] } }
+    focus_field(mut s.finder.form, 0, true)
+    s.popup = .Find
+    find_local(mut s, false)
+}
+
+priv fn set_find_mode(mut s: App, kind: FindKind) {
+    if s.popup != .Find { return }
+    let text = if s.finder.kind == kind { "" } else { "${mode_query(kind)} " }
+    focus_field(mut s.finder.form, 0, true)
+    replace_selection(mut s.finder.form, text)
+    find_local(mut s, false)
+}
+
+priv fn make_time(mut s: App, start: i64) {
+    if s.popup != .Find || s.finder.kind != .Free { return }
+    if !open_times(s, day_of(start), 30, 16).contains(start) {
+        find_local(mut s, true)
+        notice(mut s, "Availability changed. Choose another time.")
+        return
+    }
+    create_event(mut s, start, false, false)
+    editor_time(mut s, start, start + 30)
+}
+
+priv fn search_all(mut s: App) {
+    if s.popup != .Find || s.finder.form.fields.is_empty() || s.finder.local { return }
+    let query = s.finder.form.fields[0].trim()
+    dismiss(mut s)
+    toggle_search(mut s, true)
+    s.search.fields[0] = query.clone()
+    focus_field(mut s.search, 0, false)
+    s.query = move query
+    filter_mail(mut s)
+    if !s.query.is_empty() { request_folder(mut s) }
+}
+
+priv fn found_mail(s: App) -> Option<u64> {
+    if !mail_kind(s.finder.kind) || s.finder.current >= s.finder.rows.len() { return .None }
+    let i = s.finder.rows[s.finder.current]
+    if i >= s.store.mail.len() || s.store.mail[i].id != s.finder.anchor { return .None }
+    .Some(i)
+}
+
+priv fn result_key(mut s: App, input: Input, insert: str) -> Action needs { Window } {
+    let key = input.key
+    if key == DOWN || key == UP || key == PAGE_UP || key == PAGE_DOWN {
+        let amount = if key == DOWN || key == UP { 1i64 } else { result_limit(s).to_i64() }
+        move_result(mut s, if key == DOWN || key == PAGE_DOWN { amount } else { -amount })
+        return .None
+    }
+    if key == 13 && input.mods == 0 { return result_open(s, s.finder.current) }
+    let before = s.finder.form.fields[0].clone()
+    if edit_key(mut s.finder.form, input, insert, false) && s.finder.form.fields[0] != before { find_local(mut s, false) }
+    .None
+}
+
+priv fn result_action(mut s: App, action: Action) {
+    let index = found_mail(s) ?? return
+    let m = s.store.mail[index]
+    if m.flags.draft || m.flags.scheduled { return }
+    let change = unread_op(m)
+    let archive = m.flags.inbox
+    dismiss(mut s)
+    if action == .ResultReply {
+        if s.page != .Mail && !(s.page == .Reader && s.current == index) { show_page(mut s, .Mail) }
+        s.current = index
+        write_message(mut s, .Reply)
+    } else if action == .ResultRead { apply_change(mut s, index, change, true) }
+    else if action == .ResultArchive && archive { apply_change(mut s, index, .Archive, true) }
+}

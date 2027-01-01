@@ -1,0 +1,235 @@
+namespace boltmail
+
+priv fn reader_width(s: App) -> i64 { std.num.min(656, s.w - sidebar(s) - 72) }
+
+priv fn reader_toolstrip(s: App, mut f: Frame, m: Mail) needs { Window } {
+    let p = f.p
+    let x = f.side + 29
+    let end = f.w - 36
+    let y: i64 = 79
+    let back = match s.reader_return {
+        .Lists => "Back to subscriptions", .Deliveries => "Back to orders", .Review => "Back to review",
+        _ => "Back to messages"
+    }
+    tool(mut f, x, y, "arrow-left", back, .Back, p.secondary)
+    if m.flags.draft {
+        tool(mut f, end - 131, y, "trash", "Delete draft", .DraftDelete, p.secondary)
+        label("Draft", x + 26, y, end - x - 160, 14, 550, p.muted)
+        button(mut f, rect(end - 107, y - 15, 120, 30), "Continue writing", .EditDraft)
+    } else if m.flags.scheduled {
+        label(if sending_now(s, m.id) { "Sending…" } else { "Scheduled" }, x + 26, y, end - x - 160, 14, 550, p.muted)
+        if queue_index(s.queue, m.id) is .Some(i) {
+            if !sending_now(s, m.id) {
+                button(mut f, rect(end - 107, y - 15, 120, 30), if s.queue[i].held { "Review send" } else { "Cancel send" }, .Unqueue(i))
+            }
+        } else if !s.sample && !external_client(s.sync.client) {
+            button(mut f, rect(end - 107, y - 15, 120, 30), "Open in Gmail", .WebMail)
+        }
+    } else {
+        tool(mut f, x + 37, y, "star", if m.flags.starred { "Remove star" } else { "Star" }, .QuickStar(s.current), if m.flags.starred { p.yellow } else { p.icon })
+        tool(mut f, x + 72, y, if m.flags.unread { "envelope-open" } else { "envelope" }, if m.flags.unread { "Mark as read" } else { "Mark as unread" }, .Change(unread_op(m)), p.secondary)
+        if can_read_part(m) { tool(mut f, x + 106, y, "tag", "Edit labels", .Tags, p.secondary) }
+        tool(mut f, end - 184, y, "reply", "Reply", .Reply, p.secondary)
+        tool(mut f, end - 150, y, "reply-all", "Reply all", .ReplyAll, p.secondary)
+        tool(mut f, end - 116, y, "forward", "Forward", .Forward, p.secondary)
+        box(end - 92, y - 8, 1, 16, 0, p.line)
+        if m.flags.inbox {
+            tool(mut f, end - 68, y, "archive", "Archive", .Change(.Archive), p.secondary)
+        } else {
+            tool(mut f, end - 68, y, "tray", "Move to Inbox", .Change(if m.flags.trash { .Restore } else { .Inbox }), p.secondary)
+        }
+        if !m.flags.trash { tool(mut f, end - 34, y, "trash", "Move to trash", .Change(.Trash), p.red) }
+        tool(mut f, end, y, "dots-horizontal", "Actions", .More(s.current), p.secondary)
+    }
+    line(f.side + 18, y + 26, f.w - f.side - 44, p.line)
+}
+
+priv fn risk_notice(s: App, mut f: Frame, x: i64, y: i64, width: i64, m: Mail) -> i64 needs { Window } {
+    let info = s.insights[s.current]
+    let color = caution_color(f.p)
+    let end = x + width
+    let flagged = m.flags.spam
+    let title = if flagged { "In Spam" } else { "Likely spam" }
+    let h = if flagged { 72i64 } else { 94i64 }
+    tint(rect(x, y, width, h), 12, color, 23)
+    glyph("shield-alert", x + 22, y + 21, 17, color)
+    label(title, x + 39, y + 21, width - 180, 14, 600, color)
+    if flagged {
+        sheet_link(mut f, end - 17, y + 21, "Not spam", .Change(.Inbox))
+        label("Check the sender before opening files or links.", x + 15, y + 47, width - 30, 13, 420, f.p.ink)
+    } else {
+        right("Spam score   ${info.confidence}/100", end - 156, y + 21, 140, 12, 490, color)
+        label(info.reason, x + 15, y + 44, width - 30, 13, 430, f.p.ink)
+        if f.hover == .Trust(s.current) || f.hover == .Report(s.current) {
+            hint(mut f, info.reason, x + width / 2, y + 42)
+        }
+        if width >= 426 { label("Use caution with links and files.", x + 15, y + 73, width - 218, 12, 440, f.p.secondary) }
+        sheet_link(mut f, end - 121, y + 73, "Not spam", .Trust(s.current))
+        sheet_link(mut f, end - 17, y + 73, "Move to spam", .Report(s.current))
+    }
+    y + h + 11
+}
+
+priv fn reader_banner(s: App, mut f: Frame, x: i64, y: i64, width: i64, m: Mail) -> i64 needs { Window } {
+    let p = f.p
+    let insight = s.insights[s.current]
+    let is_risk = insight.group == .Review
+    let event_info = mail_event_for(s.store.invitations, m.id)
+    let room = if is_risk { "" } else { event_room(s) }
+    let reserve = if room.is_empty() { 95i64 } else { 162i64 }
+    if m.flags.draft || m.flags.sent || m.flags.scheduled { return y }
+    let end = x + width
+    let next = y
+    if is_risk {
+        next = risk_notice(s, mut f, x, y, width, m)
+    } else if code_ready(s, s.current) {
+        label("Verification code", x, y + 15, width - 120, 13, 480, p.secondary)
+        code_chip(s, mut f, s.current, end - 104, y + 15)
+        next += 40
+    } else if list_message(m) {
+        button(mut f, rect(x - 9, y - 2, 143, 28), "Manage subscription", .Lists)
+        next += 31
+    }
+    if order_index(s.store.orders, m.order) is .Some(i) {
+        let o = s.store.orders[i]
+        let r = rect(x, next + 4, width, 54)
+        fill(r, 10, if f.hover == .Order(i) { p.selected } else { p.shade })
+        glyph(if o.digital { "tag" } else { "package" }, x + 23, r.y + 27, 21, p.blue)
+        label(delivery_line(o, day_of(s.now)), x + 45, r.y + 17, width - 95, 14, 540, p.ink)
+        label(parcel_reference(o), x + 45, r.y + 37, width - 95, 12, if o.digital { 450 } else { MONO }, p.secondary)
+        glyph("chevron-right", end - 22, r.y + 27, 13, p.icon)
+        hit(mut f, r, .Order(i))
+        next += 68
+    } else if event_info is .Some(index) {
+        let info = s.store.invitations[index]
+        let r = rect(x, next + 4, width, 54)
+        let active = !info.cancelled && !info.suppressed && (!info.dismissed || info.hidden_by_user)
+        let hidden = info.hidden_by_user || (s.prefs.hidden.contains(MAIL_CAL) && info.remote.is_empty())
+        let action: Action = if hidden { .RestoreMailEvent } else { .Invitation }
+        fill(r, 10, if active && f.hover == action { p.selected } else { p.shade })
+        glyph("calendar", x + 23, r.y + 27, 19, if info.cancelled { p.red } else { p.blue })
+        label(info.title, x + 45, r.y + 17, width - reserve, 14, 540, p.ink)
+        let status = if info.cancelled { "Event cancelled" } else if info.suppressed { "Hidden for safety" }
+            else if info.dismissed && !info.hidden_by_user { "Removed from Google Calendar" }
+            else if info.hidden_by_user { "Hidden from Calendar  ·  Restore event" }
+            else if hidden { "Show the From mail calendar" }
+            else { "${day_title(day_of(info.start), day_of(s.now))} · ${time_range(mail_placeholder(info))}" }
+        label(status, x + 45, r.y + 37, width - reserve, 12, 440, p.secondary)
+        if active {
+            hit(mut f, r, action)
+            if !room.is_empty() { button(mut f, rect(end - 107, r.y + 11, 94, 32), "Join Meet", .OpenMeet) }
+            else { glyph("chevron-right", end - 22, r.y + 27, 13, p.icon) }
+        }
+        next += 68
+    } else if !room.is_empty() {
+        let r = rect(x, next + 4, width, 54)
+        fill(r, 10, p.shade)
+        glyph("video-camera", x + 23, r.y + 27, 19, p.blue)
+        label("Google Meet", x + 45, r.y + 17, width - 265, 14, 540, p.ink)
+        label(room[MEET_SITE.len()..room.len()].clone(), x + 45, r.y + 37, width - 267, 12, MONO, p.secondary)
+        button(mut f, rect(end - 227, r.y + 11, 114, 32), "Add to calendar", .FromMail)
+        button(mut f, rect(end - 107, r.y + 11, 94, 32), "Join Meet", .OpenMeet)
+        next += 68
+    } else if !is_risk && has_suggestion(s, m) {
+        let r = rect(x, next + 4, width, 54)
+        fill(r, 10, if f.hover == .FromMail { p.selected } else { p.shade })
+        glyph("calendar-blank", x + 23, r.y + 27, 19, p.blue)
+        label("Review suggested event", x + 45, r.y + 17, width - 95, 14, 540, p.ink)
+        let date = day_title(day_of(m.suggested), day_of(s.now))
+        let detail = "$date · ${clock_text(m.suggested)} – ${clock_text(m.suggested_end)} · ${zone_short(s)}"
+        label(detail, x + 45, r.y + 37, width - 73, 12, 440, p.secondary)
+        glyph("chevron-right", end - 22, r.y + 27, 13, p.icon)
+        hit(mut f, r, .FromMail)
+        next += 68
+    } else if !m.invite.is_empty() {
+        let r = rect(x, next + 2, width, 42)
+        fill(r, 9, if f.hover == .Invitation { p.selected } else { p.shade })
+        glyph("calendar", x + 23, r.y + 21, 17, p.blue)
+        label("View invitation in Calendar", x + 45, r.y + 21, width - 90, 14, 520, p.ink)
+        glyph("chevron-right", end - 22, r.y + 21, 13, p.icon)
+        hit(mut f, r, .Invitation)
+        next += 54
+    }
+    next
+}
+
+priv fn reader_action(mut f: Frame, x: i64, y: i64, action: Action) -> i64 needs { Window } {
+    let reply = action == .Reply
+    let title = if reply { "Reply" } else { "Forward" }
+    let width = Window.measure(title, 13, 520) + 52
+    button_face(mut f, rect(x, y, width, 32), action)
+    let heat = warmth(f, action)
+    let shift = tween(0, if reply { -1 } else { 1 }, heat)
+    glyph(if reply { "reply" } else { "forward" }, x + 21 + shift, y + 16, 16, f.p.on_button)
+    label(title, x + 36, y + 16, width - 49, 13, 520, f.p.on_button)
+    x + width + 8
+}
+
+priv fn letter_content(s: App, mut f: Frame, m: Mail, x: i64, top: i64, width: i64, view: Rect) -> i64 needs { Window } {
+    let y = top
+    let end = x + width
+    let p = f.p
+    if m.flags.sent && !s.sample && f.motion.receipts.value.x > 0 {
+        y = receipt_panel(s, mut f, m, x, y, width, view)
+    }
+    y = reader_banner(s, mut f, x, y, width, m) + 4
+    y = image_permission(s, mut f, m, x, y, width)
+    y = reader_files(s, mut f, m, x, y, width)
+    if !m.loaded {
+        label(if s.busy.is_empty() { "Preview only" } else { "Loading message…" }, x, y + 9, width - 165, 13, 480, p.muted)
+        if !external_client(s.sync.client) { button(mut f, rect(end - 136, y - 5, 136, 28), "Open in Gmail", .WebMail) }
+        y += 35
+    }
+    f.reader_y = y + s.scroll
+    let ending = s.reader.layout.rows.len()
+    let history = ending > 0 && s.reader.layout.rows[ending - 1].history
+    let body = draw_body(s, mut f, m, x, y, width, view)
+    y = body + (if !thread_mode(s) { 28 } else if history { 6 } else { 16 })
+    if !m.flags.draft && !m.flags.scheduled {
+        if !thread_mode(s) { line(x, y, width, p.line); y += 17 }
+        let next = reader_action(mut f, x, y, .Reply)
+        let after = reader_action(mut f, next, y, .Forward)
+        if !s.sample && !external_client(s.sync.client) && !thread_mode(s) {
+            if after <= end - 120 { button(mut f, rect(end - 120, y, 120, 32), "Open in Gmail", .WebMail) }
+            else if after <= end - 32 { tool(mut f, end - 16, y + 16, "globe", "Open in Gmail", .WebMail, p.secondary) }
+        }
+        y += 40
+    }
+    y
+}
+
+priv fn draw_reader(mut s: App, mut f: Frame) needs { Window } {
+    if s.current >= s.store.mail.len() { return }
+    if thread_mode(s) {
+        draw_thread(mut s, mut f)
+        return
+    }
+    let m = s.store.mail[s.current]
+    let p = f.p
+    let width = reader_width(s)
+    let x = (f.w + f.side - 8 - width) / 2 + f.motion.entry
+    let end = x + width
+    let top: i64 = 106
+    let view = rect(x - 6, top, width + 12, s.h - top - 15)
+    let y = top + 23 - s.scroll
+    let first = f.hits.len()
+    clip(view)
+    y = conversation_title(s, mut f, x, y, width, m)
+    y = reader_context(s, mut f, m, x, y, width)
+    if brief_visible(s) { y = highlights(s, mut f, x, y, width, view) }
+    y += 28
+    mail_avatar(s, mut f, m, x + 18, y, 34)
+    let when = "${day_title(day_of(m.when), day_of(s.now))}   ${clock_text(m.when)}"
+    let len = std.num.min(width / 3, Window.measure(when, 12, 420) + 4)
+    let sender = m.sender
+    let from = Window.measure(sender, 15, 580) + 3
+    label(sender, x + 48, y - 10, std.num.min(from, width - len - 60), 15, 580, p.ink)
+    label(m.address, x + 52 + from, y - 10, width - 64 - from - len, 12, 420, p.muted)
+    right(when, end - len, y - 10, len, 12, 420, p.muted)
+    y = header_details(s, mut f, m, x, y, width) + 8
+    y = letter_content(s, mut f, m, x, y, width, view)
+    unclip()
+    for i in first..f.hits.len() { f.hits[i].area = intersect(f.hits[i].area, view) }
+    f.extent = std.num.max(0, y + s.scroll + 38 - s.h)
+    reader_toolstrip(s, mut f, m)
+}

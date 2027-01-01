@@ -1,0 +1,125 @@
+namespace boltmail
+
+// Headers stay in the thread. Only nearby expanded messages have temporary
+// decoded text, separate from the active reader and the assistant's context.
+priv const INLINE_MAIL_BYTES: u64 = 16384
+
+priv struct InlineMail {
+    id: str, thread: str, open: bool = false, unread: bool = false, revealed: bool = false, hidden: u64 = 0,
+    top: i64 = 0, h: i64 = 0, body_height: i64 = 28, measure: i64 = 0,
+    text: str = "", lines: Vec<TextLine> = [], file: str = "",
+    ready: bool = false, failed: bool = false, unsafe_body: bool = false,
+    truncated: bool = false, more: bool = false, quoted: bool = false
+}
+
+priv struct ThreadFlow {
+    index: ThreadIndex = ThreadIndex {},
+    rows: Vec<InlineMail> = [], dirty: bool = true, focus: bool = true, arrival: str = "",
+    unfold: bool = false, resized: bool = true, height: i64 = 0, width: i64 = 0,
+    first: u64 = 0, end: u64 = 0, total: i64 = 0, lead: i64 = 0,
+    selected: str = "", pin: str = "", pin_y: i64 = 0, target: str = "", follow: Action = .None,
+    folding: str = "", version: u64 = 0, from: i64 = 0, active_extra: i64 = 0,
+    published: Option<InlineMail> = .None
+}
+
+priv fn thread_file(m: Mail) -> str {
+    let n = m.attachments.len()
+    if n == 0 || m.auth_failed || m.misleading_link { return "" }
+    if n > 1 { return "$n attachments" }
+    bounded(safe_filename(m.attachments[0].name), 120)
+}
+
+priv fn inline_letter(mut row: InlineMail, m: Mail) {
+    row.ready = true
+    row.failed = false
+    row.measure = 0
+    row.text = ""
+    row.file = thread_file(m)
+    row.lines.clear()
+    row.unsafe_body = m.auth_failed || m.misleading_link
+    if row.unsafe_body { return }
+    let slice = reply_slice(m)
+    let end = m.body.floor_char_boundary(std.num.min(slice.end, slice.start + INLINE_MAIL_BYTES))
+    row.text = m.body[slice.start..end].trim().clone()
+    row.quoted = folded_reply(slice)
+    row.truncated = end < slice.end || !m.paper.is_empty() || !m.pictures.is_empty()
+}
+
+priv fn thread_mode(s: App) -> bool {
+    s.page == .Reader && multiple_parts(s.conversation) && s.current < s.store.mail.len() &&
+        s.conversation.parts[s.conversation.current].id == s.store.mail[s.current].id &&
+        s.conversation.id == s.store.mail[s.current].thread
+}
+
+priv fn nearby_body(s: App, j: Job) -> Option<u64> {
+    let group = s.conversation
+    if j.task != .ThreadBody || !thread_mode(s) || s.current >= s.store.mail.len() ||
+        s.accounts.serial != j.page || s.store.account != j.query || s.accounts.target.is_some() ||
+        group.revision != j.generation || group.id != s.store.mail[s.current].thread ||
+        group.flow.dirty || group.flow.end > group.flow.rows.len() { return .None }
+    for i in group.flow.first..group.flow.end {
+        let row = group.flow.rows[i]
+        if row.id == j.id && row.thread == j.aux && row.open && !row.ready && i != group.current &&
+            i < group.parts.len() && group.parts[i].id == j.id && group.parts[i].thread == j.aux &&
+            selectable_part(s, j.id) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn missing_sibling(mut s: App, job: Job) {
+    if nearby_body(s, job) is .Some(i) {
+        s.conversation.flow.rows[i].failed = true
+        s.conversation.flow.rows[i].measure = 0
+    }
+}
+
+priv fn receive_sibling(mut s: App, job: Job, root: std.json.Cursor) {
+    let i = nearby_body(s, job) ?? return
+    let result = parse_gmail(root, s.offset, true) ?? return missing_sibling(mut s, job)
+    let m = result.mail
+    if m.id != job.id || m.thread != job.aux || !can_read_part(m) || !m.loaded ||
+        !linked_part(s, m) { missing_sibling(mut s, job); return }
+    inline_letter(mut s.conversation.flow.rows[i], m)
+    s.conversation.parts[i].file = s.conversation.flow.rows[i].file.clone()
+    if !s.conversation.parts[i].file.is_empty() && m.snippet.trim().is_empty() {
+        s.conversation.parts[i].preview = ""
+    }
+}
+
+// Only one visible sibling request can wait for the worker. On a fast
+// scroll, discard the obsolete queued request before adding its successor.
+priv fn request_sibling(mut s: App, first: u64, end: u64) {
+    if s.sample || s.sheet.open || s.accounts.target.is_some() || !thread_mode(s) { return }
+    if s.sync.active is .Some(active) && active.task == .ThreadBody { return }
+    for j in s.sync.pending {
+        if j.task == .ThreadBody && nearby_body(s, j).is_some() { return }
+    }
+    s.sync.pending.retain { j => j.task != .ThreadBody }
+    let index = s.conversation.flow.end
+    let score = index + 1
+    // Prefer the newest visible reply while still loading both directions.
+    let cursor = s.conversation.flow.end
+    while cursor > s.conversation.flow.first {
+        cursor -= 1
+        let i = cursor
+        let row = s.conversation.flow.rows[i]
+        if i == s.conversation.current || !row.open || row.ready || row.failed || !valid_id(row.id) { continue }
+        let distance = if i < first { first - i } else if i >= end { i - end + 1 } else { 0u64 }
+        if distance >= score || !selectable_part(s, row.id) { continue }
+        if s.sync.paused {
+            let at = s.library.lookup.get_str(row.id) ?? continue
+            if !local_mail(s) || s.library.entries[at].body == 0 { continue }
+        }
+        index = i
+        score = distance
+        if score == 0 { break }
+    }
+    if index == s.conversation.flow.end { return }
+    let row = s.conversation.flow.rows[index]
+    let job = Job { task: .ThreadBody, id: row.id.clone(), aux: row.thread.clone(), generation: s.conversation.revision,
+        page: s.accounts.serial, query: s.store.account.clone(), request: message_get(row.id, true) }
+    // Queued from layout, after this frame's worker pass. Request a
+    // single wake so reading offline never depends on another mouse event.
+    if s.sync.active.is_none() || local_mail(s) { s.sync.continue_cache = true }
+    enqueue(mut s, move job)
+}

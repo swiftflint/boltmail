@@ -1,0 +1,272 @@
+namespace boltmail
+
+test "selection starts in place, reverses from the visible position and stops scheduling frames" {
+    let c = MotionClock { enabled: true, now: 100 }
+    let a = rect(18, 12, 72, 30)
+    let b = rect(178, 52, 120, 30)
+    let pos = Slide {}
+    slide(mut c, mut pos, a, 160)
+    assert pos.value == a && c.next == 0
+    slide(mut c, mut pos, b, 160)
+    assert pos.value == a && c.next == 116
+    c = MotionClock { enabled: true, now: 180 }
+    slide(mut c, mut pos, b, 160)
+    let middle = pos.value
+    assert middle == rect(158, 47, 114, 30)
+    slide(mut c, mut pos, a, 160)
+    assert pos.value == middle && pos.origin == middle
+    c = MotionClock { enabled: true, now: 340 }
+    slide(mut c, mut pos, a, 160)
+    assert pos.value == a && c.next == 0
+}
+
+test "hover and press end on time, with the earliest ending transition taking precedence" {
+    let m = Motion {}
+    let s = App {}
+    begin_motion(mut m, s, .None, 0, false)
+    assert m.clock.next == 0
+    begin_motion(mut m, s, .Refresh, 100, false)
+    assert m.hover_in > 0 && m.hover_in < 1000 && m.clock.next == 116
+    press_feedback(mut m, .Theme, 195)
+    begin_motion(mut m, s, .Refresh, 195, false)
+    assert m.pressure == 1000 && m.clock.next == 202
+    begin_motion(mut m, s, .Theme, 210, false)
+    assert m.cool == .Refresh && m.hover_out > 0 && m.hot == .Theme
+    begin_motion(mut m, s, .Theme, 330, false)
+    assert m.hover_in == 1000 && m.hover_out == 0 && m.pressure == 0 && m.clock.next == 0
+}
+
+test "sidebar, switches, popovers and composer use bounded motion and settle together" {
+    let m = Motion {}
+    let s = App { w: 1140, h: 708 }
+    begin_motion(mut m, s, .None, 0, false)
+    assert switch_position(mut m, .Density, false) == 0
+    s.prefs.collapsed = true
+    s.popup = .View
+    begin_motion(mut m, s, .None, 100, false)
+    assert m.panel.value.w == 234 && m.rise == 5
+    assert switch_position(mut m, .Density, true) == 0
+    begin_motion(mut m, s, .None, 160, false)
+    assert m.panel.value.w > 58 && m.panel.value.w < 234
+    let current = switch_position(mut m, .Density, true)
+    assert current > 0 && current < 1000
+    begin_motion(mut m, s, .None, 161, false)
+    assert switch_position(mut m, .Density, false) == current
+    begin_motion(mut m, s, .None, 320, false)
+    assert switch_position(mut m, .Density, false) == 0
+    assert m.panel.value.w == 58 && m.rise == 0 && m.clock.next == 0
+    s.popup = .None
+    s.page = .Compose
+    begin_motion(mut m, s, .None, 400, false)
+    assert m.entry == 8 && m.clock.next == 416
+    begin_motion(mut m, s, .None, 555, false)
+    assert m.entry == 0 && m.clock.next == 0
+}
+
+test "system and app preferences, resize and backgrounding cancel in-flight motion immediately" {
+    for i in 0..4 {
+        let m = Motion {}
+        let s = App { w: 1100, h: 708 }
+        begin_motion(mut m, s, .None, 0, false)
+        s.prefs.collapsed = true
+        press_feedback(mut m, .Theme, 50)
+        begin_motion(mut m, s, .Theme, 50, false)
+        assert m.clock.next > 0
+        m.reduced = i == 0
+        s.prefs.reduce_motion = i == 1
+        s.foreground = i != 2
+        s.popup = .Account
+        begin_motion(mut m, s, .Account, 90, i == 3)
+        assert m.clock.next == 0 && m.rise == 0 && m.pressure == 0
+        assert m.hover_in == 1000 && m.panel.value.w == 58
+        m.reduced = false
+        s.prefs.reduce_motion = false
+        s.foreground = true
+        begin_motion(mut m, s, .Account, 101, false)
+        assert m.clock.next == 0
+    }
+}
+
+test "a manual refresh turns once, even if clicked repeatedly, and respects reduced motion" {
+    let m = Motion {}
+    let s = App {}
+    begin_motion(mut m, s, .None, 0, false)
+    press_feedback(mut m, .Refresh, 100)
+    begin_motion(mut m, s, .None, 100, false)
+    assert m.turn == 0 && m.clock.next == 116
+    begin_motion(mut m, s, .None, 200, false)
+    let angle = m.turn
+    assert angle > 0 && angle < 1000
+    press_feedback(mut m, .Refresh, 210)
+    begin_motion(mut m, s, .None, 210, false)
+    assert m.turn > angle
+    begin_motion(mut m, s, .None, 480, false)
+    assert m.turn == 1000 && m.clock.next == 0
+    m.reduced = true
+    press_feedback(mut m, .Refresh, 500)
+    begin_motion(mut m, s, .None, 500, false)
+    assert m.turn == 1000 && m.clock.next == 0
+}
+
+test "one digit rolls per elapsed send second and skips lost frames without a timer tail" {
+    let m = Motion {}
+    let s = App { seconds: 200, fraction: 925, toast: "Sending in", undo_send: "outgoing", toast_end: 209 }
+    s.queue.push(Queued { id: "outgoing", when: 208, fraction: 925, immediate: true, draft: Draft {} })
+    begin_motion(mut m, s, .None, 0, false)
+    assert m.digit == 8 && m.roll == 1000 && m.clock.next == 0
+    s.seconds = 201
+    s.fraction = 924
+    begin_motion(mut m, s, .None, 999, false)
+    assert m.digit == 8 && m.clock.next == 0
+    s.fraction = 925
+    begin_motion(mut m, s, .None, 1000, false)
+    assert m.digit == 7 && m.roll == 0 && m.clock.next == 1016
+    begin_motion(mut m, s, .None, 1100, false)
+    assert m.roll > 0 && m.roll < 1000 && m.notice == 0
+    begin_motion(mut m, s, .None, 1210, false)
+    assert m.roll == 1000 && m.clock.next == 0
+    s.seconds = 206
+    begin_motion(mut m, s, .None, 6000, false)
+    assert m.digit == 2 && m.clock.next == 0
+    s.prefs.reduce_motion = true
+    s.seconds = 207
+    begin_motion(mut m, s, .None, 7000, false)
+    assert m.digit == 1 && m.roll == 1000 && m.clock.next == 0
+    s.seconds = 208
+    s.fraction = 924
+    assert countdown(s) == 1
+    s.fraction = 925
+    assert countdown(s) == 0
+    s.seconds = 201
+    s.queue[0].immediate = false
+    assert countdown(s) == 0
+}
+
+test "Inbox and Calendar settle from opposite sides and respect interruption and reduced motion" {
+    let m = Motion {}
+    let s = App { w: 1140, h: 708 }
+    begin_motion(mut m, s, .None, 0, false)
+    assert m.workspace == 1000 && m.travel == 0 && m.clock.next == 0
+    s.page = .Calendar
+    begin_motion(mut m, s, .None, 100, false)
+    assert m.travel == 8 && m.workspace == 0 && m.clock.next == 116
+    begin_motion(mut m, s, .None, 141, false)
+    assert m.travel > 0 && m.travel < 8 && m.workspace > 0 && m.workspace < 1000
+    s.page = .Mail
+    begin_motion(mut m, s, .None, 142, false)
+    assert m.travel == -8 && m.workspace == 0 && m.clock.next == 158
+    begin_motion(mut m, s, .None, 326, false)
+    assert m.travel == 0 && m.workspace == 1000 && m.clock.next == 0
+    s.page = .Calendar
+    s.prefs.reduce_motion = true
+    begin_motion(mut m, s, .None, 350, false)
+    assert m.travel == 0 && m.workspace == 1000 && m.clock.next == 0
+    s.prefs.reduce_motion = false
+    s.page = .Mail
+    begin_motion(mut m, s, .None, 380, false)
+    s.foreground = false
+    begin_motion(mut m, s, .None, 385, false)
+    assert m.travel == 0 && m.workspace == 1000 && m.clock.next == 0
+    s.foreground = true
+    begin_motion(mut m, s, .None, 390, false)
+    assert m.clock.next == 0
+}
+
+test "the selected tab stretches only between its endpoints and trades foreground color with its neighbor" {
+    let panel = Slide {}
+    let c = MotionClock { enabled: true, now: 100 }
+    let a = rect(234, 8, 102, 40)
+    let b = rect(338, 8, 129, 40)
+    slide(mut c, mut panel, a, 184)
+    slide(mut c, mut panel, b, 184)
+    assert tab_outline(panel) == a
+    assert tab_weight(a, a.x, a.w) == 1000 && tab_weight(a, b.x, b.w) == 0
+    c.now = 140
+    slide(mut c, mut panel, b, 184)
+    let middle = tab_outline(panel)
+    assert middle.w > panel.value.w && middle.x >= a.x && middle.x + middle.w <= b.x + b.w
+    assert tab_weight(middle, a.x, a.w) > 0 && tab_weight(middle, b.x, b.w) > 0
+    c.now = 284
+    slide(mut c, mut panel, b, 184)
+    assert tab_outline(panel) == b && tab_weight(b, b.x, b.w) == 1000
+}
+
+test "the sheet expands from its writing surface into a full tab and can finish instantly" {
+    let m = Motion {}
+    let s = App { store: sample_account(29001080), w: 1140, h: 708 }
+    begin_motion(mut m, s, .None, 0, false)
+    write_message(mut s, .New)
+    begin_motion(mut m, s, .None, 10, false)
+    assert m.sheet.visible && m.sheet.lift > 0
+    begin_motion(mut m, s, .None, 238, false)
+    let before = m.sheet.panel.value
+    expand_sheet(mut s)
+    let goal = writing_panel(s)
+    begin_motion(mut m, s, .None, 240, false)
+    assert m.sheet.growing && !m.sheet.visible && m.sheet.panel.value.w == before.w
+    begin_motion(mut m, s, .None, 284, false)
+    assert m.sheet.panel.value.w > before.w && m.sheet.panel.value.w < goal.w
+    begin_motion(mut m, s, .None, 432, false)
+    assert !m.sheet.growing && m.sheet.level == 0 && m.clock.next == 0
+    write_message(mut s, .New)
+    begin_motion(mut m, s, .None, 460, false)
+    expand_sheet(mut s)
+    s.prefs.reduce_motion = true
+    begin_motion(mut m, s, .None, 499, false)
+    assert !m.sheet.growing && m.sheet.level == 0 && m.clock.next == 0
+}
+
+test "reply sheets glide to the right while keeping their header before settling" {
+    let m = Motion {}
+    let s = App { store: sample_account(29001080), w: 1140, h: 708 }
+    rebuild_mail(mut s)
+    read_message(mut s, 2)
+    begin_motion(mut m, s, .None, 0, false)
+    write_message(mut s, .Reply)
+    begin_motion(mut m, s, .None, 10, false)
+    begin_motion(mut m, s, .None, 221, false)
+    let before = m.sheet.panel.value
+    expand_sheet(mut s)
+    let goal = writing_panel(s)
+    begin_motion(mut m, s, .None, 223, false)
+    assert m.sheet.panel.value == before && m.sheet.growing
+    begin_motion(mut m, s, .None, 268, false)
+    assert m.sheet.panel.value.x > before.x && m.sheet.panel.value.x < goal.x
+    assert m.sheet.panel.value.w < before.w && m.sheet.panel.value.w > goal.w
+    begin_motion(mut m, s, .None, 419, false)
+    assert m.sheet.panel.value == goal && !m.sheet.growing && m.clock.next == 0
+}
+
+test "account transitions arrive in slot order, stagger only visible mail and settle without a timer" {
+    let s = App { sample: false, foreground: true, w: 1140, h: 700 }
+    s.accounts.book.current = 1
+    let m = account_motion(s, 0, 100, false)
+    begin_motion(mut m, s, .None, 100, false)
+    assert m.workspace == 0 && m.travel == 11 && m.clock.next == 116
+    assert inbox_travel(mut m, 128) == 11
+    begin_motion(mut m, s, .None, 152, false)
+    let top = inbox_travel(mut m, 104)
+    let end = inbox_travel(mut m, 590)
+    assert top >= 0 && top < end && end < 11
+    begin_motion(mut m, s, .None, 320, false)
+    assert m.workspace == 1000 && m.account_direction == 0 && m.clock.next == 0
+    assert inbox_travel(mut m, 590) == 0 && m.clock.next == 0
+    m = account_motion(s, 2, 400, false)
+    begin_motion(mut m, s, .None, 400, false)
+    assert m.travel == -11
+    s.popup = .Account
+    begin_motion(mut m, s, .None, 410, false)
+    assert m.account_direction == 0 && m.travel == 0
+}
+
+test "account motion skips background, resize and reduced motion and forgets the previous selection" {
+    for mode in 0..4 {
+        let s = App { sample: false, foreground: mode != 0 }
+        s.prefs.reduce_motion = mode == 1
+        let m = account_motion(s, 2, 100, mode == 2)
+        begin_motion(mut m, s, .None, 100, mode == 3)
+        assert m.clock.next == 0 && m.account_direction == 0 && m.workspace == 1000
+        assert m.pressed == .None && m.hot == .None && m.cool == .None && m.nav.value.w == 0
+        assert inbox_travel(mut m, 400) == 0
+    }
+}

@@ -1,0 +1,178 @@
+namespace boltmail
+
+// A promise is a sentence in which its writer commits to a future action.
+// It is a reminder, never proof. Detection runs on this device, changes no
+// mail and contacts no model.
+priv struct Promise { text: str, due: i64 = 0 }
+
+priv const PROMISE_WINDOW: i64 = 30
+priv const PROMISE_LIMIT: u64 = 200
+
+priv const PROMISE_LEADS: [str; 8] = ["i'll ", "i will ", "we'll ", "we will ",
+    "i'm going to ", "i am going to ", "we're going to ", "i promise to "]
+
+priv const PROMISE_VERBS: [str; 34] = ["send ", "share ", "get back ", "get it ", "get this ", "get you ", "get the ", "follow up",
+    "finish ", "complete ", "review ", "call ", "email ", "reply ", "update ", "prepare ", "deliver ", "confirm ",
+    "check ", "look into ", "fix ", "forward ", "let you know", "pay ", "bring ", "have it ", "write ", "schedule ",
+    "book ", "arrange ", "submit ", "upload ", "return ", "draft "]
+
+// Only the newest text counts. Quoted history belongs to earlier messages.
+priv fn own_words(m: Mail) -> str {
+    if !m.loaded || m.body.is_empty() { return m.snippet.clone() }
+    let out = ""
+    let body = bounded(m.body, 4096)
+    for raw in body.split("\n") {
+        let row = raw.trim()
+        if row.starts_with(">") || row.contains("Original Message") ||
+            row.starts_with("On ") && row.ends_with("wrote:") { break }
+        if row.is_empty() { out.push("\n") } else { out.push(row); out.push(" ") }
+    }
+    move out
+}
+
+priv fn pledged(sentence: str) -> bool {
+    let text = sentence.replace("’", "'").ascii_lower_str()
+    // Questions and conditions are offers, not commitments.
+    if text.ends_with("?") || text.starts_with("if ") || text.contains(" if ") || text.contains("unless ") { return false }
+    for lead in PROMISE_LEADS {
+        let at = text.find(lead) ?? continue
+        if at > 0 {
+            let before = text.byte(at - 1)
+            if before >= 97 && before <= 122 { continue }
+        }
+        let rest = text[at + lead.len()..text.len()].clone()
+        for filler in ["also ", "then ", "definitely ", "personally ", "make sure to ", "try to "] {
+            if rest.starts_with(filler) { rest = rest[filler.len()..rest.len()].clone() }
+        }
+        for verb in PROMISE_VERBS { if rest.starts_with(verb) { return true } }
+    }
+    false
+}
+
+// A weekday is the next one after the message was sent. Zero means no date.
+priv fn promise_due(sentence: str, sent: i64) -> i64 {
+    for raw in sentence.ascii_lower_str().split_whitespace() {
+        let word = raw.trim_matches(".").trim_matches(",").trim_matches("!")
+        if word == "today" || word == "tonight" { return sent }
+        if word == "tomorrow" { return sent + 1 }
+        if word.len() < 6 { continue }
+        if notice_weekday(word) is .Some(day) {
+            let ahead = day - (sent - week_start(sent))
+            return sent + (if ahead <= 0 { ahead + 7 } else { ahead })
+        }
+    }
+    0
+}
+
+priv fn find_promise(m: Mail) -> Option<Promise> {
+    let text = own_words(m).replace(". ", ".\n").replace("! ", "!\n").replace("? ", "?\n")
+    for raw in text.split("\n") {
+        let sentence = clean_line(raw)
+        if sentence.len() < 12 || !pledged(sentence) || private_topic(sentence) { continue }
+        return .Some(Promise { text: bounded(sentence, 220), due: promise_due(sentence, day_of(m.when)) })
+    }
+    .None
+}
+
+priv fn promise_mail(s: App, i: u64) -> bool {
+    let m = s.store.mail[i]
+    if !can_read_part(m) || m.bulk || m.automated || m.report || m.auth_failed || !m.list_id.is_empty() ||
+        m.when <= s.now - PROMISE_WINDOW * DAY || s.prefs.promises_done.contains(m.id) { return false }
+    if m.flags.sent { return true }
+    // Services write “we’ll review” too. Only a person can owe you something.
+    m.invite.is_empty() && !m.calendar_hint && s.insights[i].group is .Personal | .Reply | .Priority &&
+        purpose(m, "${m.subject} ${m.snippet}".ascii_lower_str()) == .Letter
+}
+
+// Another message from the same writer settles a promise only when it hands
+// something over. A quick “thanks” leaves it open.
+priv fn hands_over(m: Mail) -> bool {
+    if !m.attachments.is_empty() { return true }
+    let text = own_words(m).replace("’", "'").ascii_lower_str()
+    for cue in ["attached", "here's the", "here is the", "here are the", "as promised"] {
+        if text.contains(cue) { return true }
+    }
+    false
+}
+
+priv fn settled(s: App, i: u64) -> bool {
+    let m = s.store.mail[i]
+    if m.thread.is_empty() { return false }
+    for other in s.store.mail {
+        if other.thread == m.thread && other.when > m.when && other.flags.sent == m.flags.sent &&
+            can_read_part(other) && (m.flags.sent || other.address.eq_ignore_ascii_case(m.address)) &&
+            hands_over(other) { return true }
+    }
+    false
+}
+
+// Your own promises come first. Dated ones lead, earliest due date on top.
+priv fn open_promises(s: App) -> Vec<ReviewRow> {
+    let rows: Vec<ReviewRow> = []
+    for i in 0..std.num.min(s.store.mail.len(), s.insights.len()) {
+        if !promise_mail(s, i) { continue }
+        let found = find_promise(s.store.mail[i]) ?? continue
+        if settled(s, i) { continue }
+        let when = if found.due > 0 { found.due * DAY } else { s.store.mail[i].when + PROMISE_WINDOW * DAY }
+        rows.push(ReviewRow { kind: if s.store.mail[i].flags.sent { .Owed } else { .Promised }, index: i, when, rank: found.due })
+    }
+    rows.sort_by { a, b =>
+        if a.kind == b.kind { a.when.cmp(b.when) } else if a.kind == .Owed { .Less } else { .Greater }
+    }
+    move rows
+}
+
+priv fn promise_line(s: App, row: ReviewRow) -> str {
+    let found = find_promise(s.store.mail[row.index]) ?? return ""
+    if found.due == 0 { return found.text }
+    let today = day_of(s.now)
+    let due = if found.due < today { "Overdue since ${date_short(found.due)}" } else if found.due == today { "Due today" }
+        else if found.due == today + 1 { "Due tomorrow" } else { "Due ${day_title(found.due, today)}" }
+    "$due  ·  ${found.text}"
+}
+
+priv fn finish_promise(mut s: App, i: u64) {
+    if i >= s.store.mail.len() { return }
+    let id = s.store.mail[i].id.clone()
+    if !s.prefs.promises_done.contains(id) {
+        if s.prefs.promises_done.len() >= PROMISE_LIMIT { let _ = s.prefs.promises_done.remove(0) ?? return }
+        s.prefs.promises_done.push(id)
+    }
+    if s.page == .Review { prepare_review(mut s) }
+    note_change(mut s)
+    notice(mut s, "Promise marked as done")
+}
+
+priv fn agent_followups(s: App, name: str, args: std.json.Cursor) -> ToolReply needs { Platform } {
+    let limit = args.u64_or("limit", 10) ?? 10
+    let items: Vec<str> = []
+    if name == "mail_waiting" {
+        if !s.prefs.share_folders { return tool_error("Sent mail access is off. The user can turn on Include Sent and Drafts in Boltmail Settings → Agents.") }
+        let q = begin_scan(s, .Waiting, args.i64_or("days", 5) ?? 5, WAIT_LIMIT)
+        scan_mail(s, mut q, 0)
+        for row in q.rows {
+            let m = row.mail
+            let info = mail_insight(s, m)
+            if !info.code.is_empty() || !agent_allowed(s, m, info.group) { continue }
+            let days = day_of(s.now) - day_of(m.when)
+            items.push("{\"daysWaiting\":$days,\"item\":${shared_mail(s, m, info.group, false)}}")
+            if items.len() >= limit { break }
+        }
+        return agent_items(s, items)
+    }
+    for row in open_promises(s) {
+        let m = s.store.mail[row.index]
+        if !agent_visible(s, row.index) { continue }
+        let detail = ""
+        // The sentence is message text, so it needs the same grant as mail_get.
+        let status = agent_text_status(s, m)
+        if status == "cached" {
+            let found = find_promise(m) ?? continue
+            detail = ",\"promise\":${quote(found.text)}"
+        }
+        if row.rank > 0 { detail.push(",\"due\":${quote(iso(row.rank))},\"overdue\":${row.rank < day_of(s.now)}") }
+        items.push("{\"madeBy\":\"${if row.kind == .Owed { "you" } else { "them" }}\",\"textStatus\":${quote(status)}$detail,\"item\":${shared_mail(s, m, s.insights[row.index].group, false)}}")
+        if items.len() >= limit { break }
+    }
+    agent_items(s, items)
+}

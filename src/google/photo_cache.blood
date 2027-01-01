@@ -1,0 +1,302 @@
+namespace boltmail
+
+// The encrypted index contains no bearer tokens or remote photo URLs.
+// A stable address-to-slot mapping keeps the redraw path to a hash lookup.
+// The same stamp is stored in each encrypted file so an interrupted index
+// update cannot put the wrong face next to a message.
+priv const PHOTO_LIMIT: u64 = 1024
+priv const PHOTO_BYTES: u64 = 16384
+priv const PHOTO_MISS_LIMIT: u64 = 4096
+
+@derive(std.Json)
+priv struct PhotoRecord {
+    key: str, stamp: str, rank: u64, refreshed: i64, stored: bool = false
+}
+
+@derive(std.Json)
+priv struct MissingPhoto { key: str, until: i64 }
+
+@derive(std.Json)
+priv struct PhotoBook {
+    account: str = "", name: str = "", entries: Vec<PhotoRecord> = [], misses: Vec<MissingPhoto> = []
+}
+
+priv struct PhotoNeed {
+    key: str, cached: bool, external: bool = false, company: str = ""
+}
+
+priv fn photo_slot(index: u64) -> i32 { PORTRAITS + 1 + index.to_i32() }
+
+priv fn photo_key(photos: Portraits, index: u64) -> str {
+    if index >= photos.book.entries.len() { return "" }
+    photos.book.entries[index].key.clone()
+}
+
+priv fn photo_disk(s: App) -> bool {
+    !s.sample && !s.sync.session_only && s.prefs.keep_cache && !s.sync.storage.is_empty() && !s.bound.is_empty()
+}
+
+priv fn save_photo_index(mut s: App) -> bool needs { Platform } {
+    if !s.photos.changed || !photo_disk(s) { return true }
+    s.photos.book.account = s.bound.clone()
+    if !save_slot(PORTRAITS, std.json.encode(s.photos.book)) { return false }
+    s.photos.changed = false
+    s.photos.unsaved = 0
+    true
+}
+
+priv fn read_photo(s: App, index: u64) -> bool needs { Platform } {
+    if !photo_disk(s) || index >= s.photos.book.entries.len() { return false }
+    let item = s.photos.book.entries[index]
+    item.stored && load_face(index, item.stamp, photo_slot(index))
+}
+
+priv fn load_face(index: u64, stamp: str, dest: i32) -> bool needs { Platform } {
+    if index >= PHOTO_LIMIT || stamp.len() != 43 { return false }
+    let bytes: Vec<u8> = Vec.filled(PHOTO_BYTES + 43, 0)
+    let slot = photo_slot(index)
+    if Platform.read_private(slot, mut bytes) != bytes.len().to_i64() { return false }
+    for i in 0..43 { if bytes[i] != stamp.byte(i) { return false } }
+    Platform.portrait_put(dest, bytes[43..bytes.len()]) == 1
+}
+
+// A configured Logo.dev deployment uses the combined public photo switch.
+// Otherwise each service has an independent setting.
+priv fn company_icons_enabled(s: App) -> bool {
+    if s.photos.logo_key.is_empty() { s.prefs.company_icons } else { s.prefs.public_photos }
+}
+
+priv fn photo_allowed(s: App, rank: u64) -> bool {
+    match rank {
+        0 => company_icons_enabled(s),
+        1 => s.prefs.public_photos,
+        2 | 3 => s.prefs.contact_photos,
+        4 => true,
+        _ => false
+    }
+}
+
+priv fn restore_photos(mut s: App) needs { Platform } {
+    if !photo_disk(s) { return }
+    let book = std.json.decode<PhotoBook>(read_slot(PORTRAITS)) ?? return
+    if !s.bound.eq_ignore_ascii_case(book.account) || book.entries.len() > PHOTO_LIMIT { return }
+    if book.misses.len() > PHOTO_MISS_LIMIT { book.misses.clear() }
+    s.photos.book = move book
+    for i in 0..s.photos.book.entries.len() {
+        let item = s.photos.book.entries[i]
+        if item.key.is_empty() || item.stamp.len() != 43 || !item.stored { continue }
+        if item.rank == 4 && !s.bound.eq_ignore_ascii_case(item.key) { continue }
+        if !photo_allowed(s, item.rank) { continue }
+        s.photos.lookup.put(item.key.clone(), i)
+        if item.rank == 4 { let _ = read_photo(s, i) }
+    }
+}
+
+priv fn clear_photo_files(mut s: App) -> bool needs { Platform } {
+    s.library.photo_scan = PhotoScan {}
+    s.photos.book.misses.clear()
+    let ok = clear_contact_cache()
+    ok = save_slot(PORTRAITS, "") && ok
+    // Include any thumbnail written before a crash or a failed index commit.
+    for i in 0..PHOTO_LIMIT {
+        if Platform.save_private(photo_slot(i), "") != 1 { ok = false }
+    }
+    for item in mut s.photos.book.entries { item.stored = false }
+    ok
+}
+
+priv fn forget_photos(mut s: App) -> bool needs { Platform, Network } {
+    cancel_photos(mut s)
+    let _ = Platform.portrait_put(-1, "")
+    let cleared = clear_photo_files(mut s)
+    s.photos.book = PhotoBook {}
+    s.photos.lookup.clear()
+    cleared
+}
+
+priv fn next_photo_index(photos: Portraits, key: str) -> u64 {
+    if photos.lookup.get_cloned_str(key) is .Some(i) { return i }
+    let records = photos.book.entries
+    if records.len() < PHOTO_LIMIT { return records.len() }
+    let candidate: u64 = 0
+    for i in 0..records.len() {
+        if records[i].rank == 4 { continue }
+        if records[i].key.is_empty() { return i }
+        if records[candidate].rank == 4 || records[i].refreshed < records[candidate].refreshed { candidate = i }
+    }
+    candidate
+}
+
+priv fn save_photo(mut s: App, job: PhotoRequest, pixels: Vec<u8>) -> bool needs { Platform } {
+    if s.sample || pixels.len() != PHOTO_BYTES || job.key.is_empty() || !s.sync.verified { return false }
+    if job.rank == 4 && !job.key.eq_ignore_ascii_case(s.bound) { return false }
+    if !photo_allowed(s, job.rank) { return false }
+    let i = next_photo_index(s.photos, job.key)
+    let slot = photo_slot(i)
+    let stamp = pkce("${job.key}\n${job.url}") ?? return false
+    // Offscreen results belong on disk. Keep the 48 resident slots for visible rows.
+    let background = s.photos.background == job.key
+    if !background && Platform.portrait_put(slot, pixels) != 1 { return false }
+    let item = PhotoRecord { key: job.key.clone(), stamp: stamp.clone(), rank: job.rank, refreshed: s.seconds }
+    if photo_disk(s) {
+        let bytes = Vec.with_capacity_u8(PHOTO_BYTES + 43)
+        bytes.push_bytes(stamp)
+        bytes.push_bytes(pixels)
+        item.stored = Platform.save_private(slot, bytes) == 1
+    }
+    if background && !item.stored { return false }
+    if i < s.photos.book.entries.len() {
+        let old = photo_key(s.photos, i)
+        if old != job.key {
+            if background && !old.is_empty() { let _ = Platform.portrait_put(slot, "") }
+            let _ = s.photos.lookup.remove(old)
+        }
+        s.photos.book.entries[i] = move item
+    } else { s.photos.book.entries.push(move item) }
+    s.photos.lookup.put(job.key.clone(), i)
+    s.photos.changed = true
+    true
+}
+
+priv fn logo_domain(domain: str) -> bool {
+    if !email_address("mail@$domain") { return false }
+    let parts = domain.split(".")
+    for label in parts {
+        if label.len() > 63 || label.starts_with("-") || label.ends_with("-") { return false }
+    }
+    let zone = parts[parts.len() - 1]
+    if zone.len() < 2 { return false }
+    for ch in zone.chars() { if ch < 97 || ch > 122 { return false } }
+    for private in ["test", "local", "lan", "localhost", "invalid", "example", "internal", "corp", "onion", "arpa", "home"] {
+        if zone == private { return false }
+    }
+    for host in ["gmail.com", "googlemail.com", "outlook.com", "hotmail.com", "live.com", "yahoo.com",
+        "icloud.com", "me.com", "aol.com", "proton.me", "protonmail.com", "fastmail.com", "pm.me"] {
+        if service_domain(domain, host) { return false }
+    }
+    true
+}
+
+priv fn public_picture(key: str) -> str needs { Platform } {
+    if !email_address(key) { return "" }
+    let digest: Vec<u8> = Vec.filled(32, 0)
+    if Platform.sha256(key, mut digest) != 1 { return "" }
+    "https://gravatar.com/avatar/${std.enc.hex_str(digest)}?s=64&d=404&r=g"
+}
+
+priv fn external_photo(mut s: App, want: PhotoNeed) needs { Platform } {
+    if !want.external || !s.photos.directory_ready || photo_pending(s.photos, want.key) ||
+        (s.photos.failed.get_str(want.key) ?? 0) > s.seconds { return }
+    if want.key.starts_with("@") {
+        if !company_icons_enabled(s) || want.key != "@${want.company}" || !logo_domain(want.company) ||
+            !mark_for(want.company).is_empty() { return }
+        let url = if s.photos.logo_key.is_empty() {
+            "https://a.favicon.im/${want.company}?larger=true&throw-error-on-404=true"
+        } else {
+            "https://img.logo.dev/${want.company}?token=${encode(s.photos.logo_key)}&size=64&format=jpg&fallback=404"
+        }
+        s.photos.pending.push(PhotoRequest { kind: .Logo, url, key: want.key.clone() })
+        return
+    }
+    if !s.prefs.public_photos || !email_address(want.key) { return }
+    let url = public_picture(want.key)
+    if !url.is_empty() { s.photos.pending.push(PhotoRequest { kind: .Image, url, key: want.key.clone(), rank: 1 }) }
+}
+
+priv fn resolve_portraits(mut s: App, needs_photo: Vec<PhotoNeed>) -> bool needs { Platform } {
+    let redraw = false
+    for want in needs_photo {
+        let key = want.key
+        // A visible row can join an in-flight lookup and request its redraw.
+        if key == s.photos.background { s.photos.background = "" }
+        let hit = want.cached
+        let time: i64 = 0
+        let rank: u64 = 0
+        if s.photos.lookup.get_cloned_str(key) is .Some(i) {
+            let item = s.photos.book.entries[i]
+            time = item.refreshed
+            rank = item.rank
+            if !hit && read_photo(s, i) { redraw = true; hit = true }
+        }
+        if !s.sync.verified || s.sync.paused || s.sync.validating || s.photos.pending.len() >= 48 || photo_pending(s.photos, key) { continue }
+        if s.photos.sources.get_view_str(key) is .Some(source) {
+            if (s.photos.failed.get_str(key) ?? 0) > s.seconds { continue }
+            if hit && rank > source.rank { s.photos.checked.insert(key.clone()); continue }
+            if hit && rank == source.rank && time + 86400 > s.seconds {
+                let stamp = pkce("$key\n${source.url}") ?? continue
+                let index = s.photos.lookup.get_str(key) ?? continue
+                if stamp == s.photos.book.entries[index].stamp {
+                    s.photos.checked.insert(key.clone())
+                    continue
+                }
+            }
+            // Profile first, ahead of any unrequested contact pages.
+            let req = PhotoRequest { kind: .Image, url: source.url.clone(), key: key.clone(), rank: source.rank }
+            s.photos.pending.insert(0, move req) ?? continue
+        } else if !hit || rank < 2 && time + 604800 <= s.seconds { external_photo(mut s, want) }
+        else if s.photos.directory_ready { s.photos.checked.insert(key.clone()) }
+    }
+    redraw
+}
+
+priv fn remove_unused_photos(mut s: App) needs { Platform } {
+    apply_photo_misses(mut s)
+    for i in 0..s.photos.book.entries.len() {
+        let rank = s.photos.book.entries[i].rank
+        let remove = match rank {
+            4 => s.photos.scopes & FACE_PROFILE == 0,
+            3 => !s.prefs.contact_photos || s.photos.scopes & FACE_CONTACTS == 0,
+            2 => !s.prefs.contact_photos || s.photos.scopes & FACE_OTHERS == 0,
+            _ => !photo_allowed(s, rank)
+        }
+        if !remove || s.photos.book.entries[i].key.is_empty() { continue }
+        let key = photo_key(s.photos, i)
+        let _ = s.photos.lookup.remove(key)
+        let slot = photo_slot(i)
+        let _ = Platform.portrait_put(slot, "")
+        if s.photos.book.entries[i].stored { let _ = Platform.save_private(slot, "") }
+        s.photos.book.entries[i] = PhotoRecord { key: "", stamp: "", rank: 0, refreshed: 0 }
+        s.photos.changed = true
+    }
+    if s.photos.scopes & FACE_PROFILE == 0 {
+        s.photos.book.name = ""
+        s.photos.changed = true
+    }
+}
+
+priv fn photo_setting(mut s: App, action: Action) needs { Platform, Network } {
+    if action == .ContactPhotos && s.popup == .Connect {
+        if !s.sync.validating { s.photos.ask_contacts = !s.photos.ask_contacts }
+        return
+    }
+    if s.sample || s.page != .Settings { return }
+    if action == .CompanyIcons && s.photos.logo_key.is_empty() {
+        if !s.prefs.company_icons { s.popup = .AllowLogos; return }
+        s.prefs.company_icons = false
+    } else if action == .AllowLogos && s.popup == .AllowLogos && s.photos.logo_key.is_empty() {
+        s.prefs.company_icons = true
+        dismiss(mut s)
+    } else if action == .PublicPhotos {
+        if !s.prefs.public_photos { s.popup = .AllowPhotos; return }
+        s.prefs.public_photos = false
+    } else if action == .AllowPhotos {
+        if s.popup != .AllowPhotos { return }
+        s.prefs.public_photos = true
+        dismiss(mut s)
+    } else if action == .ContactPhotos {
+        if s.photos.scopes & (FACE_CONTACTS | FACE_OTHERS) == 0 {
+            s.photos.ask_contacts = true
+            s.popup = .Connect
+            return
+        }
+        s.prefs.contact_photos = !s.prefs.contact_photos
+    } else { return }
+    cancel_photos(mut s)
+    if !s.prefs.contact_photos && !s.sync.session_only && !s.sample && !clear_contact_cache() {
+        notice(mut s, "Couldn’t remove the saved contacts")
+    }
+    prepare_contact_cache(mut s)
+    remove_unused_photos(mut s)
+    refresh_photos(mut s)
+    note_change(mut s)
+}

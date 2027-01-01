@@ -1,0 +1,14 @@
+name = "boltmail-site"
+compatibility_date = "2026-01-15"
+workers_dev = true
+preview_urls = false
+# Add your own domain here before publishing:
+# routes = [{ pattern = "your-domain.example", custom_domain = true }]
+
+[assets]
+directory = "./dist"
+html_handling = "drop-trailing-slash"
+not_found_handling = "404-page"
+
+[observability]
+enabled = false

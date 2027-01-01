@@ -1,0 +1,241 @@
+namespace boltmail
+
+@derive(Copy, Eq)
+priv enum SelectSet { All, Read, Unread, None }
+
+@derive(std.Json)
+priv struct LabelPatch { add: str, remove: str, ids: Vec<str> = [] }
+
+priv struct Selection {
+    ids: Vec<str> = [], anchor: str = "", unread: bool = false, unstarred: bool = false,
+    inbox: bool = false, trash: bool = false, confirmation: Change = .Trash,
+    undo: Vec<LabelPatch> = [], generation: u64 = 0
+}
+
+priv fn pickable(m: Mail) -> bool { !m.flags.draft && !m.flags.scheduled }
+
+priv fn clear_picks(mut s: App) {
+    s.picks.ids.clear()
+    s.picks.anchor = ""
+    s.picks.unread = false
+    s.picks.unstarred = false
+    s.picks.inbox = false
+    s.picks.trash = false
+}
+
+priv fn include_pick(mut selection: Selection, m: Mail) {
+    selection.ids.push(m.id.clone())
+    selection.unread = selection.unread || m.flags.unread
+    selection.unstarred = selection.unstarred || !m.flags.starred
+    selection.inbox = selection.inbox || m.flags.inbox
+    selection.trash = selection.trash || m.flags.trash
+}
+
+// Reconcile stable message IDs after a sync. A new arrival must never join
+// an already reviewed set, even if "Select all" was used to create it.
+priv fn reconcile_picks(mut s: App) {
+    if s.picks.ids.is_empty() { return }
+    let ids = std.mem.replace(mut s.picks.ids, [])
+    let anchor = s.picks.anchor.clone()
+    clear_picks(mut s)
+    for i in s.rows {
+        let m = s.store.mail[i]
+        if pickable(m) && ids.contains(m.id) { include_pick(mut s.picks, m) }
+    }
+    if s.picks.ids.contains(anchor) { s.picks.anchor = anchor }
+    if s.picks.ids.is_empty() && (s.popup is .SelectSet | .SelectTags | .BulkConfirm) { dismiss(mut s) }
+}
+
+priv fn pick_set(mut s: App, set: SelectSet) {
+    clear_picks(mut s)
+    if s.page != .Mail || set == .None { return }
+    for i in s.rows {
+        let m = s.store.mail[i]
+        if !pickable(m) || set == .Unread && !m.flags.unread || set == .Read && m.flags.unread { continue }
+        include_pick(mut s.picks, m)
+    }
+    if !s.picks.ids.is_empty() { s.picks.anchor = s.picks.ids[0].clone() }
+}
+
+priv fn pick_mail(mut s: App, index: u64, range: bool) {
+    if s.page != .Mail || index >= s.store.mail.len() || !pickable(s.store.mail[index]) { return }
+    let id = s.store.mail[index].id.clone()
+    let anchor = s.selected
+    let at = s.rows.len()
+    for i in 0..s.rows.len() {
+        if s.rows[i] == index { at = i }
+        if s.store.mail[s.rows[i]].id == s.picks.anchor { anchor = i }
+    }
+    if at == s.rows.len() { return }
+    s.selected = at
+    if range && anchor < s.rows.len() {
+        let old = s.picks.anchor.clone()
+        clear_picks(mut s)
+        for i in std.num.min(anchor, at)..std.num.max(anchor, at) + 1 {
+            let m = s.store.mail[s.rows[i]]
+            if pickable(m) { include_pick(mut s.picks, m) }
+        }
+        s.picks.anchor = if old.is_empty() { s.store.mail[s.rows[anchor]].id.clone() } else { old }
+    } else if s.picks.ids.contains(id) {
+        s.picks.ids.retain { v => v != id }
+        if s.picks.ids.is_empty() { clear_picks(mut s) } else { reconcile_picks(mut s) }
+    } else {
+        include_pick(mut s.picks, s.store.mail[index])
+        s.picks.anchor = id
+    }
+    if s.searching && !s.picks.ids.is_empty() { s.menu_choice = -2 }
+}
+
+priv fn selection_read(s: App) -> Change { if s.picks.unread { .Read } else { .Unread } }
+priv fn selection_star(s: App) -> Change { if s.picks.unstarred { .Star } else { .Unstar } }
+
+priv fn selection_shortcut(s: App, id: str) -> Action {
+    match id {
+        "pick" | "select-alt" | "open" if s.selected < s.rows.len() => .PickMail(s.rows[s.selected]),
+        "archive" => .Bulk(if s.picks.inbox { .Archive } else { .Inbox }),
+        "star" => .Bulk(selection_star(s)), "read" => .Bulk(selection_read(s)),
+        "tag" => .SelectTags, "spam" => .Bulk(.Spam), "trash" | "trash-alt" => .Bulk(.Trash), _ => .None
+    }
+}
+
+priv fn mail_has(m: Mail, id: str) -> bool {
+    match id {
+        "UNREAD" => m.flags.unread, "INBOX" => m.flags.inbox, "STARRED" => m.flags.starred,
+        "TRASH" => m.flags.trash, "SPAM" => m.flags.spam, _ => m.labels.contains(id)
+    }
+}
+
+priv fn put_mail_label(mut m: Mail, id: str, on: bool) {
+    if id.is_empty() { return }
+    match id {
+        "UNREAD" => m.flags.unread = on, "INBOX" => m.flags.inbox = on,
+        "STARRED" => m.flags.starred = on, "TRASH" => m.flags.trash = on,
+        "SPAM" => m.flags.spam = on, _ => {}
+    }
+    if on && !m.labels.contains(id) { m.labels.push(id.clone()) }
+    if !on { m.labels.retain { label => label != id } }
+}
+
+priv fn patch_for(m: Mail, op: Change) -> (str, str) {
+    let location = if m.flags.trash { "TRASH" } else if m.flags.spam { "SPAM" } else if m.flags.inbox { "INBOX" } else { "" }
+    match op {
+        .Read => ("", "UNREAD"), .Unread => ("UNREAD", ""),
+        .Star => ("STARRED", ""), .Unstar => ("", "STARRED"),
+        .Archive => ("", "INBOX"), .Inbox | .Restore => ("INBOX", location),
+        .Spam => ("SPAM", location), .Trash => ("TRASH", location), _ => ("", "")
+    }
+}
+
+priv fn push_patch(mut groups: Vec<LabelPatch>, m: Mail, add: str, remove: str) {
+    if add == remove || !pickable(m) || !valid_id(m.id) { return }
+    if !add.is_empty() && mail_has(m, add) || !remove.is_empty() && !mail_has(m, remove) { return }
+    for group in mut groups {
+        if group.add == add && group.remove == remove { group.ids.push(m.id.clone()); return }
+    }
+    groups.push(LabelPatch { add: add.clone(), remove: remove.clone(), ids: [m.id.clone()] })
+}
+
+priv fn patch_rows(mut s: App, ids: Vec<str>, add: str, remove: str) {
+    for id in ids {
+        let i = find_mail(s.store.mail, id) ?? continue
+        let m = s.store.mail[i]
+        if !add.is_empty() && mail_has(m, add) || !remove.is_empty() && !mail_has(m, remove) { continue }
+        put_mail_label(mut s.store.mail[i], remove, false)
+        put_mail_label(mut s.store.mail[i], add, true)
+    }
+}
+
+priv fn run_patches(mut s: App, groups: Vec<LabelPatch>, generation: u64) -> u64 {
+    let count: u64 = 0
+    for change in groups {
+        patch_rows(mut s, change.ids, change.add, change.remove)
+        count += change.ids.len()
+        if !s.sample {
+            let req = batch_labels(change)
+            enqueue(mut s, Job { task: .Bulk, request: req, id: change.add.clone(), aux: change.remove.clone(),
+                ids: change.ids.clone(), generation })
+        }
+    }
+    clear_picks(mut s)
+    rebuild_mail(mut s)
+    note_change(mut s)
+    count
+}
+
+priv fn selected_tag_count(s: App, id: str) -> u64 {
+    let count: u64 = 0
+    for i in s.rows {
+        let m = s.store.mail[i]
+        if m.labels.contains(id) && s.picks.ids.contains(m.id) { count += 1 }
+    }
+    count
+}
+
+priv fn apply_many(mut s: App, op: Change, label: str, remove: bool) {
+    if s.picks.ids.is_empty() || s.page != .Mail { return }
+    let groups: Vec<LabelPatch> = []
+    for id in s.picks.ids {
+        let i = find_mail(s.store.mail, id) ?? continue
+        let m = s.store.mail[i]
+        if label.is_empty() {
+            if op == .Spam && (m.flags.sent || m.flags.trash) { continue }
+            let (add, drop) = patch_for(m, op)
+            push_patch(mut groups, m, add, drop)
+        } else if !m.flags.spam && !m.flags.trash {
+            if remove { push_patch(mut groups, m, "", label) }
+            else { push_patch(mut groups, m, label, "") }
+        }
+    }
+    dismiss(mut s)
+    if groups.is_empty() { notice(mut s, "No changes needed"); return }
+    s.revision += 1
+    let generation = s.revision
+    let count = run_patches(mut s, groups, generation)
+    let name = if label.is_empty() { change_notice(op) } else if remove { "Label removed" } else { "Label added" }
+    notice(mut s, "$name  ·  $count")
+    s.picks.undo = move groups
+    s.picks.generation = generation
+    s.toast_end = s.seconds + 8
+}
+
+priv fn undo_many(mut s: App) {
+    if s.seconds >= s.toast_end { return }
+    let inverse: Vec<LabelPatch> = []
+    for change in s.picks.undo {
+        for id in change.ids {
+            let i = find_mail(s.store.mail, id) ?? continue
+            push_patch(mut inverse, s.store.mail[i], change.remove, change.add)
+        }
+    }
+    if inverse.is_empty() { notice(mut s, "Selection changed. Nothing to undo."); return }
+    let generation = s.picks.generation
+    let count = run_patches(mut s, inverse, generation)
+    notice(mut s, "Undone  ·  $count")
+}
+
+priv fn selection_action(mut s: App, choice: Action, input: Input) {
+    match choice {
+        .ChooseMail(value) => pick_set(mut s, value),
+        .PickMail(i) => pick_mail(mut s, i, input.kind != KEY && input.mods & SHIFT != 0),
+        .SelectSet | .SelectTags => {
+            s.tags = TagPicker {}
+            s.menu_x = input.x
+            s.menu_y = input.y + 16
+            s.menu_choice = -1
+            s.menu_scroll = 0
+            s.popup = if choice == .SelectSet { .SelectSet } else { .SelectTags }
+        },
+        .Bulk(op) => {
+            if op == .Trash || op == .Spam { s.picks.confirmation = op; s.popup = .BulkConfirm }
+            else { apply_many(mut s, op, "", false) }
+        },
+        .ConfirmBulk => { let op = s.picks.confirmation; apply_many(mut s, op, "", false) },
+        .GroupLabel(i) => {
+            if i >= s.store.labels.len() { return }
+            let id = s.store.labels[i].id.clone()
+            let remove = selected_tag_count(s, id) == s.picks.ids.len()
+            apply_many(mut s, .Archive, id, remove)
+        },
+        _ => {}
+    }
+}

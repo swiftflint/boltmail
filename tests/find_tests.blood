@@ -1,0 +1,114 @@
+namespace boltmail
+
+test "quoted local queries match intact phrases and exclude spam unless requested" {
+    let store = sample_account(29001080)
+    let rows = rows_for(store.mail, .Search, "from:\"priya bennett\" \"print samples\" -is:read", false)
+    assert rows.len() == 1 && store.mail[rows[0]].id == "m2"
+    assert rows_for(store.mail, .Search, "subject:\"Studio visit\" after:2020/01/01 before:2030-01-01", false).len() == 3
+    store.mail[2].flags.spam = true
+    assert rows_for(store.mail, .Search, "from:priya is:unread", false).is_empty()
+    assert rows_for(store.mail, .Search, "in:spam from:priya", false).len() == 1
+}
+
+test "Quick Find stays local, tracks the selected id across inserts and restores focus on close" {
+    let s = App { store: sample_account(29001080), sample: false }
+    rebuild_mail(mut s)
+    s.list_scroll = 75
+    s.selected = 4
+    quick_find(mut s)
+    replace_selection(mut s.finder.form, "studio")
+    find_local(mut s, false)
+    move_result(mut s, 1)
+    let id = s.finder.anchor.clone()
+    assert !id.is_empty() && found_mail(s).is_some()
+    let fresh = sample_message("m99", "Studio", "new@example.com", "Studio news", "Hey", "", s.now + 3, true, false)
+    s.store.mail.insert(0, move fresh) ?? return assert_failed()
+    rebuild_mail(mut s)
+    assert s.finder.anchor == id
+    let i = found_mail(s) ?? return assert_failed()
+    assert s.store.mail[i].id == id
+    assert s.sync.pending.is_empty() && s.sync.search_due == 0
+    dismiss(mut s)
+    assert s.finder.form.fields.is_empty() && s.list_scroll == 75
+}
+
+test "expanding search submits the original query only on request" {
+    let s = App { sample: false, store: sample_account(29001080) }
+    rebuild_mail(mut s)
+    quick_find(mut s)
+    let query = "from:priya \"print samples\""
+    replace_selection(mut s.finder.form, query)
+    find_local(mut s, false)
+    assert s.sync.pending.is_empty()
+    search_all(mut s)
+    assert s.searching && s.popup == .None && s.query == query
+    assert s.sync.pending.len() == 1 && s.sync.pending[0].query == query
+}
+
+priv fn ask_locally(mut s: App, value: str) {
+    if s.popup != .Find { quick_find(mut s) }
+    focus_field(mut s.finder.form, 0, true)
+    replace_selection(mut s.finder.form, value)
+    find_local(mut s, false)
+}
+
+test "Quick Find grounds natural questions in mail, shipments and the calendar without network calls" {
+    let now = 29001080
+    let s = App { store: sample_account(now), sample: false, now }
+    rebuild_mail(mut s)
+    ask_locally(mut s, "files from Priya")
+    assert s.finder.rows.len() == 1 && s.finder.anchor == "m2" && s.finder.local
+    ask_locally(mut s, "what needs a reply?")
+    assert s.finder.kind == .Replies && s.finder.rows.contains(2)
+    s.store.mail[0].thread = "m2"
+    s.store.mail[0].flags.sent = true
+    find_local(mut s, true)
+    assert !s.finder.rows.contains(2)
+    ask_locally(mut s, "unread receipts")
+    assert s.finder.kind == .Receipts && s.finder.rows.contains(0) && !s.finder.rows.contains(5)
+    ask_locally(mut s, "what's arriving today?")
+    assert s.finder.kind == .Orders && s.finder.rows.len() == 2 && found_mail(s).is_none()
+    assert result_open(s, 0) == .Order(0)
+    ask_locally(mut s, "deliveries Sony")
+    assert s.finder.rows.len() == 1 && s.finder.anchor == "amazon:123"
+    ask_locally(mut s, "meetings tomorrow")
+    assert s.finder.rows.len() == 1 && s.finder.anchor == "primary/prep"
+    assert result_open(s, 0) == .LocateEvent(s.finder.rows[0])
+    search_all(mut s)
+    assert s.sync.pending.is_empty() && s.popup == .Find
+    s.prefs.hidden = ["primary"]
+    rebuild_calendar(mut s)
+    assert s.finder.rows.is_empty()
+}
+
+test "free time requires fresh coverage and revalidates the selected slot before editing" {
+    let now = 29001080
+    let s = App { store: sample_account(now), sample: false, now }
+    rebuild_mail(mut s)
+    ask_locally(mut s, "when am I free tomorrow?")
+    assert s.finder.kind == .Free && s.finder.rows.is_empty()
+    s.sample = true
+    find_local(mut s, false)
+    let at = (day_of(now) + 1) * DAY + 540
+    assert result_open(s, 0) == .MakeTime(at)
+    s.store.events.push(Event { id: "just-arrived", start: at, end: at + 45 })
+    make_time(mut s, at)
+    assert s.popup == .Find && result_open(s, 0) == .MakeTime(at + 45)
+    make_time(mut s, at + 45)
+    assert s.page == .Edit && s.editing.start == at + 45 && s.editing.end == at + 75
+    assert s.form.fields[2] == "09:45" && s.form.fields[4] == "10:15"
+}
+
+test "search preserves literal and Unicode terms, filenames, negative and quoted labels" {
+    let now = 29001080
+    let s = App { store: sample_account(now), now }
+    rebuild_mail(mut s)
+    assert text_match("RUBÉN", "rubén") && text_match("RUBÉN", "rub") && !text_match("A", "b")
+    assert find_plan("\"receipts\"", s.store.labels, 1).kind == .Mail
+    s.store.labels.push(Label { id: "custom", name: "Next week" })
+    s.store.mail[2].labels.push("custom")
+    ask_locally(mut s, "label:\"Next week\" filename:csv")
+    assert s.finder.rows.len() == 1 && s.finder.anchor == "m2"
+    ask_locally(mut s, "-label:\"Next week\" filename:csv")
+    assert s.finder.rows.is_empty()
+}

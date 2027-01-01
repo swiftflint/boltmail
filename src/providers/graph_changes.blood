@@ -1,0 +1,126 @@
+namespace boltmail
+
+priv fn graph_mutation(path: str, change: ServerChange) -> GraphRequest fails { WireError } {
+    let target = if !change.custom.is_empty() { change.custom.clone() } else { graph_folder(change.folder) }
+    if !target.is_empty() {
+        return GraphRequest { method:"POST",url:"$path/move",body:"{\"destinationId\":${quote(target)}}" }
+    }
+    let changes: Vec<str> = []
+    for key in ["UNREAD","STARRED","IMPORTANT"] {
+        let add = change.add.contains(key)
+        if !add && !change.remove.contains(key) { continue }
+        match key {
+            "UNREAD" => changes.push("\"isRead\":${!add}"),
+            "STARRED" => {
+                let v = if add { "flagged" } else { "notFlagged" }
+                changes.push("\"flag\":{\"flagStatus\":\"$v\"}")
+            },
+            _ => changes.push(if add { "\"importance\":\"high\"" } else { "\"importance\":\"normal\"" })
+        }
+    }
+    if changes.is_empty() { fail WireError { code: 400 } }
+    GraphRequest { method:"PATCH", url:path.clone(), body:"{${std.text.join(changes,",")}}" }
+}
+
+priv fn graph_change(mut session: HttpSession, r: ProviderCall, ids: Vec<str>) -> str needs { WireIO,Platform } fails { WireError } {
+    let change = server_change(r.path,r.body,"g")?
+    let requests: Vec<GraphRequest> = []
+    for id in ids { requests.push(graph_mutation("/me/messages/${graph_key(id)?}",change)?) }
+    let receipt = ChangeReceipt {}
+    let at = 0u64
+    let error = 0i32
+    while at < requests.len() && error == 0 {
+        let end = std.num.min(at+20,requests.len())
+        let replies = graph_batch(mut session, r,requests.slice(at,end)) catch { WireError { code } => { error = code; break } }
+        for i in 0..replies.len() {
+            if replies[i].code == 200 { receipt.confirmed.push(ids[at+i].clone()) }
+            else if error == 0 { error = replies[i].code }
+        }
+        at = end
+    }
+    let data = std.json.encode(receipt)
+    if error != 0 {
+        if !receipt.confirmed.is_empty() { let _ = WireIO.write(r.job,data) }
+        fail WireError { code:error }
+    }
+    move data
+}
+
+priv fn graph_delete(mut session: HttpSession, r: ProviderCall) -> str needs { WireIO,Platform } fails { WireError } {
+    let (role,id) = cleanup_resource(r.path,parameter(r.url,"folder"))?
+    let path = "/me/mailFolders/${graph_folder(role)}/messages/${graph_key(id)?}"
+    if role == "DRAFT" {
+        let raw = graph_get(mut session, r,"$path?$$select=isDraft")?
+        if !(std.json.Cursor.new(raw).bool_or("isDraft",false) ?? false) { fail WireError { code:409 } }
+        return graph_json(mut session, r,"DELETE",path,"","")?
+    }
+    graph_json(mut session, r,"POST","$path/permanentDelete","","")?
+}
+
+priv fn upload_endpoint(url: str) -> bool {
+    let endpoint = secure_endpoint(url) ?? return false
+    endpoint.authority is "outlook.office.com" | "outlook.office365.com" | "outlook.live.com" |
+        "outlook-dod.office365.us" | "outlook.office365.us"
+}
+
+priv fn graph_attach(mut session: HttpSession, r: ProviderCall, path: str, part: MimePart) needs { WireIO,Platform } fails { WireError } {
+    let name = quote(part.name)
+    let size = part.data.len()
+    if size < 3145728 {
+        let data = std.enc.base64_str(part.data,.Standard)
+        let body = "{\"@odata.type\":\"#microsoft.graph.fileAttachment\",\"name\":$name,\"contentBytes\":\"$data\"}"
+        let _ = graph_json(mut session, r,"POST","$path/attachments",body,"")?
+        return
+    }
+    let body = "{\"AttachmentItem\":{\"attachmentType\":\"file\",\"name\":$name,\"size\":$size}}"
+    let upload = graph_json(mut session, r,"POST","$path/attachments/createUploadSession",body,"")?
+    let url = field(std.json.Cursor.new(upload),"uploadUrl")
+    if !upload_endpoint(url) { fail WireError { code:400 } }
+    // The session URL is pre-authorized. Never forward the Graph bearer.
+    let at = 0u64
+    while at < size {
+        let end = std.num.min(at+3276800,size)
+        let h = WireHeaders { mime:"application/octet-stream", range:"bytes $at-${end-1}/$size" }
+        let reply = wire_http(mut session, r.job,"PUT",url,h,part.data[at..end])?
+        if end == size {
+            if reply.status != 201 { fail WireError { code:409 } }
+        } else {
+            let ranges = sub(std.json.Cursor.new(reply.data),"nextExpectedRanges").decode<Vec<str>>() ?? []
+            if ranges.is_empty() || ranges[0] != "$end-" { fail WireError { code:409 } }
+        }
+        at = end
+    }
+}
+
+priv fn graph_deliver(mut session: HttpSession, r: ProviderCall) -> str needs { WireIO,Platform } fails { WireError } {
+    let (old,raw) = outgoing_mime(r)?
+    let large = raw.len() >= 3000000
+    let tree = MimeTree {}
+    let payload = if large {
+        let split = raw.split_once("Content-Type: multipart/mixed; boundary=\"boltmail_part_01\"\r\n\r\n--boltmail_part_01\r\n") ?? fail WireError { code:413 }
+        let first = split.after.split_once("\r\n--boltmail_part_01\r\n") ?? fail WireError { code:413 }
+        mime_parts(mut tree,raw,0)?
+        if tree.files.is_empty() { fail WireError { code:400 } }
+        std.enc.base64_str("${split.before}${first.before}",.Standard)
+    } else { std.enc.base64_str(raw,.Standard) }
+    if payload.len() > 4194304 { fail WireError { code:413 } }
+    let draft = http_text(graph_resource(mut session, r,"POST","/me/messages",payload,"text/plain","")?)?
+    let c = std.json.Cursor.new(draft)
+    let id = graph_id(field(c,"id"))
+    let path = "/me/messages/${graph_key(id)?}"
+    for part in tree.files {
+        graph_attach(mut session, r,path,part) catch { WireError { code } => {
+            let _ = try graph_json(mut session, r,"DELETE",path,"","")
+            fail WireError { code }
+        } }
+    }
+    if r.path.ends_with("/send") { let _ = graph_json(mut session, r,"POST","$path/send","","")? }
+    if !old.is_empty() && old != id && (try graph_key(old)) is .Ok(key) {
+        let resource = "/me/messages/$key"
+        let check = graph_get(mut session, r,"$resource?$$select=isDraft") ?? ""
+        if std.json.Cursor.new(check).bool_or("isDraft",false) ?? false {
+            let _ = try graph_json(mut session, r,"DELETE",resource,"","")
+        }
+    }
+    "{\"id\":\"$id\",\"threadId\":\"${graph_id(field(c,"conversationId"))}\",\"message\":{\"id\":\"$id\"}}"
+}

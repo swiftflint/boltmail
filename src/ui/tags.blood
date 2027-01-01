@@ -1,0 +1,83 @@
+namespace boltmail
+
+priv fn tag_items(s: App) -> Vec<MenuItem> {
+    let list: Vec<MenuItem> = []
+    let choose = s.popup == .Labels
+    let many = s.popup == .SelectTags
+    if !choose && !many && s.current >= s.store.mail.len() { return list }
+    let query = s.tags.query.ascii_lower_str().trim()
+    let duplicate = false
+    // Count once per selected message, even for accounts with many labels.
+    let counts: Map<str, u64> = []
+    if many {
+        let picked: Set<str> = []
+        for id in s.picks.ids { picked.insert(id.clone()) }
+        for i in s.rows {
+            let m = s.store.mail[i]
+            if !picked.contains(m.id) { continue }
+            for id in m.labels {
+                let value = counts.get_str(id) ?? 0
+                counts.put(id.clone(), value + 1)
+            }
+        }
+    }
+    if choose && query.is_empty() && !external_client(s.sync.client) { list.push(MenuItem { title: "New label", action: .NewLabel, mark: "plus" }) }
+    for i in 0..s.store.labels.len() {
+        let item = s.store.labels[i]
+        if !query.is_empty() {
+            if !item.name.ascii_lower_str().contains(query) { continue }
+            if item.name.eq_ignore_ascii_case(query) { duplicate = true }
+        }
+        let tone = label_slot(item) + 1
+        if many {
+            let applied = counts.get_str(item.id) ?? 0
+            let mark = if applied == 0 { "checkbox" } else if applied == s.picks.ids.len() { "checkbox-checked" } else { "checkbox-indeterminate" }
+            list.push(MenuItem { title: item.name.clone(), action: .GroupLabel(i), mark, tone })
+        } else {
+            let checked = if choose { item.id == s.label_view } else { s.store.mail[s.current].labels.contains(item.id) }
+            list.push(MenuItem { title: item.name.clone(), action: if choose { Action.PickLabel(i) } else { Action.ToggleTag(i) },
+                mark: "tag", divider: i == 0 && choose && query.is_empty(), checked, tone })
+        }
+    }
+    if !duplicate && (!choose || !query.is_empty()) && !external_client(s.sync.client) {
+        let name = if query.is_empty() { "Create and apply label" } else { "Create “${s.tags.query.trim()}”" }
+        list.push(MenuItem { title: name, action: if choose { Action.NewLabel } else { Action.CreateTag },
+            mark: "plus", divider: !list.is_empty() })
+    }
+    move list
+}
+
+priv fn tag_search(s: App, mut f: Frame, x: i64, y: i64, width: i64) needs { Window } {
+    let p = f.p
+    glyph("magnifier", x + 20, y + 15, 15, p.icon)
+    let placeholder = s.tags.query.is_empty()
+    label(if placeholder { "Find or create a label" } else { s.tags.query.clone() }, x + 36, y + 15,
+        width - 49, 13, 430, if placeholder { p.muted } else { p.ink })
+    let caret = if placeholder { 0i64 } else { std.num.min(width - 49, Window.measure(s.tags.query, 13, 430)) }
+    box(x + 35 + caret, y + 7, 1, 16, 0, p.accent)
+    line(x + 11, y + 34, width - 22, p.line)
+    hit(mut f, rect(x + 5, y, width - 10, 34), .Background)
+}
+
+priv fn color_choices(s: App, mut f: Frame, x: i64, y: i64, w: i64) needs { Window } {
+    let current = s.tags.tone
+    if current == 0 && !s.label_edit.is_empty() {
+        if label_index(s.store.labels, s.label_edit) is .Some(i) { current = s.store.labels[i].tone }
+    }
+    let p = f.p
+    label("Color", x, y, 80, 13, 490, p.ink)
+    let dots = if f.dark { [0x79aafbu32, 0xf3b24au32, 0xb69af7u32, 0x6fd695u32, 0xfc8ea4u32] }
+        else { [0x437dfbu32, 0xde961cu32, 0x9062e8u32, 0x2d9d59u32, 0xec5873u32] }
+    for i in 0..LABEL_NAMES.len() {
+        let action = Action.Tone(i + 1)
+        let at = x + w - 13 - (4 - i.to_i64()) * 33
+        if current == i + 1 {
+            circle(at, y, 26, dots[i])
+            circle(at, y, 23, p.raised)
+        } else if f.hover == action { circle(at, y, 26, p.shade) }
+        circle(at, y, 17, dots[i])
+        if current == i + 1 { glyph("check", at, y, 12, if f.dark { 0x141414 } else { 0xffffff }) }
+        hit(mut f, rect(at - 15, y - 15, 30, 30), action)
+        if f.hover == action { hint(mut f, LABEL_NAMES[i].clone(), at, y) }
+    }
+}

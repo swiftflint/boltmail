@@ -1,0 +1,28 @@
+name = "boltmail-receipts"
+main = "worker.mjs"
+compatibility_date = "2026-01-15"
+workers_dev = true
+preview_urls = false
+
+# Keep signed lookups and image writes close to one another. This is
+# a Cloudflare placement hint. No AWS service or database is required.
+[placement]
+region = "aws:us-east-1"
+
+[observability]
+enabled = false
+
+# Add the OPENS binding with the namespace ID as shown in README.md.
+# Verify it appears in the dry run before deploying.
+
+# Approximate limits per Cloudflare location. No IP or mailbox information
+# is used as a rate limiting key. Keep these namespace IDs account-unique.
+[[ratelimits]]
+name = "PAIR_LIMIT"
+namespace_id = "757024"
+simple = { limit = 60, period = 60 }
+
+[[ratelimits]]
+name = "RELAY_LIMIT"
+namespace_id = "757025"
+simple = { limit = 240, period = 60 }

@@ -1,0 +1,192 @@
+namespace boltmail
+
+// Hold a single page of validated headers, plus a small number of recent
+// MIME parts for accounts that keep mail offline. Nothing here is shared
+// by Gmail message ID across profiles or serialized into the account book.
+priv struct InboxCopy { header: Mail, body: str = "" }
+
+priv struct PassiveInbox {
+    owner: str = "", ids: Vec<str> = [], bodies: u64 = 0, ready: Vec<InboxCopy> = []
+}
+
+priv fn passive_interval(s: App) -> i64 {
+    if s.foreground { 20000 } else { 45000 }
+}
+
+priv fn request_inbox_batch(mut box: PassiveMailbox, move ids: Vec<str>, bodies: u64) {
+    box.inbox.bodies = std.num.min(bodies, RECENT_BODIES)
+    box.inbox.ids = move ids
+    box.step = if box.inbox.ids.is_empty() { .Count } else { .Batch }
+}
+
+priv fn passive_page(mut box: PassiveMailbox, root: std.json.Cursor, cache: bool) {
+    let ids: Vec<str> = []
+    let messages = sub(root, "messages")
+    while (messages.next_elem() ?? .None) is .Some(m) {
+        let id = field(m, "id")
+        if valid_id(id) && !ids.contains(id) { ids.push(move id) }
+        if ids.len() == MAIL_PAGE_SIZE { break }
+    }
+    let bodies = if cache { ids.len() } else { 0u64 }
+    request_inbox_batch(mut box, move ids, bodies)
+}
+
+priv fn passive_changes(mut box: PassiveMailbox, root: std.json.Cursor, item: AccountProfile) {
+    let cursor = number_or_text(root, "historyId")
+    if !valid_id(cursor) || cursor == box.history { return }
+    box.history = move cursor
+    // Fast-forward only this transient cursor. On a long gap, get the most
+    // recent inbox page first and leave full reconciliation to the index.
+    if !field(root, "nextPageToken").is_empty() { box.step = .Inbox; return }
+    let added: Vec<str> = []
+    let changed: Vec<str> = []
+    let removed: Vec<str> = []
+    let records = sub(root, "history")
+    while (records.next_elem() ?? .None) is .Some(record) {
+        for name in ["messagesAdded", "labelsAdded", "labelsRemoved", "messagesDeleted"] {
+            let changes = sub(record, name)
+            while (changes.next_elem() ?? .None) is .Some(change) {
+                let id = field(sub(change, "message"), "id")
+                if !valid_id(id) { continue }
+                if name == "messagesDeleted" { removed.push(move id); continue }
+                if name == "messagesAdded" {
+                    if !added.contains(id) { added.push(move id) }
+                } else {
+                    let labels = sub(change, "labelIds").decode<Vec<str>>() ?? []
+                    if labels.contains("INBOX") || labels.contains("UNREAD") || labels.contains("TRASH") ||
+                        labels.contains("SPAM") || labels.contains("STARRED") {
+                        if !changed.contains(id) { changed.push(move id) }
+                    }
+                }
+                if added.len() + changed.len() > MAIL_PAGE_SIZE * 2 { box.step = .Inbox; return }
+            }
+        }
+    }
+    if !removed.is_empty() {
+        box.inbox.ready.retain { v => !removed.contains(v.header.id) }
+        box.headers.retain { v => !removed.contains(v) }
+        added.retain { id => !removed.contains(id) }
+    }
+    // Gmail history is oldest first. Limit notifications independently
+    // from the number of messages fetched, even when alerts are disabled.
+    let ids: Vec<str> = []
+    while !added.is_empty() {
+        let id = added.remove(added.len() - 1) ?? break
+        if item.alerts && box.headers.len() < 4 && !box.headers.contains(id) {
+            let seen = for v in box.recent { if v.id == id { break true } } else { false }
+            if !seen { box.headers.push(id.clone()) }
+        }
+        ids.push(move id)
+    }
+    let bodies = if item.cache_mail { ids.len() } else { 0u64 }
+    for id in move changed {
+        if !ids.contains(id) && !removed.contains(id) { ids.push(move id) }
+    }
+    if ids.len() > MAIL_PAGE_SIZE { box.step = .Inbox; return }
+    request_inbox_batch(mut box, move ids, bodies)
+}
+
+priv fn cache_passive(mut inbox: PassiveInbox, owner: str, move header: Mail, move body: str) {
+    if inbox.owner != owner { inbox.ready.clear(); inbox.owner = owner.clone() }
+    for i in 0..inbox.ready.len() {
+        if inbox.ready[i].header.id != header.id { continue }
+        // A later labels-only update still refers to the same immutable MIME.
+        let prior = inbox.ready.remove(i) ?? return
+        if body.is_empty() { body = move prior.body }
+        break
+    }
+    if !in_folder(header, .Inbox) { return }
+    let copy = InboxCopy { header, body }
+    let at = 0u64
+    while at < inbox.ready.len() {
+        let v = inbox.ready[at].header
+        if v.when < copy.header.when || v.when == copy.header.when && v.millis < copy.header.millis { break }
+        at += 1
+    }
+    if at >= MAIL_PAGE_SIZE { return }
+    inbox.ready.insert(at, move copy) ?? return
+    if inbox.ready.len() > MAIL_PAGE_SIZE { inbox.ready.truncate(MAIL_PAGE_SIZE) }
+    for i in RECENT_BODIES..inbox.ready.len() { inbox.ready[i].body = "" }
+}
+
+priv fn passive_batch(mut s: App, i: u64, data: str) -> bool needs { Platform, Window } {
+    let owner = s.accounts.book.items[i].login.account.clone()
+    let ids = std.mem.replace(mut s.accounts.background.boxes[i].inbox.ids, [])
+    let bodies = s.accounts.background.boxes[i].inbox.bodies
+    let parts = batch_parts(data, ids.len())
+    let changed = false
+    let retry: Vec<str> = []
+    for n in 0..ids.len() {
+        let id = ids[n]
+        if n >= parts.len() || parts[n].status != 200 {
+            if n < parts.len() && parts[n].status == 404 {
+                s.accounts.background.boxes[i].inbox.ready.retain { v => v.header.id != id }
+                s.accounts.background.boxes[i].headers.retain { v => v != id }
+            } else if n < parts.len() && gmail_status(parts[n].status, data[parts[n].start..parts[n].end]) == 429 {
+                let due = account_time(s) + std.num.clamp(parts[n].retry_after, 30, 86400) * 1000
+                s.accounts.background.boxes[i].retry_at = std.num.max(s.accounts.background.boxes[i].retry_at, due)
+                retry.push(id.clone())
+            } else if n < bodies { retry.push(id.clone()) }
+            continue
+        }
+        let raw = data[parts[n].start..parts[n].end]
+        let root = std.json.Cursor.new(raw)
+        let parsed = parse_gmail(root, s.offset, false) ?? continue
+        if parsed.mail.id != id { continue }
+        if s.accounts.background.boxes[i].headers.contains(id) {
+            s.accounts.background.boxes[i].headers.retain { v => v != id }
+            s.accounts.background.id = id.clone()
+            if passive_header(mut s, i, root) { changed = true }
+        }
+        let body = if n < bodies && raw.len() <= 262144 { raw.clone() } else { "" }
+        cache_passive(mut s.accounts.background.boxes[i].inbox, owner, move parsed.mail, move body)
+    }
+    request_inbox_batch(mut s.accounts.background.boxes[i], move retry, 0)
+    changed
+}
+
+priv fn take_inbox(mut s: App) -> Vec<InboxCopy> {
+    let i = s.accounts.book.current
+    if i >= s.accounts.background.boxes.len() || i >= s.accounts.book.items.len() { return [] }
+    let box = s.accounts.background.boxes[i]
+    if box.reconnect || box.inbox.owner != s.bound || s.bound != s.accounts.book.items[i].login.account ||
+        s.sync.bucket != s.accounts.book.items[i].login.bucket { return [] }
+    std.mem.replace(mut s.accounts.background.boxes[i].inbox.ready, [])
+}
+
+// Install before the first paint. Reuse normal header merging so a warm
+// refresh cannot erase a cached body, thread link, or local flag change.
+priv fn install_inbox(mut s: App, move ready: Vec<InboxCopy>) needs { Platform } {
+    let job = Job { task: .Batch, request: pending_batch(), id: "standby" }
+    reserve_headers(mut s, ready.len())
+    reserve_mail_slots(mut s, ready.len(), [])
+    let bodies: Vec<str> = []
+    for copy in move ready {
+        let fresh = !s.library.lookup.contains(copy.header.id) && find_mail(s.store.mail, copy.header.id).is_none()
+        if fresh {
+            copy.header.needs_model = active_engine(s.ai) != .Rules
+            s.sync.warmed.push(copy.header.id.clone())
+        }
+        if !copy.body.is_empty() { bodies.push(move copy.body) }
+        let _ = upsert_mail(mut s, move copy.header, job, [])
+    }
+    rebuild_mail(mut s)
+    if !s.sync.warmed.is_empty() { note_change(mut s) }
+    if !local_mail(s) || s.library.transient || !s.prefs.keep_cache || s.sync.session_only { return }
+    let chunk = MailBlock {}
+    for raw in bodies {
+        let id = field(std.json.Cursor.new(raw), "id")
+        if !pack_arrival(mut s, mut chunk, id, raw) { return }
+    }
+    if !publish_block(mut s.library, move chunk) { notice(mut s, "Couldn’t save new mail for offline reading") }
+}
+
+// Wait for the foreground identity check before any model traffic or
+// automatic action. The index also retains the pending classification bit.
+priv fn process_warmed_mail(mut s: App) {
+    let ids = std.mem.replace(mut s.sync.warmed, [])
+    for id in ids {
+        let i = find_mail(s.store.mail, id) ?? continue
+        if !schedule_spam(mut s, s.store.mail[i], false) { queue_analysis(mut s, s.store.mail[i], false) }
+    }
+}

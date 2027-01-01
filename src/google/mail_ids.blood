@@ -1,0 +1,71 @@
+namespace boltmail
+
+// Gmail IDs are immutable and rows never move. Keep their bytes in small
+// append-only blocks, with one endpoint per row. Hash slots contain only a
+// one-based row number, so there is no second array of keys or values.
+// Full IDs (including leading zeros and mixed case) are compared on a hit.
+priv const ID_BLOCK: u64 = 256
+
+pub struct MailIDs {
+    priv blocks: Vec<str> = [], priv ends: Vec<u32> = [], priv slots: Vec<u32> = []
+}
+
+pub fn MailIDs.len(ids: MailIDs) -> u64 { ids.ends.len() }
+
+pub fn MailIDs.at(ids: MailIDs, i: u64) -> view str {
+    let block = ids.blocks[i / ID_BLOCK]
+    let from = if i % ID_BLOCK == 0 { 0u64 } else { ids.ends[i-1].to_u64() }
+    block[from..ids.ends[i].to_u64()]
+}
+
+// Adjacent short IDs can share the same low bits. Spread these over the
+// power-of-two table before probing, as in the standard map.
+@inline
+priv fn index_bucket(key: str) -> u64 {
+    std.Hash.hash(key).wrapping_mul(0x9e3779b97f4a7c15u64).rotate_right(32)
+}
+
+pub fn MailIDs.get_str(ids: MailIDs, key: str) -> u64 fails { std.NotFound } {
+    if ids.slots.is_empty() || key.is_empty() { fail std.NotFound {} }
+    let mask = ids.slots.len() - 1
+    let at = index_bucket(key) & mask
+    loop {
+        let pos = ids.slots[at].to_u64()
+        if pos == 0 { fail std.NotFound {} }
+        if ids.at(pos - 1) == key { return pos - 1 }
+        at = (at + 1) & mask
+    }
+}
+
+pub fn MailIDs.contains(ids: MailIDs, key: str) -> bool {
+    (try ids.get_str(key)) is .Ok(_)
+}
+
+pub fn MailIDs.contains_str(ids: MailIDs, key: str) -> bool { ids.contains(key) }
+
+priv fn place_id(mut slots: Vec<u32>, hash: u64, row: u64) {
+    let mask = slots.len() - 1
+    let at = hash & mask
+    while slots[at] != 0 { at = (at + 1) & mask }
+    slots[at] = (row+1).to_u32()
+}
+
+pub fn MailIDs.reserve(mut ids: MailIDs, count: u64) {
+    if count * 4 <= ids.slots.len() * 3 { return }
+    let n = 64u64
+    while count * 4 > 3*n { n *= 2 }
+    let slots: Vec<u32> = Vec.filled(n, 0)
+    for i in 0..ids.len() { place_id(mut slots, index_bucket(ids.at(i)), i) }
+    ids.slots = move slots
+}
+
+// Called only after duplicate checking in the import or restore path.
+pub fn MailIDs.append(mut ids: MailIDs, key: str) {
+    let i = ids.len()
+    ids.reserve(i + 1)
+    if i % ID_BLOCK == 0 { ids.blocks.push("") }
+    let block = i / ID_BLOCK
+    ids.blocks[block].push(key)
+    ids.ends.push(ids.blocks[block].len().to_u32())
+    place_id(mut ids.slots, index_bucket(key), i)
+}

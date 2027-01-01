@@ -1,0 +1,228 @@
+namespace boltmail
+
+// Browsing a miniature month doesn't change the selected range or start a
+// network request. Selecting a date retains the user's day/week/month view.
+priv struct MiniCalendar { owner: i64 = 0, offset: i64 = 0, scroll: i64 = 0 }
+
+priv fn has_month_space(s: App) -> bool { calendar_width(s) >= 890 }
+
+priv fn calendar_side(s: App) -> i64 {
+    if !has_month_space(s) || s.prefs.calendar_collapsed { return 8 }
+    let width = calendar_width(s)
+    if width < 990 { 218 } else if width < 1230 { 234 } else { 256 }
+}
+
+priv fn mini_month(s: App) -> i64 {
+    let month = month_start(s.day)
+    if s.mini.owner != s.day { return month }
+    shift_month(month, s.mini.offset)
+}
+
+priv fn browse_month(mut s: App, direction: i64) {
+    if (s.page != .Calendar && !side_editor(s)) || (direction != 1 && direction != -1) { return }
+    let next = shift_month(mini_month(s), direction)
+    if next < -25567 || next > 106750 { return }
+    if s.mini.owner != s.day { s.mini.owner = s.day; s.mini.offset = 0 }
+    s.mini.offset += direction
+}
+
+priv fn select_mini_day(mut s: App, day: i64) {
+    if (s.page != .Calendar && !side_editor(s)) || day < -25567 || day > 106750 { return }
+    s.mini.offset = 0
+    s.day = day
+    navigate_calendar(mut s)
+}
+
+priv fn calendar_rgb(value: str) -> Option<u32> {
+    if value.len() != 7 || !value.starts_with("#") { return .None }
+    let r = hex_channel(value, 1)
+    let g = hex_channel(value, 3)
+    let b = hex_channel(value, 5)
+    if r < 0 || g < 0 || b < 0 { return .None }
+    .Some((r * 65536 + g * 256 + b).to_u32())
+}
+
+priv fn calendar_ink(s: App, f: Frame, i: u64) -> u32 {
+    if i < s.store.calendars.len() {
+        if calendar_rgb(s.store.calendars[i].color) is .Some(color) { return color }
+    }
+    event_color(f, i)
+}
+
+priv fn mini_spacing(s: App) -> i64 {
+    if s.h < 555 { 22 } else if calendar_width(s) < 990 { 26 } else { 29 }
+}
+
+priv fn calendar_list_top(s: App) -> i64 { 124 + 6 * mini_spacing(s) }
+
+priv fn calendar_list_end(s: App) -> i64 {
+    if sync_sidebar(s) { s.h - 167 - sync_extra(s) } else if account_total(s) > 1 { s.h - 48 } else { s.h - 14 }
+}
+
+priv const CAL_LIST_ROW: i64 = 34
+priv const CAL_LIST_HEADER: i64 = 32
+priv const CAL_LIST_GAP: i64 = 8
+
+priv fn calendar_list_extent(s: App) -> i64 {
+    let count = s.store.calendars.len().to_i64() + (if s.prefs.auto_events { 2 } else { 1 })
+    let height = CAL_LIST_HEADER*2 + CAL_LIST_GAP + count*CAL_LIST_ROW
+    std.num.max(0, calendar_list_top(s) + height - calendar_list_end(s))
+}
+
+priv fn mini_grid(s: App, mut f: Frame) needs { Window } {
+    let p = f.p
+    let month = mini_month(s)
+    let first = week_start(month)
+    let next = shift_month(month, 1)
+    let today = day_of(s.now)
+    let (a, b) = bounds(s.day, s.period)
+    let w = f.side - 26
+    let step = mini_spacing(s)
+    let top: i64 = 112
+    label(month_title(month), 21 + f.motion.travel / 2, 76, f.side - 89, 14, 550, p.ink)
+    tool(mut f, f.side - 58, 76, "chevron-left", "Previous month", .MiniMonth(-1), p.secondary)
+    tool(mut f, f.side - 26, 76, "chevron-right", "Next month", .MiniMonth(1), p.secondary)
+    let names = ["Su", "Mo", "Tu", "We", "Th", "Fr", "Sa"]
+    for i in 0..7 {
+        let x = 13 + i.to_i64() * w / 7
+        center(names[i], x, 101, 13 + (i.to_i64() + 1) * w / 7 - x, 12, 470, p.secondary)
+    }
+    if s.period == .Week && a >= first && a < first + 42 {
+        tint(rect(13, top + (a - first) / 7 * step, w, step), 8, p.ink, if f.dark { 15 } else { 11 })
+    }
+    for i in 0..42 {
+        let day = first + i.to_i64()
+        if day < -25567 || day > 106750 { continue }
+        let col = i.to_i64() % 7
+        let x = 13 + col * w / 7
+        let r = rect(x, top + i.to_i64() / 7 * step, 13 + (col + 1) * w / 7 - x, step)
+        let active = day == s.day
+        let action = Action.MiniDay(day)
+        let ink = if active { p.on_button } else if day == today { p.red }
+            else if day < month || day >= next { blend(p.chrome, p.ink, if f.dark { 37 } else { 38 }) }
+            else if s.period == .Week && day >= a && day < b { p.ink } else { blend(p.ink, p.chrome, 12) }
+        let cell = rect(r.x + 1, r.y + 1, r.w - 2, step - 2)
+        if active { finished_face(f, cell, 7, p.button, 0, 0) }
+        else if f.hover == action { tint(cell, 7, p.ink, 23) }
+        center("${std.time.civil_from_days(day).day.to_i64()}", r.x, r.y + step / 2, r.w, 13,
+            if active || day == today { 570 } else { 440 }, ink)
+        hit(mut f, r, action)
+    }
+}
+
+// Match complete words so a title such as “Homework” never becomes Work.
+// Google identifies birthday and regional holiday feeds independently of
+// the language of their display names. User names and event colors stay intact.
+priv fn calendar_symbol(item: Calendar) -> str {
+    if item.id.contains("#holiday@") { return "globe" }
+    if item.id.contains("#contacts@") || item.id.contains("#birthday@") { return "cake" }
+    if !item.name.contains("@") {
+        let name = bounded(item.name, 144).ascii_lower_str()
+        let start = 0u64
+        for n in 0..name.len()+1 {
+            if n < name.len() {
+                let b = name.byte(n)
+                if (b >= 97 && b <= 122) || b >= 128 { continue }
+            }
+            if start < n {
+                match name[start..n] {
+                    "birthday" | "birthdays" | "anniversaries" => return "cake",
+                    "holidays" | "holiday" | "observances" => return "globe",
+                    "health" | "fitness" | "gym" | "sports" | "training" | "workouts" | "workout" | "wellness" => return "dumbbell",
+                    "family" | "household" | "home" | "parents" | "kids" => return "house",
+                    "personal" | "private" => return "heart",
+                    "work" | "office" | "studio" | "business" | "project" | "projects" | "meetings" => return "briefcase",
+                    "school" | "college" | "course" | "class" | "classes" | "university" | "study" | "education" => return "graduation-cap",
+                    "travel" | "trip" | "trips" | "flights" | "vacation" => return "plane",
+                    "friends" | "team" | "shared" | "community" => return "users",
+                    "bills" | "billing" | "budget" | "payments" | "finance" => return "wallet",
+                    _ => {}
+                }
+            }
+            start = n + 1
+        }
+    }
+    if item.primary { "heart" } else { "calendar" }
+}
+
+priv fn calendar_label(item: Calendar) -> str {
+    if !item.name.trim().is_empty() { return item.name.clone() }
+    if item.primary { return "Personal" }
+    if item.id.contains("@") && !item.id.ends_with(".calendar.google.com") { return item.id.clone() }
+    "Untitled calendar"
+}
+
+priv fn calendar_row(mut f: Frame, row: Rect, viewport: Rect, i: u64, name: str, kind: str, visible: bool, selected: bool) needs { Window } {
+    let area = intersect(row, viewport)
+    if area.h < row.h-6 || area.w <= 0 { return }
+    let action = Action.ToggleCal(i)
+    let p = f.p
+    let cy = row.y + row.h / 2
+    let heat = if selected { 1000i64 } else { warmth(f, action) }
+    let inset = if row.h == 30 { 16i64 } else { 18i64 }
+    let x = row.x + inset
+    let end = row.x + row.w - inset
+    if heat > 0 { tint(row, 8, p.ink, tween(0, if f.dark { 19 } else { 13 }, heat)) }
+    let muted = blend(p.chrome, p.ink, if f.dark { 43 } else { 39 })
+    let ink = if visible { hover_color(blend(p.chrome, p.ink, 84), p.ink, heat) }
+        else { hover_color(muted, p.secondary, heat) }
+    let mark = if visible { "cal-$kind" } else { kind.clone() }
+    glyph(mark, x, cy, tween(16, 14, pressure(f, action)), muted)
+    let room = end - x - 18
+    let width = if visible && heat == 0 { room } else { room - 20 }
+    label(name, x + 23, cy, width, 14, 480, ink)
+    if !visible { glyph("eye-off", end, cy, 15, hover_color(muted, p.secondary, heat)) }
+    else if heat > 0 { glyph("eye", end, cy, 15, hover_color(p.chrome, p.secondary, heat)) }
+    if f.hover == action {
+        hint(mut f, if visible { "Hide $name" } else { "Show $name" }, row.x + row.w / 2, cy)
+    }
+    hit(mut f, area, action)
+}
+
+priv fn draw_calendar_sidebar(s: App, mut f: Frame) needs { Window } {
+    if f.side < 184 { return }
+    let p = f.p
+    mini_grid(s, mut f)
+    let top = calendar_list_top(s)
+    let bottom = calendar_list_end(s)
+    let viewport = rect(0, top, f.side, std.num.max(0, bottom - top))
+    if viewport.h == 0 { draw_account_dots(s, mut f); return }
+    let max_scroll = calendar_list_extent(s)
+    let offset = std.num.min(s.mini.scroll, max_scroll)
+    let y = top - offset
+    let n = s.store.calendars.len()
+    let w = f.side - 20
+    clip(viewport)
+    let muted = blend(p.chrome, p.ink, if f.dark { 53 } else { 48 })
+    if y+CAL_LIST_HEADER > top {
+        label("Calendars", 21, y + 15, f.side - 64, 12, 510, muted)
+        let area = rect(f.side - 42, y+1, 28, 28)
+        let heat = warmth(f, .Calendars)
+        if heat > 0 { tint(area, 7, p.ink, tween(0, 18, heat)) }
+        glyph("plus", area.x+14, y+15, tween(15, 13, pressure(f, .Calendars)), hover_color(muted,p.ink,heat))
+        hit(mut f, intersect(area,viewport), .Calendars)
+        if f.hover == .Calendars { hint(mut f, "Manage calendars", area.x+14, y+15) }
+    }
+    y += CAL_LIST_HEADER
+    // Resolve only the visible rows, even with hundreds of subscribed calendars.
+    let first = std.num.min(n,(std.num.max(0,top-y)/CAL_LIST_ROW).to_u64())
+    for i in first..n {
+        let at = y + i.to_i64()*CAL_LIST_ROW
+        if at >= bottom { break }
+        let item = s.store.calendars[i]
+        calendar_row(mut f, rect(10,at,w,CAL_LIST_ROW), viewport, i, calendar_label(item), calendar_symbol(item), item.visible, false)
+    }
+    y += n.to_i64()*CAL_LIST_ROW + CAL_LIST_GAP
+    label("From mail", 21, y + 15, f.side - 42, 12, 510, muted)
+    y += CAL_LIST_HEADER
+    calendar_row(mut f, rect(10,y,w,CAL_LIST_ROW), viewport, n, "Deliveries", "package", !s.prefs.hidden.contains("local_deliveries"), false)
+    if s.prefs.auto_events {
+        calendar_row(mut f, rect(10,y+CAL_LIST_ROW,w,CAL_LIST_ROW), viewport, n + 1, "From mail", "envelope", !s.prefs.hidden.contains(MAIL_CAL), false)
+    }
+    unclip()
+    if max_scroll > 0 {
+        let thumb = std.num.min(viewport.h, std.num.max(21, viewport.h * viewport.h / (viewport.h + max_scroll)))
+        tint(rect(f.side - 6, top + (viewport.h - thumb) * offset / max_scroll, 3, thumb), 2, p.ink, 53)
+    }
+    draw_account_dots(s, mut f)
+}

@@ -1,0 +1,166 @@
+namespace boltmail
+
+priv const MEET_NOTE: str = "send an email to marcus tell him i will be meeting him in the morning 10am"
+
+test "Dictated notes terminate the recipient clause before the time, topic, or embedded contact" {
+    for (q, who) in [(MEET_NOTE, "marcus"),
+        ("Could you email Sam and tell him I can meet at 9am?", "sam"),
+        ("Send an email to Nora, let her know that I will call her at 4 PM", "nora"),
+        ("Send Sam an email asking him if he can meet tomorrow", "sam"),
+        ("Email Sam to ask him if he needs this email", "sam"),
+        ("send a message to Sam, I’ll call at 12:15", "sam"),
+        ("Email Nora and please tell her to talk to Lee at team@example.test", "nora"),
+        ("Send an email to Sam telling him that Nora is coming tonight", "sam"),
+        ("Send a note to Nora that I will see her next week", "nora")] {
+        assert requested_write(q) == "send"
+        assert recipient_hint(q) == who
+        assert !needs_wording(q, "send")
+        assert !message_header(q, true).contains("this email")
+    }
+    assert requested_write("Send a message to Jo tomorrow at 4 and tell her I can meet at 6") == "schedule_send"
+    assert requested_write("Email Jo at 10am telling her I’m late") == "schedule_send"
+    assert !request_issue("Email Jo or Mel tell her I can join", "send").is_empty()
+    assert !request_issue("Email Jo and cc Lee tell them we are ready", "send").is_empty()
+    assert verified_destination("Email Sam tell him to call office@example.test", "office@example.test").is_none()
+}
+
+test "A saved first name and a meeting brief produce one complete, unsent review" {
+    provide { Platform, Network } {
+        let s = people_fixture()
+        directory_address(mut s.photos.directory, "Marcus Hale", "studio@example.test", 3)
+        ask_in_chat(mut s, MEET_NOTE)
+        assert s.chat.turns.len() == 1 && s.chat.task.is_none()
+        let card = s.chat.turns[0].review ?? return assert_failed()
+        let draft = (card.mail ?? return assert_failed()).clone()
+        assert card.details[1].text == "Marcus Hale <studio@example.test>"
+        assert card.item.kind == "send" && draft.to == "studio@example.test"
+        assert draft.subject == "Meeting at 10 AM"
+        assert draft.text == "Hi Marcus,\n\nI’ll meet you at 10 AM."
+        assert s.queue.is_empty() && s.sync.pending.is_empty()
+        ask_in_chat(mut s, "yes")
+        assert pending_review(s.chat).is_some() && s.queue.is_empty()
+        let id = s.chat.serial
+        decide_chat(mut s, id, .ChatApprove(id))
+        decide_chat(mut s, id, .ChatApprove(id))
+        assert s.queue.len() == 1 && s.queue[0].draft.text == draft.text && s.queue[0].draft.subject == draft.subject
+    }
+}
+
+test "Choosing a namesake or supplying a missing address reuses the whole first instruction" {
+    provide { Platform, Network } {
+        for i in 0..3 {
+            let s = people_fixture()
+            if i < 2 {
+                directory_address(mut s.photos.directory, "Marcus A. Hale", "studio@example.test", 3)
+                directory_address(mut s.photos.directory, "Marcus Gupta", "d@company.test", 3)
+            }
+            ask_in_chat(mut s, MEET_NOTE)
+            assert pending_review(s.chat).is_none()
+            if i == 0 { ask_in_chat(mut s, "Marcus Hale") }
+            else if i == 1 { ask_in_chat(mut s, "Hale") }
+            else {
+                ask_in_chat(mut s, "Marcus Hale")
+                assert pending_review(s.chat).is_none()
+                ask_in_chat(mut s, "studio@example.test")
+            }
+            let card = s.chat.turns[s.chat.turns.len()-1].review ?? return assert_failed()
+            let d = card.mail ?? return assert_failed()
+            assert d.to == "studio@example.test" && d.subject == "Meeting at 10 AM"
+            assert d.text.ends_with("I’ll meet you at 10 AM.") && !d.text.contains("him") && s.queue.is_empty()
+        }
+    }
+}
+
+test "A connected model gets a single grounded request and can never replace the local person" {
+    provide { Platform } {
+        for i in 0..3 {
+            let s = model_review_fixture()
+            s.photos.scopes = FACE_CONTACTS
+            directory_address(mut s.photos.directory, "Marcus Hale", "studio@example.test", 3)
+            let first = next_preview(mut s, MEET_NOTE) ?? return assert_failed()
+            assert first.data.contains(MEET_NOTE) && first.data.contains("\"recipient\":\"selected\"")
+            assert !first.data.contains("@") && !first.data.contains("Hale") && first.data.contains("\"excerpts\":[]")
+            let reply = WritePlan { action: "send", to: "selected", subject: "", body: "I’ll see you at 10 AM." }
+            if i == 1 { reply.subject = "Meeting at 2 PM"; reply.body = "Let’s meet at 2pm." }
+            if i == 2 { reply.subject = "Morning meeting"; reply.body = "Hi,\n\nI’ll see you at 10:00 AM." }
+            assert plan_result(mut s, first, approval_wire(reply))
+            let card = s.chat.turns[0].review ?? return assert_failed()
+            let mail = card.mail ?? return assert_failed()
+            assert !mail.subject.is_empty() && !mail.subject.contains("2 PM") && mail.to == "studio@example.test"
+            assert note_times(mail.text) == ["10 AM"] && s.queue.is_empty()
+            if i == 2 { assert mail.text == reply.body && mail.subject == reply.subject }
+        }
+    }
+}
+
+test "Conversational follow-ups are polished but explicit wording is left alone" {
+    provide { Platform, Network } {
+        let s = people_fixture()
+        ask_in_chat(mut s, "Email Nora")
+        ask_in_chat(mut s, "i will meet her in the morning")
+        let card = s.chat.turns[1].review ?? return assert_failed()
+        let mail = card.mail ?? return assert_failed()
+        assert mail.text == "Hi Nora,\n\nI’ll meet you in the morning." && mail.subject == "Morning meeting"
+        ask_in_chat(mut s, "Send an email to Nora subject Proofs tell her that I can meet her at 4:30pm")
+        let second = s.chat.turns[2].review ?? return assert_failed()
+        let d = second.mail ?? return assert_failed()
+        assert d.subject == "Proofs" && d.text == "I can meet you at 4:30 PM."
+        ask_in_chat(mut s, "Email Nora ask her if she can join tomorrow")
+        let third = s.chat.turns[3].review ?? return assert_failed()
+        let note = third.mail ?? return assert_failed()
+        assert note.text == "Can you join tomorrow?"
+        ask_in_chat(mut s, "Email Nora tell her “i will call him at 4pm”")
+        let fourth = s.chat.turns[4].review ?? return assert_failed()
+        assert (fourth.mail ?? return assert_failed()).text == "i will call him at 4pm"
+        assert s.queue.is_empty()
+    }
+}
+
+test "An unquoted clarification uses the chosen writer and contains no local directory details" {
+    provide { Platform } {
+        let s = model_review_fixture()
+        s.photos.scopes = FACE_CONTACTS
+        directory_address(mut s.photos.directory, "Jo Smith", "private@studio.test", 3)
+        assert next_preview(mut s, "Email Jo").is_none()
+        let next = next_preview(mut s, "i will be meeting her in the morning") ?? return assert_failed()
+        assert next.data.contains("\"messageBrief\":\"i will be meeting her in the morning\"")
+        assert !next.data.contains("Smith") && !next.data.contains("@") && next.purpose == .PlanWrite
+        let note = WritePlan { action: "send", to: "selected", subject: "Morning meeting", body: "I’ll see you in the morning." }
+        assert plan_result(mut s, next, approval_wire(note))
+        let card = s.chat.turns[1].review ?? return assert_failed()
+        assert (card.mail ?? return assert_failed()).text == note.body && s.queue.is_empty()
+    }
+}
+
+test "Contact search handles split Google names, word order and unique full names" {
+    provide { Platform, Network } {
+        let s = people_fixture()
+        let req = PhotoRequest { kind: .Contacts, url: people_url(false, "") }
+        let data = std.json.Cursor.new(r#"{"connections":[{"names":[{"givenName":"Jade","familyName":"Brown"}],"emailAddresses":[{"value":"team@example.test"}]},{"names":[{"displayName":"Jade"}],"emailAddresses":[{"value":"another@example.test"}]}]}"#)
+        let _ = directory_reply(mut s, req, data)
+        ask_in_chat(mut s, "Email Jade Brown tell her I’ll call her at 4pm")
+        let card = s.chat.turns[0].review ?? return assert_failed()
+        let d = card.mail ?? return assert_failed()
+        assert d.to == "team@example.test" && d.subject == "Call at 4 PM"
+        assert person_rank("jade brown", "Brown, Jade", "studio@brand.test") == 45
+        assert person_rank("jade brown", "Jade White", "studio@brand.test") == 0
+        assert person_rank("jade brown", "Jade", "studio@brand.test") < 35
+        assert person_rank("jade brown", "jade.brown", "jade.brown@studio.test") > 0
+    }
+}
+
+test "An already resolved local note doesn't send the user back to an unnecessary form question" {
+    provide { Platform } {
+        for prompt in ["Who should receive it?", "What would you like the message to say?", "What should the subject be?"] {
+            let s = model_review_fixture()
+            s.photos.scopes = FACE_CONTACTS
+            directory_address(mut s.photos.directory, "Marcus Hale", "studio@example.test", 3)
+            let first = next_preview(mut s, MEET_NOTE) ?? return assert_failed()
+            assert plan_result(mut s, first, approval_wire(WritePlan { action: "clarify", body: prompt.clone() }))
+            let card = s.chat.turns[0].review ?? return assert_failed()
+            let mail = card.mail ?? return assert_failed()
+            assert mail.subject == "Meeting at 10 AM" && mail.to == "studio@example.test" && mail.text.contains("10 AM")
+            assert s.queue.is_empty() && s.sync.pending.is_empty()
+        }
+    }
+}

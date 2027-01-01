@@ -1,0 +1,151 @@
+namespace boltmail
+
+priv fn batch_fixture(engine: Engine, n: u64) -> Reply {
+    let labels: Vec<str> = []
+    for i in 0..n {
+        let slot = n - i - 1
+        let group = if slot % 2 == 0 { "personal" } else { "priority" }
+        labels.push("{\"slot\":\"m$slot\",\"category\":\"$group\"}")
+    }
+    model_fixture(engine, "{\"labels\":[${std.text.join(labels, ",")}]}")
+}
+
+test "all three API engines review older headers in bounded groups and accept results in any order" {
+    provide { Platform, Network } {
+        for engine in [Engine.OpenAI, .Gemini, .Anthropic] {
+            let s = indexed_fixture(240)
+            s.ai.settings.provider = engine_id(engine)
+            s.library.book.history_allowed = true
+            let calls = 0u64
+            while s.library.book.analyzed < 240 {
+                let first = s.library.book.analyzed
+                let job = next_background_label(mut s) ?? continue
+                combine_labels(mut s, mut job)
+                assert first == s.library.book.analyzed && job.history
+                assert !job.data.contains("jamie@example.test") && !job.data.contains("See you on Friday")
+                assert !job.data.contains("id0") && job.batch.len() <= LABEL_LIMIT
+                let wire = api_request_body(engine, "test-model", job.data, LABEL_TASK, LABEL_SCHEMA)
+                assert valid_document(wire) && wire.len() <= 16384
+                let n = job.batch.len()
+                if n == 0 {
+                    let _ = record_decision(mut s, job, focus_code(.Personal).to_u8())
+                } else {
+                    let _ = finish_analysis(mut s, job, batch_fixture(engine, n))
+                    assert !s.library.book.history_paused && s.library.book.analyzed == first + n
+                    for k in 0..n {
+                        let group = if k % 2 == 0 { Focus.Personal } else { Focus.Priority }
+                        assert s.library.entries[first + k].model == focus_code(group).to_u8()
+                        assert s.library.entries[first + k].group == focus_code(group).to_u8()
+                    }
+                }
+                calls += 1
+                assert calls <= 32
+            }
+            assert calls >= 5 && s.ai.notes.items.is_empty() && s.sync.background.is_empty()
+            assert commit_library(mut s.library)
+            assert next_background_label(mut s).is_none()
+        }
+    }
+}
+
+test "a partial or corrupt batch cannot shift labels across messages, skip rows or mutate Gmail" {
+    provide { Platform, Network } {
+        let s = indexed_fixture(2)
+        s.library.book.history_allowed = true
+        let job = next_background_label(mut s) ?? return assert_failed()
+        combine_labels(mut s, mut job)
+        assert job.batch.len() == 2
+        for invalid in [r#"[]"#, r#"[{"slot":"m0","category":"spam"}]"#,
+            r#"[{"slot":"m0","category":"personal"},{"slot":"m0","category":"spam"}]"#,
+            r#"[{"slot":"m0","category":"receipt"},{"slot":"m8","category":"reply"}]"#,
+            r#"[{"slot":"id0","category":"spam"},{"slot":"m1","category":"reply"}]"#,
+            r#"[{"slot":"m0","category":"spam"},{"slot":"m1","category":"trash"}]"#] {
+            let answer = model_fixture(.OpenAI, "{\"labels\":$invalid}")
+            assert batch_decisions(job, answer.data).is_none()
+        }
+        let _ = finish_analysis(mut s, job, Reply { status: 429, data: "" })
+        assert s.library.book.history_paused && s.library.book.analyzed == 0
+        assert s.library.entries[0].model == 0 && s.library.entries[1].model == 0
+        history_control(mut s, .LabelHistory)
+        let again = next_background_label(mut s) ?? return assert_failed()
+        combine_labels(mut s, mut again)
+        assert again.batch == job.batch && again.data == job.data
+        history_control(mut s, .LabelHistory)
+        let _ = finish_analysis(mut s, again, batch_fixture(.OpenAI, 2))
+        assert s.library.book.analyzed == 2 && s.library.book.history_paused
+        assert s.sync.background.is_empty()
+    }
+}
+
+test "a batch honors skipped rows, account boundaries and foreground changes during inference" {
+    provide { Platform, Network } {
+        let s = indexed_fixture(10)
+        s.library.book.history_allowed = true
+        s.library.entries[1].flags.sent = true
+        s.library.entries[2].flags.spam = true
+        s.library.entries[3].flags.draft = true
+        s.library.entries[4].removed = true
+        let block = MailBlock {}
+        let m = example_message()
+        m.id = "id5"
+        m.subject = "Verification code: 123456"
+        assert pack_mail(mut block, m, .Priority, "")
+        m.id = "id6"
+        m.subject = "Your gift card code: TESTONLY"
+        assert pack_mail(mut block, m, .Priority, "")
+        assert publish_block(mut s.library, move block)
+        let job = next_background_label(mut s) ?? return assert_failed()
+        combine_labels(mut s, mut job)
+        assert job.batch.len() == 4 && job.batch[0] == "id0" && job.batch[1] == "id7"
+        assert !job.data.contains("123456") && !job.data.contains("TESTONLY")
+        let reset = std.json.decode<MailBook>(std.json.encode(s.library.book)) ?? return assert_failed()
+        assert reset.analyzed == 0
+        s.ai.settings.provider = "gemini"
+        assert !finish_analysis(mut s, job, batch_fixture(job.engine, 4))
+        assert s.library.book.analyzed == 0
+        s.ai.settings.provider = "openai"
+        s.library.entries[8].removed = true
+        s.library.entries[7].model = focus_code(.Orders).to_u8()
+        let _ = finish_analysis(mut s, job, batch_fixture(job.engine, 4))
+        assert s.library.entries[7].model == focus_code(.Orders).to_u8() && s.library.entries[8].model == 0
+        assert s.library.entries[9].model == focus_code(.Priority).to_u8() && s.library.book.analyzed == 10
+    }
+}
+
+test "reader work never waits for a group, and an arrival burst never consumes the history cursor" {
+    provide { Platform, Network } {
+        let s = indexed_fixture(5)
+        for i in 0..3 {
+            let m = example_message()
+            m.id = "id$i"
+            queue_analysis(mut s, m, false)
+        }
+        let open = example_message()
+        open.id = "id4"
+        queue_analysis(mut s, open, true)
+        let detail = s.ai.queue.remove(0)?
+        combine_labels(mut s, mut detail)
+        assert detail.detail && detail.batch.is_empty() && s.ai.queue.len() == 3
+        let job = s.ai.queue.remove(0)?
+        combine_labels(mut s, mut job)
+        assert !job.history && job.batch.len() == 3 && s.ai.queue.is_empty()
+        let _ = finish_analysis(mut s, job, batch_fixture(job.engine, 3))
+        assert s.library.entries[2].model != 0 && s.library.book.analyzed == 0
+        assert !s.library.book.history_allowed
+        for engine in [Engine.Automatic, .Mcp, .Claude, .Pi] { assert !batch_engine(engine) }
+    }
+}
+
+test "the wire budget includes JSON escaping and UTF-8 bytes" {
+    let batch = LabelGroup {}
+    let m = example_message()
+    m.snippet = ""
+    for i in 0..145 { m.snippet.push("é\"\\") }
+    for i in 0..LABEL_LIMIT { if !add_label(mut batch, "local$i", model_input(m, false)) { break } }
+    assert batch.ids.len() >= 2 && batch.ids.len() < LABEL_LIMIT
+    batch.text.push("}")
+    for e in [Engine.OpenAI, .Gemini, .Anthropic] {
+        let body = api_request_body(e, "test", batch.text, LABEL_TASK, LABEL_SCHEMA)
+        assert body.len() <= 16384 && valid_document(body)
+    }
+}

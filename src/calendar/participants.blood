@@ -1,0 +1,33 @@
+namespace boltmail
+
+priv fn can_add_meet(s: App) -> bool {
+    if s.sample || s.page != .Edit || s.editing.conference || !s.editing.meet.is_empty() { return false }
+    let i = calendar_index(s.store.calendars, s.editing.calendar) ?? return false
+    s.editing.editable && s.store.calendars[i].writable && s.store.calendars[i].meet_allowed
+}
+
+// Keep one request identifier for the life of this choice, including retries.
+// Toggling the setting never contacts Google or notifies a guest.
+priv fn toggle_meet(mut s: App) needs { Platform } {
+    if s.saving || s.page != .Edit { return }
+    if !s.meet_request.is_empty() { s.meet_request = "" }
+    else {
+        if !can_add_meet(s) { return }
+        s.meet_request = random_key() ?? return notice(mut s, "Couldn’t prepare Google Meet")
+    }
+    s.error = ""
+    s.form.dirty = true
+}
+
+priv fn remove_guest(mut s: App, index: u64) {
+    if s.page != .Edit || s.form.fields.len() != 8 || s.saving { return }
+    let guests = s.form.fields[6].split(",")
+    if index >= guests.len() { return }
+    let kept: Vec<str> = []
+    for i in 0..guests.len() {
+        if i != index && !guests[i].trim().is_empty() { kept.push(guests[i].trim()) }
+    }
+    focus_field(mut s.form, 6, true)
+    replace_selection(mut s.form, std.text.join(kept, ", "))
+    s.error = ""
+}

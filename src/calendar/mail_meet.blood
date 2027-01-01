@@ -1,0 +1,128 @@
+namespace boltmail
+
+// A room URL can be repeated as the button, the visible caption and the
+// conference property in an invitation. Different rooms require a choice.
+priv struct Room { link: str = "", ambiguous: bool = false }
+
+priv fn consider_room(mut room: Room, value: str) {
+    if room.ambiguous || value.len() > 2048 { return }
+    let raw = value.trim().ascii_lower_str()
+    if !raw.starts_with(MEET_SITE) && !raw.starts_with("meet.google.com/") { return }
+    let url = canonical_meet(raw)
+    if url.is_empty() || room.link == url { return }
+    if !room.link.is_empty() { room.link = ""; room.ambiguous = true }
+    else { room.link = move url }
+}
+
+priv fn scan_rooms(mut room: Room, text: str) {
+    if room.ambiguous || text.is_empty() { return }
+    let prefix = "meet.google.com/"
+    let data = text[0..text.floor_char_boundary(std.num.min(text.len(), 65536u64))]
+    let pos = 0u64
+    while pos < data.len() && !room.ambiguous {
+        let start = std.text.find_fold_from(data, prefix, pos) ?? break
+        pos = start + prefix.len()
+        let from = if start >= 8 && data.is_char_boundary(start - 8) && data[start - 8..start].eq_ignore_ascii_case("https://") { start - 8 } else { start }
+        // Never pull an embedded URL out of a query, path, or lookalike host.
+        if from > 0 {
+            let prev = data.byte(from - 1)
+            if prev > 32 && prev != 40 && prev != 60 && prev != 91 && prev != 34 && prev != 39 { continue }
+        }
+        let end = pos
+        while end < data.len() && end - pos <= 128 {
+            let c = data.byte(end)
+            if c != 45 && (c < 97 || c > 122) && (c < 65 || c > 90) { break }
+            end += 1
+        }
+        if end == pos || end - pos > 128 { continue }
+        if end < data.len() && data.byte(end) == 47 { end += 1 }
+        if end < data.len() {
+            let c = data.byte(end)
+            let dot = c == 46 && (end + 1 == data.len() || data.byte(end + 1) <= 32)
+            if !dot && c > 32 && c != 63 && c != 35 && c != 41 && c != 62 && c != 93 && c != 34 && c != 39 && c != 44 && c != 59 { continue }
+        }
+        consider_room(mut room, data[start..end])
+    }
+}
+
+priv fn mail_room(m: Mail) -> str {
+    if m.auth_failed || m.misleading_link || m.flags.spam || m.flags.trash { return "" }
+    let room = Room {}
+    for link in m.links { consider_room(mut room, link) }
+    scan_rooms(mut room, m.body)
+    move room.link
+}
+
+priv fn event_room(s: App) -> str {
+    if s.popup == .Appointment && s.event < s.shown.len() {
+        let event = s.shown[s.event]
+        if s.appointment.ready && event.id == s.appointment.id && event.calendar == s.appointment.calendar {
+            return s.appointment.room.clone()
+        }
+        let invitation = if email_event_index(s,event) is .Some(i) { s.store.invitations[i].meet.clone() } else { "" }
+        let description = event_description(event, invitation)
+        return move description.room
+    }
+    if s.page == .Edit { return s.editing.meet.clone() }
+    if s.page != .Reader || s.current >= s.store.mail.len() { return "" }
+    let m = s.store.mail[s.current]
+    if m.auth_failed || m.misleading_link || m.flags.spam || m.flags.trash { return "" }
+    if mail_event_for(s.store.invitations, m.id) is .Some(i) {
+        let item = s.store.invitations[i]
+        if item.cancelled || item.suppressed || item.dismissed { return "" }
+        if !item.meet.is_empty() { return item.meet.clone() }
+    }
+    s.reader.meet.clone()
+}
+
+// Only a user click may open a room. Reconstruct the direct Google URL and
+// leave all other destinations on the ordinary confirmation path.
+priv fn join_room(mut s: App, url: str) needs { Window } {
+    let canonical = canonical_meet(url)
+    if !url.starts_with(MEET_SITE) || canonical.is_empty() { set_link(mut s, url); return }
+    s.url = move canonical
+    open_external(mut s)
+}
+
+priv fn meet_time(m: Mail, fields: NoticeFields) -> Option<NoticeTime> needs { Platform } {
+    if !fields.when.is_empty() { return notice_time(fields.when, day_of(m.when)) }
+    let slot: Option<NoticeTime> = .None
+    let at = 0u64
+    for _ in 0..96 {
+        if at >= m.body.len() || at >= 12288 { break }
+        let end = m.body.find_from("\n", at) ?? m.body.len()
+        let start = at
+        at = end + 1
+        if end - start > 380 { continue }
+        let line = m.body[start..end].trim()
+        if line.starts_with(">") || line.starts_with("-----Original") || line.ends_with("wrote:") ||
+            line.contains("Forwarded message") { break }
+        if line.is_empty() || line.contains("?") { continue }
+        let date = if line.starts_with("When ") { line[5..line.len()].clone() } else { line.clone() }
+        let time = notice_time(date, day_of(m.when)) ?? continue
+        if slot.is_some() { return .None }
+        slot = .Some(move time)
+    }
+    if slot.is_none() && m.subject.contains(" @ ") {
+        let parts = m.subject.split_once(" @ ") ?? return .None
+        return notice_time(parts.after, day_of(m.when))
+    }
+    move slot
+}
+
+// A direct, dated Meet without an ICS file belongs on From Gmail. A missing
+// end uses Calendar's one-hour default. No RSVP, guests, or remote write.
+priv fn meet_booking(m: Mail, link: str, now: i64) -> Option<MailEvent> needs { Platform } {
+    if link.is_empty() || m.bulk || !m.invite.is_empty() || !m.order.is_empty() || m.address.is_empty() { return .None }
+    let subject = m.subject.ascii_lower_str()
+    if notice_kind(subject) is .Cancelled | .Unknown || subject.contains("cancelled") || subject.contains("canceled") ||
+        subject.contains("proposed") || subject.contains("tentative") { return .None }
+    let data = notice_fields(m)?
+    let slot = meet_time(m, data)?
+    if slot.start == 0 || slot.end <= now - DAY || slot.start > now + 730 * DAY { return .None }
+    let sender = m.address.ascii_lower_str()
+    let id = pkce("$sender\n$link\n${slot.start}")?
+    .Some(MailEvent { uid: "meet-$id@boltmail.local", source: m.id.clone(), sender,
+        title: data.title, place: data.place, meet: link.clone(), ticket: true, start: slot.start, end: slot.end,
+        sent: m.when, stamp: m.when * 60 })
+}

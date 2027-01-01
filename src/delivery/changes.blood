@@ -1,0 +1,84 @@
+namespace boltmail
+
+// Carriers routinely include links to cancel or reschedule in the same
+// message as a real ETA. Scope the verb to its own clause.
+priv fn confirmed_change(text: str, verb: str, heading: bool) -> bool {
+    let pos = text.find(verb) ?? return false
+    if pos > 0 && std.text.is_ascii_alnum(text.byte(pos - 1)) { return false }
+    let end = pos + verb.len()
+    if end < text.len() && std.text.is_ascii_alnum(text.byte(end)) { return false }
+    let before = text[0..pos].trim()
+    let after = text[end..text.len()].trim()
+    if after.starts_with("?") || after.starts_with("request") || after.starts_with("items") ||
+        after.starts_with("products") || before.starts_with("if ") || before.starts_with("what if ") ||
+        before.starts_with("can ") || before.starts_with("could ") || before.starts_with("how ") ||
+        before.starts_with("why ") || before.contains(" if ") { return false }
+    for prefix in ["not", "not yet", "never", "n't", "n't been", "not been", "never been", "cannot be",
+        "not be", "n't be", "can be", "could be", "may be", "might be", "would be", "will be",
+        "be", "partially", "unless", "request", "slot", "appointment", "subscription", "label"] {
+        if before.ends_with(prefix) { return false }
+    }
+    if heading { return true }
+    if before.is_empty() || after.starts_with("your order") || after.starts_with("your delivery") ||
+        after.starts_with("your parcel") || after.starts_with("your shipment") { return true }
+    for prefix in ["order", "delivery", "shipment", "parcel", "package", "status:", "has been", "was", "is"] {
+        if before.ends_with(prefix) { return true }
+    }
+    false
+}
+
+priv fn schedule_notice(text: str, heading: bool) -> bool {
+    confirmed_change(text, "rescheduled", heading) || confirmed_change(text, "re-scheduled", heading) ||
+        text.contains("delivery date has changed") || text.contains("delivery date has been changed") ||
+        text.contains("delivery date has been moved") || text.contains("delivery has been postponed") ||
+        text.contains("delivery has been moved") || text.contains("redelivery has been scheduled") ||
+        text.contains("reschedule confirmed") || text.contains("redelivery confirmed")
+}
+
+priv fn cancelled_notice(text: str, heading: bool) -> bool {
+    if !text.contains("cancel") { return false }
+    let normal = text.replace("canceled", "cancelled")
+    if normal.contains("order cancellation confirmed") || normal.contains("cancellation of your order is confirmed") ||
+        normal.contains("cancellation confirmed for your order") { return true }
+    if normal.contains("label cancelled") || normal.contains("label was cancelled") ||
+        normal.contains("label has been cancelled") || normal.contains("subscription cancelled") ||
+        normal.contains("appointment was cancelled") || normal.contains("appointment has been cancelled") ||
+        normal.contains("cancellation request") || normal.contains("could not cancel") ||
+        normal.contains("unable to cancel") || normal.contains("item has been cancelled") ||
+        normal.contains("item was cancelled") { return false }
+    confirmed_change(normal, "cancelled", heading)
+}
+
+// The same day with a more precise window is a refinement. A move to
+// another day or a change between two known windows is a reschedule.
+priv fn moved_slot(a: Order, b: Order) -> bool {
+    if a.start == 0 || b.start == 0 { return false }
+    day_of(a.start) != day_of(b.start) ||
+        !a.all_day && !b.all_day && (a.start != b.start || a.end != b.end)
+}
+
+priv fn merge_schedule(mut a: Order, b: Order) {
+    let next = b.estimate_at >= a.estimate_at
+    let changed = next && b.estimate_at > a.estimate_at && b.stage != DELIVERED && !closed_shipment(b) &&
+        (moved_slot(a, b) || b.start != 0 && a.note == "Delivery attempted" && a.start == 0)
+    if changed && b.estimate_at > a.rescheduled_at {
+        a.rescheduled_at = b.estimate_at
+        a.rescheduled_after = if a.updated <= b.estimate_at { std.num.max(a.stage, b.stage) } else { b.stage }
+    }
+    if b.rescheduled_at > a.rescheduled_at {
+        a.rescheduled_at = b.rescheduled_at
+        a.rescheduled_after = b.rescheduled_after
+        if a.updated <= b.rescheduled_at { a.rescheduled_after = std.num.max(a.rescheduled_after, a.stage) }
+    }
+    if a.rescheduled_at != 0 && b.updated <= a.rescheduled_at {
+        a.rescheduled_after = std.num.max(a.rescheduled_after, b.stage)
+    }
+    if !next || b.start == 0 && b.estimate_at == 0 { return }
+    // A repeat of the same day must not erase known delivery hours.
+    if b.start != 0 && a.start != 0 && b.all_day && !a.all_day && day_of(a.start) == day_of(b.start) &&
+        b.rescheduled_at == 0 { return }
+    a.start = b.start
+    a.end = b.end
+    a.all_day = b.all_day
+    a.estimate_at = b.estimate_at
+}

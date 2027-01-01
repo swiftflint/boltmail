@@ -1,0 +1,296 @@
+namespace boltmail
+
+// The Google grant is independent of permission to read and modify mail.
+// Never infer that a requested scope was actually granted.
+priv const CONTACTS_SCOPE: str = "https://www.googleapis.com/auth/contacts.readonly"
+priv const OTHERS_SCOPE: str = "https://www.googleapis.com/auth/contacts.other.readonly"
+priv const FACE_PROFILE: u64 = 1
+priv const FACE_CONTACTS: u64 = 2
+priv const FACE_OTHERS: u64 = 4
+priv const PEOPLE_URL: str = "https://people.googleapis.com/v1"
+priv const USERINFO: str = "https://openidconnect.googleapis.com/v1/userinfo"
+
+@derive(Copy, Eq)
+priv enum PhotoJob { Profile, Contacts, Others, Image, Logo }
+
+priv struct PhotoRequest {
+    kind: PhotoJob, url: str, key: str = "", rank: u64 = 0, page: u64 = 0
+}
+
+priv struct PhotoSource { url: str, rank: u64 }
+
+priv struct Portraits {
+    directory: ContactDirectory = ContactDirectory {}, contacts: ContactIndex = ContactIndex {},
+    ask_contacts: bool = true, checked: Set<str> = [], directory_ready: bool = false, scopes: u64 = 0, active: Option<PhotoRequest> = .None, cancelled: bool = false,
+    pending: Vec<PhotoRequest> = [], sources: Map<str, PhotoSource> = [],
+    book: PhotoBook = PhotoBook {}, lookup: Map<str, u64> = [], failed: Map<str, i64> = [],
+    background: str = "", unsaved: u64 = 0,
+    changed: bool = false, started: i64 = 0, unavailable: bool = false, logo_key: str = ""
+}
+
+priv fn photo_scopes(scopes: Vec<str>) -> u64 {
+    let mask: u64 = 0
+    if scopes.contains("profile") || scopes.contains("https://www.googleapis.com/auth/userinfo.profile") { mask += FACE_PROFILE }
+    if scopes.contains(CONTACTS_SCOPE) { mask += FACE_CONTACTS }
+    if scopes.contains(OTHERS_SCOPE) { mask += FACE_OTHERS }
+    mask
+}
+
+priv fn people_url(other: bool, page: str) -> str { people_page_url(other, page, 1000) }
+
+// The two People API schemas use different field names. A field that
+// doesn't exist on that response invalidates the entire partial request.
+priv fn people_total(other: bool) -> str { if other { "totalSize" } else { "totalItems" } }
+
+priv fn people_page_url(other: bool, page: str, limit: u64) -> str {
+    let path = if other { "otherContacts?readMask" } else { "people/me/connections?personFields" }
+    let field_name = if other { "otherContacts" } else { "connections" }
+    let result = "$PEOPLE_URL/$path=emailAddresses%2Cphotos%2Cnames&pageSize=$limit"
+    result.push("&sources=READ_SOURCE_TYPE_CONTACT&sources=READ_SOURCE_TYPE_PROFILE")
+    result.push("&fields=${encode("$field_name(emailAddresses(value),names(displayName,givenName,familyName,metadata(primary)),photos(url,default,metadata(primary))),nextPageToken,${people_total(other)}")}")
+    if !page.is_empty() { result.push("&pageToken=${encode(page)}") }
+    move result
+}
+
+// Reject arbitrary photo URLs, credentials, query strings and fragments.
+// Preserve the opaque path but replace any Google sizing suffix.
+priv fn google_photo_url(raw: str) -> str {
+    if !safe_header(raw) || !raw.starts_with("https://lh") || raw.len() < 24 || raw.len() > 2000 ||
+        raw.byte(10) < 49 || raw.byte(10) > 57 { return "" }
+    let suffix = raw[11..raw.len()]
+    if !suffix.starts_with(".googleusercontent.com/") && !suffix.starts_with(".ggpht.com/") { return "" }
+    if raw.contains("@") || raw.contains("\\") || raw.contains(" ") || raw.contains("#") || raw.contains("..") { return "" }
+    let end = raw.find("?") ?? raw.len()
+    let prefix = raw[0..end]
+    let last = prefix.rfind("/") ?? return ""
+    if last + 1 >= end { return "" }
+    if prefix.ends_with("/photo.jpg") { return "$prefix?sz=64" }
+    let cut = prefix.find("=") ?? end
+    if cut <= last + 1 { return "" }
+    "${prefix[0..cut]}=s64-c"
+}
+
+priv fn person_url(person: std.json.Cursor) -> str {
+    let photos = sub(person, "photos")
+    let fallback = ""
+    while (photos.next_elem() ?? .None) is .Some(photo) {
+        if photo.bool_or("default", false) ?? true { continue }
+        let url = google_photo_url(field(photo, "url"))
+        if url.is_empty() { continue }
+        if sub(photo, "metadata").bool_or("primary", false) ?? false { return url }
+        if fallback.is_empty() { fallback = move url }
+    }
+    move fallback
+}
+
+priv fn put_source(mut photos: Portraits, address: str, url: str, rank: u64) -> bool {
+    if url.is_empty() || !email_address(address) { return false }
+    let key = address.ascii_lower_str()
+    if photos.sources.get_view_str(key) is .Some(existing) {
+        if existing.rank >= rank { return false }
+    } else if photos.sources.len() >= 2048 && rank < 4 { return false }
+    photos.sources.put(move key, PhotoSource { url: url.clone(), rank })
+    true
+}
+
+priv fn directory_name(person: std.json.Cursor) -> str {
+    let names = sub(person, "names")
+    let fallback = ""
+    while (names.next_elem() ?? .None) is .Some(row) {
+        let name = field(row, "displayName").trim()
+        if name.is_empty() { name = "${field(row, "givenName")} ${field(row, "familyName")}".trim() }
+        if name.is_empty() || name.len() > 160 || !clean_preview(name, false) ||
+            name.contains("@") || name.contains("<") || name.contains(">") { continue }
+        if sub(row, "metadata").bool_or("primary", false) ?? false { return name }
+        if fallback.is_empty() { fallback = move name }
+    }
+    move fallback
+}
+
+priv fn contact_search_key(name: str, address: str) -> str {
+    let key = name.lower()
+    key.push("\n")
+    key.push(address.ascii_lower_str())
+    move key
+}
+
+priv fn directory_reply(mut s: App, req: PhotoRequest, root: std.json.Cursor) -> bool {
+    if req.kind == .Profile {
+        let address = field(root, "email")
+        if !address.eq_ignore_ascii_case(s.bound) || !(root.bool_or("email_verified", false) ?? false) { return false }
+        let subject = google_subject(root)
+        if !subject.is_empty() {
+            if !s.sync.subject.is_empty() && s.sync.subject != subject { return false }
+            s.sync.subject = subject.clone()
+            s.library.book.subject = move subject
+        }
+        let name = clean_line(field(root, "name"))
+        if !name.is_empty() && name.len() <= 180 && name != s.photos.book.name {
+            s.photos.book.name = name
+            s.photos.changed = true
+        }
+        let url = google_photo_url(field(root, "picture"))
+        let _ = put_source(mut s.photos, address, url, 4)
+        return true
+    }
+    let other = req.kind == .Others
+    if !s.prefs.contact_photos { return false }
+    let source = contact_source(req.kind)
+    let rank = contact_rank(other)
+    let entries = sub(root, if other { "otherContacts" } else { "connections" })
+    let token = root.str_or("nextPageToken", "") ?? return false
+    if (root.kind() ?? .Null) != .Object || (try root.raw()) is .Err(_) ||
+        !((entries.kind() ?? .Null) is .Array | .Null) || token.len() > 2048 ||
+        !token.is_empty() && people_url(other, token).len() > 4096 { return false }
+    let feed = s.photos.contacts.sources[source]
+    let started = if feed.page == 0 { std.num.max(1, s.seconds) } else { feed.started }
+    let total = std.num.clamp(root.i64_or(people_total(other), 0) ?? 0, 0, 2147483647).to_u64()
+    let page = ContactPage { owner: s.bound.clone(), other, number: req.page, started,
+        token: feed.next.clone(), next: token.clone(), total, count: 0, limit: feed.limit }
+    if !contact_page_valid(feed, page) { return false }
+    while (entries.next_elem() ?? .None) is .Some(person) {
+        page.count += 1
+        let url = person_url(person)
+        let name = directory_name(person)
+        let emails = sub(person, "emailAddresses")
+        while (emails.next_elem() ?? .None) is .Some(email) {
+            let address = field(email, "value").trim()
+            if address.eq_ignore_ascii_case(s.bound) || !email_address(address) { continue }
+            if s.photos.contacts.replacing {
+                merge_address(mut s.photos.contacts.replacement, name, address, rank)
+            }
+            // Let newly discovered recipients appear even if the second
+            // source is offline. Retire stale rows only after both finish.
+            merge_address(mut s.photos.directory, name, address, rank)
+            let _ = put_source(mut s.photos, address, url, rank)
+            if photo_disk(s) { page.rows.push(SavedAddress { name: name.clone(), email: address.clone() }) }
+        }
+    }
+    advance_contacts(mut s.photos.contacts.sources[source], page)
+    s.photos.contacts.page = .Some(move page)
+    if !token.is_empty() { queue_contact_page(mut s.photos, source) }
+    if contact_pages_done(s) {
+        s.photos.unavailable = false
+        if s.photos.contacts.replacing {
+            s.photos.directory = std.mem.replace(mut s.photos.contacts.replacement, ContactDirectory {})
+            s.photos.contacts.replacing = false
+        }
+    }
+    s.photos.contacts.revision += 1
+    true
+}
+
+priv fn refresh_photos(mut s: App) {
+    if s.sample || !s.sync.verified || s.sync.paused ||
+        s.photos.active.is_some() || !s.photos.pending.is_empty() ||
+        s.photos.started > 0 && s.seconds - s.photos.started < CONTACT_REFRESH { return }
+    s.library.photo_scan = PhotoScan {}
+    s.photos.started = s.seconds
+    s.photos.unavailable = false
+    s.photos.directory_ready = false
+    s.photos.checked.clear()
+    s.photos.contacts.started = false
+    s.photos.sources.clear()
+    s.photos.failed.clear()
+    let scopes = s.photos.scopes
+    if scopes & FACE_PROFILE != 0 { s.photos.pending.push(PhotoRequest { kind: .Profile, url: USERINFO }) }
+    start_contacts(mut s)
+}
+
+priv fn photo_pending(photos: Portraits, key: str) -> bool {
+    if photos.active is .Some(job) { if job.key == key { return true } }
+    for job in photos.pending { if job.key == key { return true } }
+    false
+}
+
+priv fn cancel_photos(mut s: App) needs { Network } {
+    if s.photos.active.is_some() {
+        Network.photo_cancel()
+        s.photos.active = .None
+        s.photos.cancelled = true
+    }
+    s.library.photo_scan = PhotoScan {}
+    s.photos.background = ""
+    s.photos.directory_ready = false
+    s.photos.pending.clear()
+    s.photos.directory = ContactDirectory {}
+    s.photos.contacts = ContactIndex { revision: s.photos.contacts.revision + 1 }
+    s.photos.sources.clear()
+    s.photos.failed.clear()
+    s.photos.started = 0
+}
+
+priv fn start_photo(mut s: App) needs { Network } {
+    if s.photos.active.is_some() || s.photos.cancelled || s.sample || !s.sync.verified ||
+        s.sync.paused || s.sync.validating || s.sync.token.is_empty() || s.seconds >= s.sync.expires - 20 { return }
+    while !s.photos.pending.is_empty() {
+        let at = 0u64
+        for i in 0..s.photos.pending.len() {
+            if !(s.photos.pending[i].kind is .Image | .Logo) { at = i; break }
+        }
+        let job = s.photos.pending.remove(at) ?? return
+        let image = job.kind == .Image || job.kind == .Logo
+        let kind: i32 = if job.kind == .Logo { 18 } else if image { 17 } else { 16 }
+        let token = if image { "" } else { s.sync.token.clone() }
+        if !image && external_client(s.sync.client) {
+            kind = 15
+            token = provider_auth(s.sync.client, s.sync.token, s.bound)
+        }
+        if Network.submit(kind, "GET", job.url, "", token, "") == 1 {
+            s.photos.active = .Some(move job)
+            return
+        }
+        if job.kind is .Contacts | .Others { contact_failure(mut s, job, 0) }
+        if image {
+            s.photos.background = ""
+            s.photos.failed.put(job.key.clone(), s.seconds + 3600)
+        }
+    }
+}
+
+priv fn photo_step(mut s: App) -> bool needs { Network, Platform } {
+    if s.photos.active.is_none() && !s.photos.cancelled { return false }
+    let status = Network.photo_status()
+    if status == 0 { return false }
+    // Start the next request immediately. Only subsequent successful
+    // directory pages may wait for CPU. Never delay cancellation or errors.
+    if status == 200 && !s.photos.cancelled && s.photos.active is .Some(page) && page.page > 0 &&
+        (page.kind is .Contacts | .Others) && !index_ready(mut s.index_budget) { return false }
+    let size = Network.photo_size()
+    let delay = std.num.clamp(Network.photo_retry_after(), 0, 86400)
+    let keep = !s.photos.cancelled && !s.sample && s.sync.verified && !s.sync.paused && status == 200
+    let bytes: Vec<u8> = Vec.filled(if keep && size <= 4194304 { size } else { 0u64 }, 0)
+    let n = Network.photo_collect(mut bytes)
+    s.photos.cancelled = false
+    let active = std.mem.replace(mut s.photos.active, .None)
+    let .Some(job) = active else { return false }
+    if s.sample || !s.sync.verified || s.sync.paused { return false }
+    if job.kind == .Image || job.kind == .Logo {
+        let background = s.photos.background == job.key
+        let saved = keep && n == PHOTO_BYTES && n == size && save_photo(mut s, job, bytes)
+        s.photos.background = ""
+        if !saved { photo_miss(mut s, job, status) }
+        if background {
+            if s.photos.changed { s.photos.unsaved += 1 }
+            if s.photos.lookup.len() >= PHOTO_LIMIT || s.photos.failed.len() >= PHOTO_MISS_LIMIT {
+                s.library.photo_scan.headers = ""
+                s.library.photo_scan.file = 0
+            }
+            return false
+        }
+        return saved || job.rank > 0 && company_icons_enabled(s)
+    }
+    let data = if keep && n == size && n > 0 { std.Vec.into_str(move bytes) ?? "" } else { "" }
+    let valid = !data.is_empty() && directory_reply(mut s, job, std.json.Cursor.new(data))
+    if job.kind == .Profile { return valid }
+    if valid { contact_checkpoint(mut s) }
+    else {
+        contact_failure(mut s, job, status)
+        if delay > 0 && !s.photos.contacts.sources[contact_source(job.kind)].blocked {
+            let i = contact_source(job.kind)
+            s.photos.contacts.sources[i].not_before = s.seconds + delay
+            s.photos.contacts.sources[i].retry = std.num.max(s.photos.contacts.sources[i].retry, s.seconds + delay)
+        }
+    }
+    true
+}

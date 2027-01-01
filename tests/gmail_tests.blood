@@ -1,0 +1,31 @@
+namespace boltmail
+
+test "Gmail metadata, authenticated list and multipart batching" {
+    let json = r#"{"id":"ab1","threadId":"td","internalDate":"600000","labelIds":["INBOX","UNREAD"],"snippet":"Tom &amp; Lea","payload":{"headers":[{"name":"From","value":"Weekly <weekly@example.org>"},{"name":"Subject","value":"Highlights"},{"name":"List-Unsubscribe","value":"<mailto:unsubscribe@example.org>, <https://example.org/list/leave>"},{"name":"List-Unsubscribe-Post","value":"List-Unsubscribe=One-Click"},{"name":"Authentication-Results","value":"mx.google.com; dkim=pass header.i=@example.org header.s=post header.b=QbcdefgH; dmarc=pass"},{"name":"DKIM-Signature","value":"v=1; d=example.org; s=post; h=from:list-unsubscribe:list-unsubscribe-post; b=QbcdefgH12"}]}}"#
+    let parsed = parse_gmail(std.json.Cursor.new(json), 60, false) ?? return assert_failed()
+    assert parsed.mail.when == 70 && parsed.mail.flags.unread
+    assert parsed.mail.sender == "Weekly" && parsed.mail.snippet == "Tom & Lea"
+    assert parsed.mail.one_click && parsed.mail.verified && parsed.mail.bulk
+    let ids: Vec<str> = ["missing", "ab1"]
+    let raw = "--batch\r\nContent-Type: application/http\r\n\r\nHTTP/1.1 404 Not Found\r\n\r\n{}\r\n--batch\r\nContent-Type: application/http\r\n\r\nHTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n$json\r\n--batch--"
+    let s = App {}
+    let batch = parse_batch(mut s, raw, ids, false)
+    assert batch.len() == 1 && batch[0].id == "ab1"
+    assert metadata_batch(ids).body.contains("GET /gmail/v1/users/me/messages/ab1")
+}
+
+test "missing signed fields cannot enable automatic unsubscribe" {
+    let auth = "mx.google.com; dkim=pass header.i=@example.org header.s=a header.b=12345678"
+    assert !signed_list(auth, "s=a; d=example.org; h=from:to; b=123456789", "example.org")
+    assert !signed_list(auth, "s=a; d=evil.example; h=from:list-unsubscribe:list-unsubscribe-post; b=123456789", "example.org")
+    assert list_link("<mailto:a@example.com>, <http://example.com/>").is_empty()
+}
+
+test "Gmail operations never permanently delete mail" {
+    assert mutation("123", .Trash).url.ends_with("/trash")
+    assert mutation("123", .Restore).url.ends_with("/untrash")
+    assert mutation("123", .Star).body.contains("STARRED")
+    assert message_list(.Search, "from:user@example.com", "").url.contains("from%3Auser%40example.com")
+    assert message_list(.Trash, "", "page").url.contains("includeSpamTrash=true")
+    assert label_request("a", "label_1", true).body.contains("INBOX")
+}

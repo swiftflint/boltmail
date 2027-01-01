@@ -1,0 +1,175 @@
+namespace boltmail
+
+// Never infer a new destination from an email body, model memory, display
+// name alone in an incoming message or a substring of a longer address.
+priv fn explicit_addresses(question: str) -> Vec<str> {
+    let list: Vec<str> = []
+    let text = question.replace(",", " ").replace(";", " ").replace("<", " ").replace(">", " ").replace(":", " ")
+    for word in text.split_whitespace() {
+        // Only sentence punctuation at the right edge can be removed.
+        // A leading dot is invalid and a leading question mark can be part of the address.
+        let end = if word.ends_with(".") || word.ends_with("?") { word.len() - 1 } else { word.len() }
+        let v = word[0..end].clone().trim_matches("\"").trim_matches("(").trim_matches(")")
+        if email_address(v) && !list.contains(v) { list.push(v.clone()) }
+    }
+    move list
+}
+
+priv fn verified_destination(question: str, to: str) -> Option<str> {
+    let clause = destination_clause(question)
+    let emails = explicit_addresses(clause)
+    // Reject malformed or repeated destinations instead of silently omitting one.
+    if ambiguous_recipient(clause) || clause.split("@").len() != emails.len() + 1 { return .None }
+    let target = to.trim()
+    if target.is_empty() || target.len() > 512 { return .None }
+    // A name can only be resolved before planning, through the local picker.
+    if emails.is_empty() { return .None }
+    if emails.len() > 8 || !addresses(target) { return .None }
+    let unique: Vec<str> = []
+    for address in emails {
+        let key = address.ascii_lower_str()
+        if unique.contains(key) { return .None }
+        unique.push(move key)
+    }
+    let wanted = target.split(",")
+    if emails.len() != wanted.len() { return .None }
+    for i in 0..wanted.len() {
+        if !emails[i].eq_ignore_ascii_case(wanted[i].trim()) { return .None }
+    }
+    .Some(std.text.join(emails, ", "))
+}
+
+priv fn reviewed_address(card: ChatReview, question: str, to: str) -> Option<str> {
+    if card.person is .Some(who) { return .Some(who.email.clone()) }
+    verified_destination(question, to)
+}
+
+priv fn review_schedule(s: App, mut card: ChatReview, plan: WritePlan) -> bool needs { Platform } {
+    let at = local_stamp(plan.date, plan.time) ?? return false
+    let time = local_instant(at, s.offset) ?? return false
+    if time <= s.seconds || at > s.now + 365 * DAY { return false }
+    card.item.start = at
+    card.item.end = time
+    true
+}
+
+priv fn mail_review(s: App, mut card: ChatReview, plan: WritePlan, question: str) -> str needs { Platform } {
+    let kind = plan.action
+    if write_needs_source(kind) {
+        let pos = review_source(s, plan) ?? return "Open the email you mean and ask again."
+        let source = s.chat.turns[s.chat.turns.len() - 1].sources[pos]
+        if source.kind != .Mail || source.mine { return "Choose one received email." }
+        let id = source.id
+        if find_mail(s.store.mail, id) is .Some(i) {
+            return review_received(s, mut card, s.store.mail[i], source, plan, question)
+        }
+        let i = s.library.lookup.get_str(id) ?? return "Open the original message to continue."
+        let lookup = Lookup { plan: AskPlan {} }
+        let m = lookup_header(s, mut lookup, i) ?? return "This message is no longer available."
+        return review_received(s, mut card, m, source, plan, question)
+    }
+    let draft = Draft { subject: plan.subject.trim(), text: plan.body.trim() }
+    if kind != "draft" || !plan.to.is_empty() {
+        draft.to = reviewed_address(card, question, plan.to) ?? return "Include the exact recipient address in your request so I can verify it."
+    }
+    if kind == "schedule_send" && (s.sync.session_only || !review_schedule(s, mut card, plan)) {
+        return "Choose a future send time within a year and unlock the system credential store."
+    }
+    outgoing_review(s, mut card, move draft)
+}
+
+priv fn outgoing_review(s: App, mut card: ChatReview, move draft: Draft) -> str {
+    let kind = card.item.kind
+    let editing = kind == "draft" || kind == "draft_reply"
+    if kind != "forward" && draft.text.trim().is_empty() { return "What would you like the message to say?" }
+    if !s.prefs.signature.is_empty() && kind != "forward" && !draft.text.ends_with(s.prefs.signature) {
+        draft.text.push("\n\n${s.prefs.signature}")
+    }
+    let issue = draft_error(draft, !editing)
+    if !issue.is_empty() { return issue }
+    if draft.text.len() > 12000 || !clean_preview(draft.subject, false) || !clean_preview(draft.text, true) {
+        return "I can’t show the full text safely here. Use the composer to review it."
+    }
+    review_note(mut card, "From", s.store.account)
+    let recipient = if card.person is .Some(p) && !p.name.is_empty() { "${p.name} <${p.email}>" }
+        else if draft.to.is_empty() { "No recipient yet" } else { draft.to.clone() }
+    review_note(mut card, "To", recipient)
+    if kind == "schedule_send" { let time = review_time(card.item.start); review_note(mut card, "Send", time) }
+    if kind == "forward" { review_note(mut card, "Files", "Text only · no attachments") }
+    review_note(mut card, "Subject", if draft.subject.is_empty() { "No subject" } else { draft.subject.clone() })
+    review_note(mut card, "", draft.text)
+    card.mail = .Some(move draft)
+    ""
+}
+
+priv fn review_received(s: App, mut card: ChatReview, m: Mail, source: Evidence, plan: WritePlan, question: str) -> str needs { Platform } {
+    let kind = plan.action
+    let title = if m.subject.is_empty() { "No subject" } else { bounded(clean_line(m.subject), 180) }
+    if m.flags.sent || !allowed_excerpt(s, m, mail_insight(s, m)) || !email_address(m.address) ||
+        title != source.title || m.when != source.when || !clean_preview(m.subject, false) {
+        return "This email changed or is unavailable. Open it and ask again."
+    }
+    card.item.message = m.id.clone()
+    card.item.subject = m.subject.clone()
+    card.item.target = m.address.clone()
+    card.item.before = m.flags
+    if kind == "reply" || kind == "draft_reply" {
+        let route = reply_target(m) ?? return "I can’t verify the reply address. Open the message and check the recipient."
+        let instruction = destination_clause(question)
+        if instruction.contains("@") && verified_destination(instruction, route.to).is_none() {
+            return "The address you named doesn’t match this reply. Check the original message."
+        }
+        if !route.to.eq_ignore_ascii_case(m.address) { review_note(mut card, "Sender", m.address) }
+        card.item.reply = .Some(move route)
+        let draft = reply_draft(m, false)
+        draft.text = plan.body.trim()
+        return outgoing_review(s, mut card, move draft)
+    }
+    if kind == "forward" {
+        if !m.loaded || !m.opened || m.body.is_empty() || m.body.len() > 12000 { return "Open the whole message first, or forward it in the composer." }
+        let target = reviewed_address(card, question, plan.to) ?? return "Include the exact forwarding address in your request."
+        let draft = reply_draft(m, true)
+        draft.to = target
+        draft.text = "${plan.body}${draft.text}"
+        return outgoing_review(s, mut card, move draft)
+    }
+    review_note(mut card, "Account", s.store.account)
+    review_note(mut card, "From", m.address)
+    review_note(mut card, "Subject", if m.subject.is_empty() { "No subject" } else { m.subject.clone() })
+    review_note(mut card, "Received", review_time(m.when))
+    if kind == "category" {
+        card.item.previous = choice_for(s.prefs.choices, m.id)
+        card.item.value = plan.value.clone()
+        if plan.value == card.item.previous || (plan.value == "automatic" && card.item.previous.is_empty()) { return "That category is already set." }
+        let category = if plan.value == "automatic" { "Automatic" } else {
+            let group = model_category(plan.value) ?? return "Choose a category such as Personal or Priority."
+            focus_name(group)
+        }
+        review_note(mut card, "Category", category)
+    } else if kind == "tag" || kind == "untag" || kind == "move_folder" {
+        if external_client(s.sync.client) && kind != "move_folder" {
+            return "This account uses folders. Ask to move the message to a folder or set a category."
+        }
+        for label in s.store.labels {
+            if !label.name.eq_ignore_ascii_case(plan.value.trim()) { continue }
+            if !card.item.value.is_empty() { return "More than one label matches. Choose the label in the message." }
+            card.item.value = label.id.clone()
+            card.item.caption = label.name.clone()
+        }
+        if card.item.value.is_empty() || !clean_preview(card.item.caption, false) { return "Name an existing label or folder." }
+        if kind == "move_folder" {
+            if m.labels.contains(card.item.value) && !m.flags.inbox { return "Already in this folder." }
+        } else if m.labels.contains(card.item.value) != (kind == "untag") { return "This message already has the requested label state." }
+        let label = card.item.caption.clone()
+        review_note(mut card, if kind == "move_folder" { "Move to" } else { "Label" }, label)
+    } else if kind == "snooze" {
+        if !m.flags.inbox || !review_schedule(s, mut card, plan) { return "Choose an inbox message and a future time within a year." }
+        let time = review_time(card.item.start)
+        review_note(mut card, "Until", time)
+    } else {
+        let op = proposed_change(kind) ?? return "This action isn’t supported here."
+        if changed(m.flags, op) == m.flags { return "That change is already in place." }
+        if op == .Spam { review_note(mut card, "Effect", "Moves to Spam and trains your filter.") }
+    }
+    ""
+}

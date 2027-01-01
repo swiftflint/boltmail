@@ -1,0 +1,229 @@
+namespace boltmail
+
+test "quarter cache spans ten years in both directions including leap days and grid margins" {
+    let today = date_key("2028-02-29") ?? return assert_failed()
+    let slots: Set<i32> = []
+    for i in 0..CALENDAR_COUNT.to_u64() {
+        let first = archive_quarter(today, i.to_i64())
+        let slot = calendar_slot(first)
+        assert first == quarter_start(first) && encrypted_slot(slot) && !slots.contains(slot)
+        slots.insert(slot)
+    }
+    assert slots.contains(calendar_slot(shift_month(today, -120)))
+    assert slots.contains(calendar_slot(shift_month(today, 120)))
+    assert iso(archive_quarter(today, 79)) == "2018-01-01"
+    assert iso(archive_quarter(today, 80)) == "2038-01-01"
+}
+
+test "cached holidays display before refresh without claiming free time or crossing account boundaries" {
+    let s = App { sample: false, bound: "one", zone: "Asia/Kolkata", day: 20000, period: .Day }
+    s.sync.verified = true
+    s.store.calendars = [Calendar { id: "holiday", name: "Holidays" }]
+    let holiday = Event { id: "h", calendar: "holiday", start: s.day * DAY, end: (s.day + 1) * DAY, all_day: true }
+    let page = CalendarPage { owner: "other", first: quarter_start(s.day), zone: s.zone.clone(), events: [holiday] }
+    assert !show_cached_quarter(mut s, page.clone(), 20000, 20001)
+    page.owner = "one"
+    assert show_cached_quarter(mut s, page.clone(), 20000, 20001)
+    assert !show_cached_quarter(mut s, move page, 20000, 20001)
+    rebuild_calendar(mut s)
+    assert s.shown.len() == 1 && !covered_day(s, 20000)
+    s.sync.archive.loading = true
+    assert sync_active(s) && sync_title(s) == "Syncing calendar"
+}
+
+test "Google and Outlook timed events resolve offsets independently across a repeated hour" {
+    provide { Platform } {
+        let raw = r#"{"id":"one","start":{"dateTime":"2026-11-01T01:45:00-04:00"},"end":{"dateTime":"2026-11-01T01:15:00-05:00"}}"#
+        let e = display_event(std.json.Cursor.new(raw), Calendar { id: "primary", name: "Home" }, 0, false) ?? return assert_failed()
+        assert e.utc_start == (utc_stamp("2026-11-01T05:45:00Z") ?? 0) && e.end > e.start
+    }
+}
+
+test "calendar range changes supersede old requests and publish only complete pages" {
+    let s = App { sample: false, day: 20454, now: 29453760 }
+    let calendars = r#"{"items":[{"id":"me@example.com","summary":"Home","primary":true,"accessRole":"owner"},{"id":"work","summary":"Work","selected":false,"accessRole":"reader"}]}"#
+    ingest_calendars(mut s, std.json.Cursor.new(calendars))
+    assert s.store.calendars.len() == 2 && s.sync.background.len() == 1
+    let old = s.sync.background.remove(0)?
+    s.day += 7
+    request_events(mut s)
+    let fresh = s.sync.background.remove(0)?
+    let page = r#"{"items":[{"id":"a","summary":"New Year","start":{"date":"2026-01-03"},"end":{"date":"2026-01-04"}}],"nextPageToken":"continue"}"#
+    provide { Platform } { ingest_events(mut s, old, std.json.Cursor.new(page)) }
+    assert s.sync.background.is_empty()
+    provide { Platform } { ingest_events(mut s, fresh, std.json.Cursor.new(page)) }
+    assert s.store.events.is_empty()
+    let last = s.sync.background.remove(0)?
+    assert last.request.url.contains("pageToken=continue")
+    provide { Platform } { ingest_events(mut s, last, std.json.Cursor.new(r#"{"items":[]}"#)) }
+    assert s.store.events.len() == 1 && s.store.events[0].calendar == "me@example.com"
+    assert s.sync.cal_events.is_empty()
+}
+
+test "calendar write replies update the right calendar and delete uses its own etag" {
+    let s = App { sample: false, day: 20454, now: 29453760, page: .Edit, saving: true }
+    let job = Job { task: .SaveEvent, request: Request { url: "" }, aux: "primary" }
+    let body = r#"{"id":"evt","etag":"v6","summary":"Call","start":{"date":"2026-01-03"},"end":{"date":"2026-01-04"}}"#
+    provide { Platform } { calendar_write_result(mut s, job, std.json.Cursor.new(body)) }
+    assert !s.saving && s.store.events.len() == 1 && s.page == .Calendar
+    let request = delete_event(s.store.events[0]) ?? return assert_failed()
+    assert request.etag == "v6"
+    let deletion = Job { task: .DeleteEvent, request, id: "evt", aux: "primary" }
+    provide { Platform } { calendar_write_result(mut s, deletion, std.json.Cursor.new("{}")) }
+    assert s.store.events.is_empty()
+}
+
+test "truncated and unreadable calendar responses preserve prior data and never advertise free time" {
+    let s = App { sample: false, day: 20454, now: 29453760 }
+    s.sync.verified = true
+    s.store.calendars = [Calendar { id: "c", name: "Home" }]
+    s.store.events = [Event { id: "saved", calendar: "c", title: "Packed", start: s.day * DAY, end: (s.day + 1) * DAY }]
+    request_events(mut s)
+    let job = s.sync.background.remove(0)?
+    job.page = 15
+    provide { Platform } { ingest_events(mut s, job, std.json.Cursor.new(r#"{"items":[],"nextPageToken":"incomplete"}"#)) }
+    assert !covered_day(s, s.day) && s.store.events.len() == 1
+    request_events(mut s)
+    let invalid = s.sync.background.remove(0)?
+    provide { Platform } { ingest_events(mut s, invalid, std.json.Cursor.new(r#"{"items":[{"id":"missing-times"}]}"#)) }
+    assert !covered_day(s, s.day) && s.store.events[0].id == "saved"
+}
+
+test "returning to a fresh calendar reuses the visible range but expanding beyond it refreshes" {
+    let s = App { sample: false, day: 20454, now: 29453760, seconds: 1767351234 }
+    s.sync.verified = true
+    s.store.calendars = [Calendar { id: "c", name: "Home" }]
+    ensure_events(mut s)
+    let job = s.sync.background.remove(0)?
+    provide { Platform } { ingest_events(mut s, job, std.json.Cursor.new(r#"{"items":[]}"#)) }
+    ensure_events(mut s)
+    s.period = .Day
+    ensure_events(mut s)
+    assert s.sync.background.is_empty()
+    s.period = .Month
+    ensure_events(mut s)
+    assert s.sync.background.len() == 1
+    let larger = s.sync.background.remove(0)?
+    provide { Platform } { ingest_events(mut s, larger, std.json.Cursor.new(r#"{"items":[]}"#)) }
+    s.seconds += 301
+    ensure_events(mut s)
+    assert s.sync.background.len() == 1
+}
+
+test "a distant calendar view and the next eight days stay independently available without loading the gap" {
+    let now = local_stamp("2027-01-03", "08:00") ?? 0
+    let day = date_key("2027-06-22") ?? 0
+    let s = App { sample: false, day, now, period: .Month, seconds: now * 60 }
+    s.sync.verified = true
+    s.store.calendars = [Calendar { id: "c", name: "Home", primary: true }]
+    request_events(mut s)
+    assert s.sync.background.len() == 2
+    let distant = s.sync.background.remove(0)?
+    let recent = s.sync.background.remove(0)?
+    assert distant.last - distant.first == 42 && recent.last - recent.first == UPCOMING_DAYS
+    assert distant.first > recent.last + 90
+    let later = r#"{"items":[{"id":"concert","summary":"Show","start":{"dateTime":"2027-06-22T11:00:00Z"},"end":{"dateTime":"2027-06-22T12:00:00Z"}}]}"#
+    let soon = r#"{"items":[{"id":"visit","summary":"Visit","start":{"dateTime":"2027-01-03T09:00:00Z"},"end":{"dateTime":"2027-01-03T10:00:00Z"}}]}"#
+    provide { Platform } { ingest_events(mut s, distant, std.json.Cursor.new(later)) }
+    assert covered_day(s, day) && !covered_day(s, day_of(now))
+    provide { Platform } { ingest_events(mut s, recent, std.json.Cursor.new(soon)) }
+    assert s.store.events.len() == 2 && s.shown.len() == 1 && s.shown[0].id == "concert"
+    assert covered_day(s, day_of(now) + 7) && !covered_span(s, day_of(now), day)
+    assert open_times(s, day_of(now), 30, 2)[0] == day_of(now) * DAY + 600
+    s.day += 60
+    ensure_events(mut s)
+    assert s.sync.background.len() == 1 && covered_day(s, day_of(now))
+    let far = s.sync.background.remove(0)?
+    provide { Platform } { ingest_events(mut s, far, std.json.Cursor.new(r#"{"items":[]}"#)) }
+    assert s.store.events.len() == 1 && s.store.events[0].id == "visit"
+    s.day = day_of(now)
+    s.period = .Day
+    ensure_events(mut s)
+    assert s.sync.background.is_empty()
+    request_events(mut s)
+    let fresh = s.sync.background.remove(0)?
+    assert s.sync.background.is_empty()
+    provide { Platform } { ingest_events(mut s, fresh, std.json.Cursor.new(r#"{"items":[]}"#)) }
+    assert s.store.events.is_empty()
+}
+
+test "DAV times keep their UTC instant across title edits and accept point appointments" {
+    provide { Platform } {
+        let cal = Calendar { id: "dav", name: "Home", writable: true }
+        let raw = r#"{"id":"one","summary":"Call","etag":"v1","start":{"dateTime":"2026-01-15T09:00:00","timeZone":"America/New_York"},"end":{"dateTime":"2026-01-15T15:00:00Z"}}"#
+        let e = display_event(std.json.Cursor.new(raw), cal, 0, false) ?? return assert_failed()
+        let utc = utc_stamp("2026-01-15T14:00:00Z") ?? return assert_failed()
+        assert e.utc_start == utc && e.start == utc + Platform.offset(utc * 60)
+        assert e.end == utc + 60 + Platform.offset((utc + 60) * 60)
+        let old = e.clone()
+        e.title = "Renamed"
+        let request = save_event(e, .Some(old), "Europe/Berlin") ?? return assert_failed()
+        assert !request.body.contains("\"start\"") && !request.body.contains("\"end\"")
+        let point = raw.replace("15:00:00Z", "14:00:00Z")
+        let p = display_event(std.json.Cursor.new(point), cal, 0, false) ?? return assert_failed()
+        assert p.end == p.start + 1
+        let floating = r#"{"id":"two","start":{"dateTime":"2026-01-15T11:00:00"},"end":{"dateTime":"2026-01-15T12:00:00"}}"#
+        let f = display_event(std.json.Cursor.new(floating), cal, 0, false) ?? return assert_failed()
+        assert f.start == (local_stamp("2026-01-15", "11:00") ?? 0)
+    }
+}
+
+test "year windows cover each quarter once without wrapping the encrypted ring" {
+    let today = date_key("2028-02-29") ?? return assert_failed()
+    let ranges = 0u64
+    let slots: Set<i32> = []
+    for n in 0..CALENDAR_COUNT.to_u64() {
+        let cursor = n.to_i64()
+        if slots.contains(calendar_slot(archive_quarter(today, cursor))) { continue }
+        let (first, last) = archive_bounds(today, cursor, false)
+        assert last <= shift_month(first, 12)
+        while first < last {
+            assert slots.insert(calendar_slot(first))
+            first = shift_month(first, 3)
+        }
+        ranges += 1
+    }
+    assert ranges == 23 && slots.len() == 83
+}
+
+test "calendar handoff preserves partially received pages, zone, progress and retries" {
+    let s = test_standby()
+    s.zone = "Etc/UTC"
+    s.sync.storage = "local"
+    s.sync.subject = "second-id"
+    s.store.calendars = [Calendar { id: "work", name: "Team" }]
+    s.sync.archive = CalendarArchive { generation: 3, cursor: 19, staged: [Event { id: "one", calendar: "work" }] }
+    s.sync.calendar_limit = 223
+    archive_request(mut s, "work", 0, 365, "continue", 1)
+    s.sync.active = .Some(s.sync.background.remove(0)?)
+    park_mailbox(mut s, 1)
+    s.sync.active = .None
+    s.sync.calendar_limit = 0
+    assert !showing_calendar(s)
+    take_standby(mut s)
+    assert showing_calendar(s) && s.sync.archive.cursor == 19 && s.sync.calendar_limit == 223
+    assert s.sync.archive.staged.len() == 1 && s.sync.archive.staged[0].id == "one"
+    assert s.sync.background.len() == 1 && s.sync.background[0].request.url.contains("pageToken=continue")
+    ingest_calendars(mut s, std.json.Cursor.new(r#"{"items":[{"id":"work","summary":"Updated name","selected":true}]}"#))
+    assert s.sync.archive.cursor == 19 && s.sync.archive.generation == 3 && s.sync.archive.loading
+    assert progress_value(s) == 19 * 1000 / 83
+    s.seed.background = true
+    assert secondary_calendar_progress(s) && sync_extra(s) == 24
+    let saved = park_calendar(mut s)
+    s.zone = "Asia/Kolkata"
+    s.sync.background.clear()
+    resume_calendar(mut s, move saved)
+    assert s.sync.archive.cursor == 0 && s.sync.background.is_empty()
+}
+
+test "a rejected wide calendar request falls back to one quarter without skipping days" {
+    let s = App { sample: false, seconds: 100, zone: "UTC" }
+    s.sync.archive.cursor = 1
+    let (a,b) = archive_bounds(20000, 1, false)
+    archive_request(mut s, "c", a, b, "", 0)
+    let job = s.sync.background.remove(0)?
+    skip_archive_job(mut s, job)
+    assert s.sync.archive.narrow && s.sync.archive.cursor == 1 && s.sync.archive.next == 100
+    let (lo, hi) = archive_bounds(20000, 1, s.sync.archive.narrow)
+    assert lo == archive_quarter(20000, 1) && hi == shift_month(lo, 3)
+}

@@ -1,0 +1,315 @@
+namespace boltmail
+
+@derive(std.Json)
+priv struct MimeField { name: str, value: str }
+priv struct MimePart { name: str, kind: str, cid: str, data: Vec<u8> }
+priv struct MimeTree { files: Vec<MimePart> = [], text: Vec<str> = [], snippet: str = "", count: u64 = 0 }
+
+priv fn mime_headers(raw: [u8]) -> (Vec<MimeField>, u64) fails { WireError } {
+    if raw.len() >= 2 && raw[0] == 13 && raw[1] == 10 { return ([], 2) }
+    if !raw.is_empty() && raw[0] == 10 { return ([], 1) }
+    let end = std.bytes.find(raw, 0, raw.len(), "\r\n\r\n")
+    let skip = 4u64
+    if end == raw.len() {
+        end = std.bytes.find(raw, 0, raw.len(), "\n\n")
+        skip = 2
+    }
+    if end > 1048576 { fail WireError { code: 413 } }
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_bytes(raw[0..end])
+    let fields: Vec<MimeField> = []
+    for line in std.bytes.Bytes.into_str_lossy(move bytes).lines() {
+        if line.starts_with(" ") || line.starts_with("\t") {
+            if !fields.is_empty() {
+                let i = fields.len() - 1
+                fields[i].value.push(" ")
+                fields[i].value.push(line.trim())
+            }
+            continue
+        }
+        let pair = line.split_once(":") ?? continue
+        if fields.len() >= 2048 { fail WireError { code: 413 } }
+        fields.push(MimeField { name: pair.before.ascii_lower_str(), value: pair.after.trim() })
+    }
+    (move fields, std.num.min(end + skip, raw.len()))
+}
+
+priv fn mime_value(fields: Vec<MimeField>, key: str) -> str {
+    for h in fields { if h.name == key { return h.value.clone() } }
+    ""
+}
+
+priv fn mime_decoded_word(word: str) -> str needs { Platform } {
+    if !word.starts_with("=?") || !word.ends_with("?=") || word.len() > 1024 { return word.clone() }
+    let p = word.split("?")
+    if p.len() != 5 { return word.clone() }
+    let kind = p[2].ascii_lower_str()
+    let decoded: Vec<u8> = if kind == "b" {
+        std.enc.base64_decode_vec(p[3], .Standard) ?? return word.clone()
+    } else if kind == "q" {
+        std.enc.percent_decode_bytes(p[3].replace("%", "%25").replace("_", " ").replace("=", "%")) ?? return word.clone()
+    } else { return word.clone() }
+    let charset = p[1].split("*")[0].ascii_lower_str()
+    mime_text(decoded, charset)
+}
+
+priv fn mime_decoded_header(raw: str) -> str needs { Platform } {
+    if !raw.contains("=?") { return clean_line(raw) }
+    let out = ""
+    let encoded = false
+    for word in raw.split_whitespace() {
+        let next = word.starts_with("=?") && word.ends_with("?=")
+        if !out.is_empty() && !(encoded && next) { out.push(" ") }
+        out.push(mime_decoded_word(word))
+        encoded = next
+    }
+    clean_line(out)
+}
+
+// Untrusted providers cannot supply a Google authentication verdict.
+priv fn public_headers(fields: Vec<MimeField>) -> Vec<MimeField> needs { Platform } {
+    let result: Vec<MimeField> = []
+    for h in fields {
+        if !(h.name is "from" | "to" | "cc" | "bcc" | "reply-to" | "subject" | "message-id" | "references" |
+            "in-reply-to" | "list-id" | "auto-submitted" | "list-unsubscribe" | "list-unsubscribe-post" |
+            "precedence" | "content-type" | "content-class") { continue }
+        result.push(MimeField { name: h.name.clone(), value: mime_decoded_header(h.value) })
+        if result.len() >= 200 { break }
+    }
+    move result
+}
+
+priv struct ParamChunk { index: u64, extended: bool, value: str }
+
+priv fn decode_ext_value(raw: str) -> str needs { Platform } {
+    let first = raw.split_once("'") ?? return ""
+    let second = first.after.split_once("'") ?? return ""
+    let bytes = std.enc.percent_decode_bytes(second.after) ?? return ""
+    mime_text(bytes, first.before.trim().ascii_lower_str())
+}
+
+priv fn mime_parameter(header: str, name: str) -> str needs { Platform } {
+    let start = 0u64
+    let quoted = false
+    let escaped = false
+    let plain = ""
+    let chunks: Vec<ParamChunk> = []
+    let prefix = "$name*"
+    for i in 0..=header.len() {
+        if i < header.len() {
+            let b = header.byte(i)
+            if escaped { escaped = false; continue }
+            if b == 92 && quoted { escaped = true; continue }
+            if b == 34 { quoted = !quoted }
+            if b != 59 || quoted { continue }
+        }
+        let part = header[start..i].trim()
+        start = i + 1
+        let pair = part.split_once("=") ?? continue
+        let key = pair.before.trim().ascii_lower_str()
+        let value = pair.after.trim().trim_matches("\"")
+        if key == prefix {
+            let decoded = decode_ext_value(value)
+            if !decoded.is_empty() { return decoded }
+        } else if key.starts_with(prefix) {
+            let tail = key[prefix.len()..]
+            let ext = tail.ends_with("*")
+            let num = if ext { tail[0..tail.len()-1].clone() } else { tail.clone() }
+            let parsed: Option<u64> = try std.num.parse_u64(num)
+            if parsed is .Some(idx) {
+                chunks.push(ParamChunk { index: idx, extended: ext, value })
+            }
+        } else if key == name && plain.is_empty() {
+            plain = value.replace("\\\"", "\"").replace("\\\\", "\\")
+        }
+    }
+    if !chunks.is_empty() {
+        chunks.sort_by { a, b => a.index.cmp(b.index) }
+        let charset = ""
+        let raw_bytes = std.bytes.Bytes.new()
+        for n in 0..chunks.len() {
+            let c = chunks[n]
+            let val = c.value.clone()
+            if n == 0 && c.extended {
+                if (try val.split_once("'")) is .Ok(first) {
+                    if (try first.after.split_once("'")) is .Ok(second) {
+                        charset = first.before.trim().ascii_lower_str()
+                        val = second.after.clone()
+                    }
+                }
+            }
+            if c.extended {
+                let decoded = std.enc.percent_decode_bytes(val) ?? std.bytes.of_str(val)
+                raw_bytes.push_bytes(decoded)
+            } else {
+                raw_bytes.push_bytes(std.bytes.of_str(val.replace("\\\"", "\"").replace("\\\\", "\\")))
+            }
+        }
+        let joined = std.bytes.Bytes.into_vec(move raw_bytes)
+        if !joined.is_empty() { return mime_text(joined, charset) }
+    }
+    move plain
+}
+
+priv fn mime_octets(bytes: [u8], encoding: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(bytes.len())
+    if encoding == "base64" {
+        // RFC 2045 §6.8: ignore non-alphabet characters and stop at padding.
+        for b in bytes {
+            if b == 61 { break }
+            if (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 43 || b == 47 {
+                out.push_byte(b)
+            }
+        }
+        let encoded = std.bytes.Bytes.into_str(move out) ?? ""
+        if encoded.len() % 4 == 1 { encoded = encoded[0..encoded.len()-1].clone() }
+        while encoded.len() % 4 != 0 { encoded.push("=") }
+        if !encoded.is_empty() {
+            if (try std.enc.base64_decode_vec(encoded, .Standard)) is .Ok(decoded) { return decoded }
+        }
+        let fallback = std.bytes.Bytes.with_capacity(bytes.len())
+        fallback.push_bytes(bytes)
+        return std.bytes.Bytes.into_vec(move fallback)
+    }
+    if encoding == "quoted-printable" {
+        let i = 0u64
+        while i < bytes.len() {
+            let b = bytes[i]
+            i += 1
+            if b == 61 && i < bytes.len() {
+                if bytes[i] == 10 { i += 1; continue }
+                if i+1 < bytes.len() {
+                    if bytes[i] == 13 && bytes[i+1] == 10 { i += 2; continue }
+                    let hex = std.text.from_utf8_slice(bytes[i..i+2]) ?? ""
+                    let n = std.num.parse_u64_radix(hex, 16) ?? 256u64
+                    if n < 256 {
+                        out.push_byte(n.to_u8())
+                        i += 2
+                        continue
+                    }
+                }
+            }
+            out.push_byte(b)
+        }
+    } else { out.push_bytes(bytes) }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn mime_text(bytes: [u8], charset: str) -> str needs { Platform } {
+    let out = std.bytes.Bytes.new()
+    if charset.is_empty() || charset is "utf-8" | "utf8" | "us-ascii" | "ascii" {
+        out.push_bytes(bytes)
+        return std.bytes.Bytes.into_str_lossy(move out)
+    }
+    if charset is "iso-8859-1" | "latin1" | "windows-1252" | "cp1252" {
+        let map = [8364u32,65533,8218,402,8222,8230,8224,8225,710,8240,352,8249,338,65533,381,65533,
+            65533,8216,8217,8220,8221,8226,8211,8212,732,8482,353,8250,339,65533,382,376]
+        for b in bytes { out.push_scalar(if b >= 128 && b < 160 { map[b.to_u64()-128] } else { b.to_u32() }) }
+        return std.bytes.Bytes.into_str_lossy(move out)
+    }
+    let cap = std.num.max(64u64, bytes.len() * 4 + 16)
+    let buf = Vec.filled(cap, 0u8)
+    let n = Platform.decode_charset(charset, bytes, mut buf)
+    if n >= 0 {
+        out.push_bytes(buf[0..n.to_u64()])
+    } else {
+        out.push_bytes(bytes)
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn mime_parts(mut tree: MimeTree, raw: [u8], depth: u64) needs { Platform } fails { WireError } {
+    if depth > 16 || tree.count >= 512 { fail WireError { code: 413 } }
+    tree.count += 1
+    let (fields, at) = mime_headers(raw)?
+    let content = mime_value(fields, "content-type")
+    let kind = if content.is_empty() { "text/plain" } else { content.split(";")[0].trim().ascii_lower_str() }
+    let disposition = mime_value(fields, "content-disposition")
+    let boundary = if kind.starts_with("multipart/") { mime_parameter(content, "boundary") } else { "" }
+    if kind.starts_with("multipart/") && !boundary.is_empty() && boundary.len() <= 200 && safe_header(boundary) {
+        let marker = "--$boundary"
+        let cursor = at
+        let start = 0u64
+        while cursor < raw.len() {
+            let p = std.bytes.find(raw, cursor, raw.len(), marker)
+            if p == raw.len() { break }
+            cursor = p + marker.len()
+            if p != at && raw[p-1] != 10 { continue }
+            let end = std.bytes.find_byte(raw, cursor, raw.len(), 10)
+            let tail = std.text.from_utf8_slice(raw[cursor..end]) ?? continue
+            let last = tail.trim() == "--"
+            if !last && !tail.trim().is_empty() { continue }
+            if start != 0 && p > start {
+                let stop = p - 1
+                if stop > start && raw[stop-1] == 13 { stop -= 1 }
+                mime_parts(mut tree, raw[start..stop], depth + 1)?
+            }
+            if last { return }
+            start = end + 1
+            cursor = start
+        }
+        if start > 0 && start < raw.len() { mime_parts(mut tree, raw[start..], depth + 1)? }
+        return
+    }
+    let data = mime_octets(raw[at..], mime_value(fields,"content-transfer-encoding").ascii_lower_str())
+    let name = mime_parameter(disposition,"filename")
+    if name.is_empty() { name = mime_parameter(content,"name") }
+    if kind.starts_with("multipart/") { kind = "text/plain" }
+    if (kind == "text/plain" || kind == "text/html") && name.is_empty() && !disposition.ascii_lower_str().starts_with("attachment") {
+        let text = mime_text(data[0..std.num.min(data.len(), 1572864u64)], mime_parameter(content, "charset").ascii_lower_str())
+        if tree.snippet.is_empty() || kind == "text/plain" { tree.snippet = bounded(clean_line(bounded(text, 1024)), 280) }
+        let encoded = wire_id(text)
+        tree.text.push("{\"mimeType\":${quote(kind)},\"body\":{\"data\":\"$encoded\",\"size\":${text.len()}}}")
+    } else {
+        if tree.files.len() >= 100 { return }
+        let cid = mime_value(fields,"content-id").trim_matches("<").trim_matches(">")
+        tree.files.push(MimePart { kind, cid, name: if name.is_empty() { "Attachment" } else { mime_decoded_header(name) }, data })
+    }
+}
+
+priv fn provider_message(id: str, thread: str, raw: [u8], labels: Vec<str>, full: bool, file: str, received: i64) -> str needs { Platform } fails { WireError } {
+    let (fields, _) = mime_headers(raw)?
+    if fields.is_empty() { fail WireError { code: 422 } }
+    let headers = std.json.encode(public_headers(fields))
+    let millis = if received > 0 { received } else { (internet_date(mime_value(fields, "date")) ?? 0) * 1000 }
+    let tree = MimeTree {}
+    if full || !file.is_empty() { mime_parts(mut tree, raw, 0)? }
+    if !file.is_empty() {
+        let n = std.num.parse_u64(file) ?? fail WireError { code: 400 }
+        if n >= tree.files.len() { fail WireError { code: 404 } }
+        let data = tree.files[n].data
+        return "{\"size\":${data.len()},\"data\":\"${std.enc.base64_str(data,.UrlNoPad)}\"}"
+    }
+    for i in 0..tree.files.len() {
+        let part = tree.files[i]
+        let payload = if part.kind == "text/calendar" && part.data.len() < 262144 {
+            ",\"data\":\"${std.enc.base64_str(part.data,.UrlNoPad)}\""
+        } else { "" }
+        let cid = if part.cid.is_empty() { "" } else { ",\"headers\":[{\"name\":\"Content-ID\",\"value\":${quote("<${part.cid}>")}}]" }
+        tree.text.push("{\"mimeType\":${quote(part.kind)},\"filename\":${quote(part.name)}$cid,\"body\":{\"size\":${part.data.len()},\"attachmentId\":\"$i\"$payload}}")
+    }
+    let kind = if mime_value(fields,"content-type").ascii_lower_str().starts_with("multipart/report") { "multipart/report" } else { "multipart/mixed" }
+    "{\"id\":${quote(id)},\"threadId\":${quote(thread)},\"labelIds\":${std.json.encode(labels)},\"internalDate\":\"$millis\",\"snippet\":${quote(tree.snippet)},\"payload\":{\"mimeType\":\"$kind\",\"headers\":$headers,\"parts\":[${std.text.join(tree.text,",")}]}}"
+}
+
+priv fn outgoing_mime(r: ProviderCall) -> (str, str) fails { WireError } {
+    let old = ""
+    let message = ""
+    if r.body.starts_with("--boltmail_upload_01\r\n") {
+        let parts = r.body.split_once("\r\n--boltmail_upload_01\r\nContent-Type: message/rfc822\r\n\r\n") ?? fail WireError { code: 400 }
+        let meta = parts.before.split_once("\r\n\r\n") ?? fail WireError { code: 400 }
+        old = field(std.json.Cursor.new(meta.after), "id")
+        let postfix = "\r\n--boltmail_upload_01--\r\n"
+        if !parts.after.ends_with(postfix) { fail WireError { code: 400 } }
+        message = parts.after[0..parts.after.len()-postfix.len()].clone()
+    } else {
+        let root = std.json.Cursor.new(r.body)
+        old = field(root, "id")
+        let raw = field(root, "raw")
+        if raw.is_empty() { raw = field(sub(root,"message"), "raw") }
+        message = wire_decode(raw)?
+    }
+    if r.path.starts_with("drafts/") && r.path != "drafts/send" { old = r.path[7..].clone() }
+    if message.is_empty() { fail WireError { code: 400 } }
+    (move old, move message)
+}

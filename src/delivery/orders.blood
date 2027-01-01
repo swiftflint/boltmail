@@ -1,0 +1,366 @@
+namespace boltmail
+
+priv const ORDERED: i64 = 0
+priv const PACKED: i64 = 1
+priv const SHIPPED: i64 = 2
+priv const DELIVERED: i64 = 3
+priv const DELIVERY_PARSER: u64 = 4
+
+@derive(Eq, std.Json)
+priv struct Item { name: str, price: str = "", quantity: u64 = 1 }
+
+@derive(Eq, std.Json)
+priv struct Order {
+    key: str = "", number: str = "", vendor: str = "", domain: str = "",
+    aliases: Vec<str> = [], merchant: str = "", placed: i64 = 0, estimate_at: i64 = 0,
+    parsed: bool = false, parser: u64 = 0, suppressed: bool = false, carrier_at: i64 = 0, marked_at: i64 = 0,
+    tracking: str = "", carrier: str = "", link: str = "",
+    digital: bool = false, face_value: str = "", expires: i64 = 0,
+    items: Vec<Item> = [], total: str = "", stage: i64 = 0, note: str = "",
+    // A schedule change is independent of the physical shipping stage.
+    rescheduled_at: i64 = 0, rescheduled_after: i64 = ORDERED,
+    carrier_revision: bool = false, carrier_estimate: bool = false, in_transit_at: i64 = 0,
+    start: i64 = 0, end: i64 = 0, all_day: bool = false,
+    updated: i64 = 0, source: str = "", verified: bool = false, live: bool = false
+}
+
+priv fn stage_label(stage: i64) -> str {
+    match stage { 0 => "Ordered", 1 => "Packed", 2 => "Shipped", 3 => "Delivered", _ => "Update" }
+}
+
+// A recipient's correction is a display override. Preserve the underlying
+// mail and carrier state so Undo can recover an in-flight parcel exactly.
+priv fn delivery_step(o: Order) -> i64 {
+    if o.marked_at != 0 { DELIVERED } else { o.stage }
+}
+
+priv fn delivery_badge(o: Order) -> str {
+    if o.marked_at != 0 { return stage_label(DELIVERED) }
+    if closed_shipment(o) { return o.note.clone() }
+    if o.digital { return if o.stage == DELIVERED { "Delivered by email" } else { "Processing" } }
+    if o.stage == DELIVERED { return stage_label(DELIVERED) }
+    if active_reschedule(o) { return "Rescheduled" }
+    if delivery_exception(o) || o.note == "Out for delivery" {
+        return o.note.clone()
+    }
+    stage_label(o.stage)
+}
+
+priv fn delivery_exception(o: Order) -> bool {
+    o.note == "Delayed" || o.note == "Delivery attempted" || o.note == "Delivery issue" || o.note == "Reschedule needed"
+}
+
+priv fn pending_delivery(o: Order) -> bool {
+    delivery_step(o) != DELIVERED && !closed_shipment(o)
+}
+
+priv fn closed_shipment(o: Order) -> bool {
+    o.note == "Cancelled" || o.note == "Returned"
+}
+
+priv fn active_reschedule(o: Order) -> bool {
+    o.rescheduled_at != 0 && pending_delivery(o) && o.stage <= o.rescheduled_after &&
+        o.note != "Out for delivery" && (o.updated <= o.rescheduled_at || !delivery_exception(o))
+}
+
+priv fn failed_drop(text: str) -> bool {
+    for phrase in ["undelivered", "undeliverable", "not delivered", "not been delivered", "not be delivered",
+        "couldn't deliver", "could not deliver", "couldn't be delivered", "wasn't delivered",
+        "hasn't been delivered", "unable to deliver", "not yet delivered", "not delivered yet",
+        "hasn't been delivered yet", "not yet been delivered", "hasn't yet been delivered", "not successfully delivered",
+        "could not be delivered", "can't be delivered", "cannot be delivered", "delivery was unsuccessful", "failed delivery", "delivery failed",
+        "failed to deliver", "delivery attempt failed", "delivery attempted", "delivery unsuccessful",
+        "unsuccessful delivery", "attempted delivery", "delivery exception", "missed your delivery"] {
+        if text.contains(phrase) { return true }
+    }
+    false
+}
+
+// Generic subjects often have an imperative or a conditional paragraph
+// after the actual status. A support footer is not evidence of an attempt.
+priv fn shipping_lead(m: Mail, body: str) -> str {
+    let source = if body.is_empty() { m.snippet } else { body }
+    let text = clean_line(bounded(source, 1024)).ascii_lower_str().replace("’", "'")
+    let at = text.len()
+    for stop in [" if ", " in case ", " not delivered?", " haven't received", " frequently asked",
+        " need help", " help centre", " shipping details: delivery address", " terms and conditions",
+        " on delivery,", " previous update", " previous status", " you received this email"] {
+        let i = text.find(stop) ?? continue
+        at = std.num.min(at, i)
+    }
+    if text.starts_with("if ") { return "" }
+    text[0..at].clone()
+}
+
+priv fn returned_shipment(text: str) -> bool {
+    text.contains("returned to sender") || text.contains("returned to the sender") ||
+        text.contains("returned to origin") || text.contains("rto delivered") ||
+        text.contains("order has been returned") || text.contains("shipment has been returned") ||
+        text.contains("returned to seller") || text.contains("returned to the seller")
+}
+
+priv fn delivered_statement(text: str, heading: bool) -> bool {
+    if !text.contains("delivered") && !text.contains("bezorgd") { return false }
+    if text.contains("delivered?") || text.contains("delivered ?") || text.contains("be delivered") ||
+        text.contains("being delivered") || text.contains("yet to deliver") || text.contains("will get delivered") ||
+        text.contains("if delivered") || text.contains("partially delivered") || text.contains("part delivered") ||
+        text.contains("when delivered") || text.contains("once delivered") || text.contains("until delivered") ||
+        text.contains("get it delivered") || text.contains("wordt bezorgd") || text.contains("redelivered by") ||
+        text.contains("delivered tomorrow") || text.contains("delivered to sender") ||
+        text.contains("delivered to the sender") || returned_shipment(text) { return false }
+    if text.contains("get your order delivered") || text.contains("get this order delivered") ||
+        text.contains("have your order delivered") || text.contains("get your shipment delivered") ||
+        text.contains("when your order is delivered") || text.contains("once your order is delivered") ||
+        text.contains("if your order is delivered") || text.contains("delivered yet?") ||
+        heading && text.ends_with("?") && (text.starts_with("has ") || text.starts_with("was ") ||
+            text.starts_with("is ") || text.starts_with("did ")) { return false }
+    let explicit = text.contains("has been delivered") || text.contains("was delivered") ||
+        text.contains("successfully delivered") || text.contains("delivered successfully") ||
+        text.contains("have been delivered") || text.contains("your order is delivered") ||
+        text.contains("delivery status: delivered") || text.contains("shipment delivered") || text.contains("order delivered")
+    if explicit { return true }
+    if text.contains("delivered by") || text.contains("delivered between") || text.contains("expected") ||
+        text.contains("estimated") || text.contains("getting delivered") || text.contains("to get delivered") { return false }
+    if !heading { return text == "delivered" || text.starts_with("delivered!") || text.starts_with("delivered on ") }
+    // A standalone result or a Schema.org OrderDelivered enumeration.
+    text.starts_with("delivered") || text.ends_with("delivered") || text.ends_with("delivered!") ||
+        text.ends_with("delivered.") || text.contains(" is delivered ") || text.contains("bezorgd")
+}
+
+priv fn waiting_for_shipment(text: str) -> bool {
+    for phrase in ["not shipped", "unshipped", "not yet shipped", "not been shipped", "hasn't shipped",
+        "hasn't been shipped", "hasn't yet shipped", "will be shipped", "yet to be shipped", "being shipped soon",
+        "when your order is shipped", "once your order is shipped", "not dispatched", "not yet dispatched",
+        "not been dispatched", "will be dispatched", "yet to be dispatched", "not in transit", "not out for delivery",
+        "not packed", "not yet packed", "being packed", "will be packed", "not ready for pickup"] {
+        if text.contains(phrase) { return true }
+    }
+    false
+}
+
+priv fn order_status(text: str) -> i64 {
+    let lower = text.ascii_lower_str().replace("’", "'")
+    if failed_drop(lower) { return SHIPPED }
+    if delivered_statement(lower, true) { return DELIVERED }
+    if waiting_for_shipment(lower) { return ORDERED }
+    if lower.contains("shipped") || lower.contains("dispatched") || lower.contains("in transit") ||
+        lower.contains("intransit") || lower.contains("out for delivery") || lower.contains("on the way") ||
+        lower.contains("verzonden") { return SHIPPED }
+    if lower.contains("packed") || lower.contains("ready for pickup") || lower.contains("ingepakt") { return PACKED }
+    ORDERED
+}
+
+// Subjects are specific, while footers can describe every step of shipping.
+// For generic subjects, only accept explicit status statements in the lead.
+priv fn shipment_status(mut o: Order, m: Mail, body: str) {
+    let subject = m.subject.ascii_lower_str().replace("’", "'")
+    let lead = shipping_lead(m, body)
+    if closed_shipment(o) { return }
+    if returned_shipment(subject) || returned_shipment(lead) {
+        o.note = "Returned"
+        return
+    }
+    if cancelled_notice(subject, true) || cancelled_notice(lead, false) {
+        o.note = "Cancelled"
+        return
+    }
+    if schedule_notice(subject, true) || schedule_notice(lead, false) {
+        o.rescheduled_at = m.when
+    }
+    if failed_drop(subject) || (o.stage < DELIVERED && failed_drop(lead)) {
+        o.stage = SHIPPED
+        o.note = "Delivery attempted"
+        return
+    }
+    if o.stage == DELIVERED { return }
+    if delivered_statement(lead, false) {
+        o.stage = DELIVERED
+        return
+    }
+    if subject.contains("out for delivery") && !waiting_for_shipment(subject) ||
+        lead.contains("out for delivery") && !waiting_for_shipment(lead) {
+        o.stage = SHIPPED
+        o.note = "Out for delivery"
+    } else if subject.contains("delayed") || lead.contains("delivery is delayed") {
+        o.note = "Delayed"
+    } else if o.stage < PACKED && (lead.contains("order has been packed") || lead.contains("your order is packed")) {
+        o.stage = PACKED
+    } else if lead.contains("has been shipped") || lead.contains("has been dispatched") ||
+        lead.contains("item shipped") || lead.contains("is in transit") || lead.contains("is on the way") {
+        o.stage = SHIPPED
+    }
+}
+
+priv fn carrier_code(label: str) -> str {
+    let name = label.ascii_lower_str()
+    if name.contains("usps") || name.contains("united states postal") { return "usps" }
+    if name == "ups" || name.contains("united parcel service") { return "ups" }
+    if name.contains("fedex") || name.contains("fed ex") { return "fedex" }
+    if name.contains("dhl express") { return "dhl_express" }
+    if name.contains("dhl") { return "dhl_ecommerce" }
+    if name.contains("canada post") { return "canada_post" }
+    if name.contains("postnl") { return "postnl" }
+    if name.contains("royal mail") { return "royal_mail" }
+    if name.contains("amazon") { return "amazon" }
+    ""
+}
+
+priv fn tracking_url(o: Order) -> str {
+    if o.digital { return "" }
+    if valid_id(o.tracking) {
+        let n = encode(o.tracking)
+        match o.carrier {
+            "ups" => return "https://www.ups.com/track?tracknum=$n",
+            "fedex" => return "https://www.fedex.com/fedextrack/?trknbr=$n",
+            "usps" => return "https://tools.usps.com/go/TrackConfirmAction?tLabels=$n",
+            "dhl_express" | "dhl_ecommerce" => return "https://www.dhl.com/global-en/home/tracking.html?tracking-id=$n",
+            _ => {}
+        }
+    }
+    if https_host(o.link).is_some() { return o.link.clone() }
+    if amazon_market(o.domain) && valid_id(o.number) {
+        return "https://www.${o.domain}/gp/your-account/order-details?orderID=${o.number}"
+    }
+    ""
+}
+
+priv fn sender_domain(email: str) -> str {
+    let pair = email.rsplit_once("@") ?? return ""
+    let domain = pair.after.ascii_lower_str()
+    for shop in ["amazon.com", "amazon.co.uk", "amazon.de", "amazon.nl", "amazon.in", "amazon.ca",
+        "amazon.fr", "amazon.es", "amazon.it", "amazon.com.au", "amazon.co.jp", "amazon.com.br", "amazon.com.mx",
+        "amazon.ae", "amazon.sg", "amazon.se", "amazon.pl", "amazon.com.tr", "ah.nl", "ups.com", "fedex.com", "usps.com",
+        "flipkart.com", "bitrefill.com", "shiprocket.in", "shiprocket.com", "mydukaan.io", "dukaan.io", "delhivery.com", "ekartlogistics.com",
+        "dhl.com", "postnl.nl", "royalmail.com"] {
+        if domain == shop || domain.len() > shop.len() && domain.ends_with(shop) &&
+            domain.byte(domain.len() - shop.len() - 1) == 46 { return shop.clone() }
+    }
+    domain
+}
+
+priv fn currency_text(value: str, code: str) -> str {
+    if value.is_empty() || value.len() > 32 { return "" }
+    let symbol = match code {
+        "EUR" => "€", "USD" => "$$", "GBP" => "£", "INR" => "₹", "JPY" => "¥",
+        "CAD" => "C$$", "AUD" => "A$$", "" => "", _ => "${bounded(code, 4)} "
+    }
+    if value.starts_with(symbol) { return value.clone() }
+    "$symbol$value"
+}
+
+priv fn offer_item(c: std.json.Cursor, fallback: str) -> Option<Item> {
+    let item = sub(c, "itemOffered")
+    let name = field(item, "name")
+    if name.is_empty() { name = field(sub(c, "orderedItem"), "name") }
+    if name.is_empty() { name = field(c, "name") }
+    if name.is_empty() { return .None }
+    let count = number_or_text(c, "orderQuantity")
+    if count.is_empty() { count = number_or_text(sub(c, "eligibleQuantity"), "value") }
+    let amount = number_or_text(c, "price")
+    let currency = c.str_or("priceCurrency", fallback) ?? fallback.clone()
+    .Some(Item { name: bounded(clean_line(name), 180), price: currency_text(amount, currency),
+        quantity: std.num.clamp(std.num.parse_u64(count) ?? 1, 1, 99999) })
+}
+
+priv fn read_items(c: std.json.Cursor, currency: str, mut items: Vec<Item>) {
+    if (c.kind() ?? .Null) == .Object {
+        if offer_item(c, currency) is .Some(item) { items.push(item) }
+        return
+    }
+    let list = c
+    while (list.next_elem() ?? .None) is .Some(offer) {
+        if items.len() >= 128 { break }
+        if offer_item(offer, currency) is .Some(item) { items.push(item) }
+    }
+}
+
+priv fn delivery_time(text: str, offset: i64) -> Option<i64> {
+    if text.len() == 10 { return .Some(date_key(text)? * DAY) }
+    if utc_stamp(text) is .Some(utc) { return .Some(utc + offset) }
+    if text.len() < 16 || text.byte(10) != 84 || !text.is_char_boundary(16) { return .None }
+    local_stamp(text[0..10], text[11..16])
+}
+
+priv fn delivery_window(mut o: Order, from: str, until: str, offset: i64) {
+    let lo = delivery_time(from, offset) ?? 0
+    let hi = delivery_time(until, offset) ?? 0
+    if lo == 0 && hi == 0 { return }
+    // A lone estimate is a date, never an invented two-hour time slot.
+    if lo == 0 || hi <= lo || from.len() == 10 || until.len() == 10 {
+        o.all_day = true
+        o.start = day_of(if hi > 0 { hi } else { lo }) * DAY
+        o.end = o.start + DAY
+    } else {
+        o.start = lo
+        o.end = hi
+        o.all_day = false
+    }
+}
+
+// ParcelDelivery can carry a sequence of past scans in addition to
+// the current arrival window. Keep a revision even after completion.
+priv fn parcel_scan(mut o: Order, description: str) {
+    if closed_shipment(o) { return }
+    let text = clean_line(description).ascii_lower_str().replace("’", "'")
+    o.stage = std.num.max(o.stage, order_status(text))
+    if schedule_notice(text, true) { o.rescheduled_at = o.updated }
+    if returned_shipment(text) || text == "returned" { o.note = "Returned" }
+    else if cancelled_notice(text, true) { o.note = "Cancelled" }
+    else if o.stage == DELIVERED { o.note = "" }
+    else if failed_drop(text) { o.note = "Delivery attempted" }
+    else if text.contains("out for delivery") && !waiting_for_shipment(text) { o.note = "Out for delivery" }
+    else if text == "delayed" || text.contains("delivery delayed") { o.note = "Delayed" }
+}
+
+priv fn json_order(c: std.json.Cursor, mut o: Order, offset: i64, depth: u64) -> bool {
+    if depth > 5 { return false }
+    if (c.kind() ?? .Null) == .Array {
+        let list = c
+        while (list.next_elem() ?? .None) is .Some(entry) {
+            if json_order(entry, mut o, offset, depth + 1) { return true }
+        }
+        return false
+    }
+    if (c.kind() ?? .Null) != .Object { return false }
+    let kind = field(c, "@type")
+    if kind == "ParcelDelivery" || kind.ends_with("/ParcelDelivery") {
+        let _ = json_order(sub(c, "partOfOrder"), mut o, offset, depth + 1)
+        if o.number.is_empty() { o.number = number_or_text(sub(c, "partOfOrder"), "orderNumber") }
+        o.tracking = bounded(number_or_text(c, "trackingNumber"), 100)
+        o.carrier = carrier_code(field(sub(c, "carrier"), "name"))
+        if o.carrier.is_empty() { o.carrier = carrier_code(field(sub(c, "provider"), "name")) }
+        let url = field(c, "trackingUrl")
+        if url.is_empty() { url = field(sub(c, "potentialAction"), "target") }
+        if https_host(url).is_some() { o.link = url }
+        delivery_window(mut o, field(c, "expectedArrivalFrom"), field(c, "expectedArrivalUntil"), offset)
+        let status = sub(c, "deliveryStatus")
+        if (status.kind() ?? .Null) == .Array {
+            while (status.next_elem() ?? .None) is .Some(s) {
+                parcel_scan(mut o, field(s, "description"))
+            }
+        } else {
+            parcel_scan(mut o, field(status, "description"))
+        }
+        if o.items.is_empty() { read_items(sub(c, "itemShipped"), "", mut o.items) }
+        return true
+    }
+    if kind == "Order" || kind.ends_with("/Order") {
+        o.number = bounded(number_or_text(c, "orderNumber"), 100)
+        let seller = field(sub(c, "seller"), "name")
+        if seller.is_empty() { seller = field(sub(c, "merchant"), "name") }
+        if !seller.is_empty() { o.vendor = bounded(clean_line(seller), 80) }
+        let status = field(c, "orderStatus")
+        o.stage = std.num.max(o.stage, order_status(status))
+        if status.contains("Cancelled") || status.contains("Canceled") { o.note = "Cancelled" }
+        if status.contains("OrderReturned") { o.note = "Returned" }
+        let currency = field(c, "priceCurrency")
+        o.total = currency_text(number_or_text(c, "price"), currency)
+        read_items(sub(c, "acceptedOffer"), currency, mut o.items)
+        if o.items.is_empty() { read_items(sub(c, "orderedItem"), currency, mut o.items) }
+        let url = field(c, "url")
+        if https_host(url).is_some() { o.link = url }
+        let _ = json_order(sub(c, "orderDelivery"), mut o, offset, depth + 1)
+        return true
+    }
+    json_order(sub(c, "@graph"), mut o, offset, depth + 1)
+}

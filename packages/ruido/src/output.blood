@@ -1,0 +1,42 @@
+namespace ruido
+
+priv struct Output {
+    highpass: StereoFilter
+    attack: f64, release: f64, smoothing: f64
+    gain: f64 = 1.0, volume: f64 = 1.0, target: f64 = 1.0
+}
+
+priv fn output_bus(rate: f64) -> Output {
+    Output {
+        highpass: StereoFilter { coeff: biquad(.Highpass, 35.0, 0.5, rate) }
+        attack: 1.0 - (-1.0 / (0.002 * rate)).exp()
+        release: 1.0 - (-1.0 / (0.12 * rate)).exp()
+        smoothing: 1.0 - (-1.0 / (0.02 * rate)).exp()
+    }
+}
+
+// Stereo-linked 4:1 compression at -12 dB with an 8 dB knee.
+priv fn compression(peak: f64) -> f64 {
+    if peak <= 0.15848931924611134 { return 1.0 }
+    let over = 20.0 * peak.log10() + 12.0
+    let db = if over >= 4.0 { over } else { (over + 4.0) * (over + 4.0) / 16.0 }
+    std.f64.pow(10.0, -0.75 * db / 20.0)
+}
+
+priv fn clip(x: f64) -> f64 {
+    let a = x.abs()
+    if a <= 0.75 { return x }
+    (0.75 + 0.25 * ((a.min(1.0) - 0.75) * 4.0).tanh()).copysign(x)
+}
+
+priv fn output_sample(mut bus: Output, input: Stereo) -> Stereo {
+    let x = filter_stereo(mut bus.highpass, input)
+    let target = compression(x.left.abs().max(x.right.abs()))
+    let speed = if target < bus.gain { bus.attack } else { bus.release }
+    bus.gain += (target - bus.gain) * speed
+    bus.volume += (bus.target - bus.volume) * bus.smoothing
+    Stereo {
+        left: clip(x.left * bus.gain) * bus.volume
+        right: clip(x.right * bus.gain) * bus.volume
+    }
+}

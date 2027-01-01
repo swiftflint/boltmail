@@ -1,0 +1,150 @@
+namespace boltmail
+
+// Retain the outgoing token just long enough for the retreat. No captured
+// bitmap or copy of a sender's text survives a dismissal or account change.
+priv struct BannerMotion {
+    token: i64 = 0, position: u64 = 2,
+    entered: i64 = -1, leaving: i64 = -1, offset: i64 = 0, from: i64 = 0
+}
+
+priv fn move_banner(mut clock: MotionClock, mut b: BannerMotion, token: i64, position: u64) {
+    if !clock.enabled {
+        b = BannerMotion { token, position }
+        return
+    }
+    if b.token != 0 && (b.token != token || b.position != position || b.leaving >= 0) {
+        if b.leaving < 0 { b.leaving = clock.now; b.from = b.offset }
+        let t = motion_progress(mut clock, b.leaving, 176)
+        if t < 1000 {
+            let time = (clock.now - b.leaving) * 1000 / 176
+            b.offset = tween(b.from, 1000, time * time / 1000)
+            return
+        }
+        b = BannerMotion {}
+    }
+    if token == 0 { return }
+    if b.token != token {
+        b = BannerMotion { token, position, entered: clock.now }
+    }
+    if b.entered >= 0 {
+        // Glide just beyond the resting edge, then settle by a few points.
+        let t = motion_progress(mut clock, b.entered, 223)
+        if t < 1000 { b.offset = tween(1000, -10, t) }
+        else {
+            let settle = motion_progress(mut clock, b.entered + 223, 104)
+            b.offset = tween(-10, 0, settle)
+            if settle == 1000 { b.entered = -1 }
+        }
+    }
+}
+
+priv fn banner_rect(s: App, motion: BannerMotion) -> Rect {
+    let edge = motion.position % 3
+    let width = window_width(s)
+    let w = std.num.min(width - 32, if s.prefs.mail_previews { 284i64 } else { 166i64 })
+    let height = if s.prefs.mail_previews { 54i64 } else { 40i64 }
+    let top = motion.position < 3
+    let x = if edge == 0 { 16i64 } else if edge == 1 { (width - w) / 2 } else { width - w - 16 }
+    let y = if top { 54i64 } else { s.h - height - 16 }
+    if !top && s.toast_end > s.seconds { y -= 63 }
+    if !top && edge == 0 && sync_sidebar(s) && sidebar(s) >= 200 {
+        y = std.num.min(y, sync_card_bounds(s, sidebar(s)).y - height - 14)
+    }
+    if edge == 1 {
+        y = tween(y, if top { -height - 18 } else { s.h + 16 }, motion.offset)
+    } else {
+        x = tween(x, if edge == 0 { -w - 14 } else { width + 14 }, motion.offset)
+    }
+    rect(x, y, w, height)
+}
+
+// The short subject should still identify the work when a long repository
+// name or a stack of Re: prefixes would fill the entire second line.
+priv fn banner_subject(m: Mail) -> str {
+    let title = arrival_subject(m)
+    if title == "(No subject)" {
+        let snippet = arrival_preview(m)
+        if !snippet.is_empty() { return snippet }
+    }
+    while title.len() > 4 && title.ascii_lower_str().starts_with("re:") {
+        title = title[3..title.len()].trim()
+    }
+    if service_domain(sender_domain(m.address), "github.com") && title.starts_with("[") &&
+        (try title.split_once("] ")) is .Ok(parts) && parts.before.contains("/") && !parts.after.is_empty() {
+        title = parts.after.trim()
+    }
+    if title.is_empty() { return arrival_subject(m) }
+    move title
+}
+
+priv fn draw_arrival(s: App, mut f: Frame) needs { Window } {
+    if !can_show_arrival(s) || !s.prefs.mail_alerts && !s.accounts.background.other_alerts {
+        f.motion.banner = BannerMotion {}
+        return
+    }
+    let token = visible_arrival(s)
+    move_banner(mut f.motion.clock, mut f.motion.banner, token, banner_position(s.prefs.mail_position))
+    let active = f.motion.banner.token
+    if active == 0 { return }
+    let demo = active < 0
+    let index: Option<u64> = .None
+    let other: Option<u64> = .None
+    if !demo {
+        let id = arrival_id(s.arrivals, active)
+        if id.is_empty() {
+            other = other_arrival(s.accounts, active)
+            if other.is_none() { return }
+        } else {
+            index = find_mail(s.store.mail, id)
+            if index.is_none() { return }
+        }
+    }
+    let r = banner_rect(s, f.motion.banner)
+    let leaving = f.motion.banner.leaving >= 0
+    let action = if demo { Action.DismissArrival } else { Action.OpenArrival(active) }
+    let heat = if leaving { 0i64 } else { std.num.max(warmth(f, action), warmth(f, .DismissArrival)) }
+    let native = floating(mut f, r, 13, s.toast_end <= s.seconds && !s.prefs.opaque)
+    let p = f.p
+    let end = r.x + r.w
+    let y = r.y + r.h / 2
+    let close_y = if s.prefs.mail_previews { y - 9 } else { y }
+    hit(mut f, r, if leaving { .Background } else { action })
+    if heat > 0 { tint(r, 13, p.ink, tween(0, 9, heat)) }
+    if !s.prefs.mail_previews {
+        glyph("envelope", r.x + 21, y, 16, p.action_ink)
+        label("New mail", r.x + 39, y, r.w - 76, 13, 580, p.ink)
+    } else {
+        let x = r.x + 49
+        let width = end - x - 13
+        let sender = "Boltmail"
+        let subject = "New mail will appear here"
+        let snippet = ""
+        let time = "now"
+        if index is .Some(i) {
+            let m = s.store.mail[i]
+            mail_avatar(s, mut f, m, r.x + 24, y, 28)
+            sender = arrival_sender(m)
+            subject = banner_subject(m)
+            snippet = arrival_preview(m)
+            let minutes = s.now - m.when
+            if minutes > 0 { time = "${minutes}m" }
+        } else if other is .Some(i) {
+            sender = "New mail"
+            subject = if s.accounts.book.items[i].previews { account_email(s, i) } else { "Open your new message" }
+            glyph("envelope", r.x + 24, y, 18, p.action_ink)
+        } else { glyph("emblem", r.x + 24, y, 28, p.ink) }
+        label(sender, x, y - 9, width - 34, 13, 610, p.ink)
+        if heat == 0 || leaving { right(time, end - 43, y - 9, 30, 11, 450, p.muted) }
+        let length = Window.measure(subject, 12, 470)
+        label(subject, x, y + 9, width, 12, 470, p.secondary)
+        if length + 62 < width && !snippet.is_empty() && !snippet.eq_ignore_ascii_case(subject) {
+            label("·  $snippet", x + length + 6, y + 9, width - length - 6, 12, 440, p.secondary)
+        }
+    }
+    if !leaving { hit(mut f, rect(end - 36, close_y - 13, 34, 26), .DismissArrival) }
+    if heat > 0 && !leaving {
+        circle(end - 19, close_y, 17, blend(p.raised, p.ink, if f.hover == .DismissArrival { 14 } else { 8 }))
+        glyph("x", end - 19, close_y, 10, p.secondary)
+    }
+    finish_glass(native)
+}

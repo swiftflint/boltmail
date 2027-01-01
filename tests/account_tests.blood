@@ -1,0 +1,452 @@
+namespace boltmail
+
+priv fn test_book() -> AccountBook {
+    let client = Client { id: "fixture-test.apps.googleusercontent.com", personal: true }
+    let a = Credential { client: client.clone(), account: "a@example.test", refresh: "first",
+        storage: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" }
+    let b = Credential { client, account: "b@example.test", refresh: "second",
+        storage: "BAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", bucket: "bbbbbbbbbbbbbbbbbbbbbb" }
+    AccountBook { items: [
+        AccountProfile { login: a, directory: "", subject: "first-id" },
+        AccountProfile { login: b, directory: "cccccccccccccccccccccc", subject: "second-id" }
+    ], current: 1 }
+}
+
+test "account book upgrades the root mailbox without putting credentials in the keyring pointer" {
+    let book = test_book()
+    let encoded = std.json.encode(book)
+    assert valid_book(book)
+    assert valid_book(std.json.decode<AccountBook>(encoded) ?? return assert_failed())
+    assert (try std.json.decode<AccountKey>(std.json.encode(book.items[0].login))).is_err()
+    let pointer = std.json.encode(AccountKey { accounts_key: "independent" })
+    assert !pointer.contains("example.test") && !pointer.contains("refresh") && !pointer.contains("first")
+    assert !valid_book(AccountBook {})
+    book.current = book.items.len()
+    assert !valid_book(book)
+}
+
+test "duplicate identities, shared data keys, aliased paths and invalid directories fail closed" {
+    let book = test_book()
+    book.items[1].login.account = "A@example.test"
+    assert !valid_book(book)
+    book = test_book()
+    book.items[1].subject = "first-id"
+    assert !valid_book(book)
+    book = test_book()
+    book.items[1].login.storage = book.items[0].login.storage.clone()
+    assert !valid_book(book)
+    book = test_book()
+    book.items[1].login.bucket = ""
+    assert !valid_book(book)
+    book = test_book()
+    book.items[0].directory = "CCCCCCCCCCCCCCCCCCCCCC"
+    assert !valid_book(book)
+    book.items[0].directory = "../bbbbbbbbbbbbbbbbbbb"
+    assert !valid_book(book)
+    book = test_book()
+    book.items[1].login.refresh = ""
+    assert !valid_book(book)
+}
+
+test "a repeated login selects an existing account but a reused address or conflicting subject cannot be linked" {
+    let book = test_book()
+    assert account_match(book, "B@example.test", "second-id") == .Some(1u64)
+    assert account_match(book, "a@example.test", "someone-else").is_none()
+    assert account_match(book, "other@example.test", "first-id").is_none()
+    assert account_match(book, "other@example.test", "new-id") == .Some(2u64)
+    assert account_match(book, "a@example.test", "").is_none()
+    book.items[0].subject = ""
+    assert account_match(book, "A@example.test", "reassigned-id").is_none()
+    assert account_match(book, "other@example.test", "new-id") == .Some(2u64)
+}
+
+test "adding a mailbox stages Google grants separately and refuses a different Gmail address" {
+    provide { Network, Platform } {
+        let s = App { sample: false, bound: "first@example.test" }
+        s.sync.token = "first-access"
+        s.sync.refresh = "first-refresh"
+        s.sync.verified = true
+        s.sync.email = s.bound.clone()
+        s.sync.validating = true
+        s.sync.reauthorizing = true
+        s.accounts.adding.active = true
+        let grant = r#"{"access_token":"other-access","refresh_token":"other-refresh","scope":"https://mail.google.com/"}"#
+        assert accept_token(mut s, std.json.Cursor.new(grant), .Some(SCOPES))
+        assert s.sync.token == "first-access" && s.sync.refresh == "first-refresh"
+        assert s.sync.pending[0].id == "add-identity"
+        assert grant_profile(s.sync.pending[0])
+        let identity = r#"{"email":"second@example.test","sub":"verified","email_verified":true}"#
+        verify_added_identity(mut s, std.json.Cursor.new(identity))
+        assert s.sync.pending[0].id == "connect" && s.sync.email == s.bound
+        let wrong = r#"{"emailAddress":"third@example.test"}"#
+        verify_added_profile(mut s, std.json.Cursor.new(wrong), wrong)
+        assert s.sync.grant.is_none() && s.accounts.target.is_none() && !s.error.is_empty()
+        cancel_login(mut s)
+        assert !s.accounts.adding.active && s.sync.verified && s.sync.token == "first-access"
+        assert s.sync.refresh == "first-refresh" && !s.sync.paused
+    }
+}
+
+test "switches drain writes without walking through the background import ahead of them" {
+    let s = App { sample: false }
+    s.accounts.target = .Some(1)
+    let request = Request { url: "test" }
+    enqueue(mut s, Job { task: .History, request: request.clone() })
+    enqueue(mut s, Job { task: .Batch, request: request.clone(), background: true })
+    enqueue(mut s, Job { task: .Send, request: request.clone() })
+    enqueue(mut s, Job { task: .MoveEvent, request, background: true })
+    assert account_writing(s)
+    let first = next_request(mut s) ?? return assert_failed()
+    assert first.task == .Send
+    let second = next_request(mut s) ?? return assert_failed()
+    assert second.task == .MoveEvent
+    assert !account_writing(s) && next_request(mut s).is_none()
+    assert s.sync.pending.len() == 1 && s.sync.background.len() == 1
+}
+
+test "the account picker searches names and addresses, preserves action space and supports keyboard navigation" {
+    let s = App { sample: false, bound: "b@example.test", w: 940, h: 600 }
+    s.accounts.book = test_book()
+    s.accounts.book.items[0].name = "Studio team"
+    s.store.account = s.bound.clone()
+    assert cycle_account(s, false) == .UseAccount(0)
+    assert cycle_account(s, true) == .UseAccount(0)
+    s.accounts.target = .Some(0)
+    assert cycle_account(s, false) == .UseAccount(1)
+    s.accounts.target = .None
+    open_account_picker(mut s)
+    assert s.account_menu.rows.len() == 2 && !s.account_menu.searching
+    s.account_menu.search.fields[0] = "STUdio"
+    filter_accounts(mut s)
+    assert account_keys(mut s, 13) == .UseAccount(0)
+    s.account_menu.search.fields[0] = "b@ex"
+    filter_accounts(mut s)
+    assert account_keys(mut s, 13) == .UseAccount(1)
+    s.account_menu.search.fields[0] = "no such account"
+    filter_accounts(mut s)
+    assert account_keys(mut s, 13) == .None
+    assert account_keys(mut s, DOWN) == .None
+    assert account_keys(mut s, 13) == .SwitchAccount
+    account_search(mut s, true)
+    assert s.account_menu.rows.len() == 2
+}
+
+test "narrow captions retain the domain and mailbox suffix without changing the address" {
+    let source = "engineering.team.us@example.test"
+    assert short_login(source, 64) == source
+    assert short_login(source, 22) == "engine…us@example.test"
+    assert short_login("engineering.team.us@work.example.test", 22).ends_with("@work.example.test")
+    assert short_login("team@subdomain.verylong.example.test", 10) == "team@…test"
+    assert short_login("Zoë Martin", 5) == "Zoë Martin"
+}
+
+test "large account lists keep the selected account in range at compact and desktop sizes" {
+    let s = App { sample: false, bound: "last@example.test" }
+    let book = test_book()
+    for _ in 0..98 { book.items.push(book.items[0].clone()) }
+    book.current = 99
+    s.accounts.book = move book
+    for height in [470i64, 560, 708, 1080] {
+        s.h = height
+        open_account_picker(mut s)
+        assert s.account_menu.searching && account_top(s) + account_capacity(s) == 100
+        assert account_capacity(s) <= 7
+        let box = account_panel(s, account_commands(s))
+        assert box.y >= 48 && box.y + box.h <= s.h - 8
+        assert scroll_accounts(mut s, -1)
+        let _ = account_keys(mut s, HOME)
+        assert account_top(s) == 0
+        assert account_keys(mut s, 13) == .UseAccount(0)
+        let _ = account_keys(mut s, END)
+        assert account_keys(mut s, 13) == .UseAccount(99)
+        s.page = .Settings
+        for width in [590i64, 1140] {
+            s.w = width
+            let menu = account_panel(s, account_commands(s))
+            assert menu.y == 107 && menu.x + menu.w <= s.w && menu.y + menu.h <= s.h - 6
+        }
+        s.page = .Mail
+    }
+}
+
+priv fn test_standby() -> App {
+    let s = App { sample: false, bound: "b@example.test", seconds: 100, fraction: 15 }
+    s.accounts.book = test_book()
+    s.accounts.book.items[0].alerts = true
+    s.accounts.book.items[0].history = "201"
+    standby_init(mut s)
+    move s
+}
+
+test "inactive mailboxes share one fair scheduler and cannot take over an active request" {
+    let s = test_standby()
+    let third = s.accounts.book.items[1].clone()
+    third.login.account = "third@example.test"
+    s.accounts.book.items.push(move third)
+    standby_init(mut s)
+    assert s.accounts.background.boxes.len() == 3 && s.accounts.background.other_alerts
+    assert standby_due(mut s.accounts, 100015).is_none() && s.accounts.background.wake == 100165
+    assert standby_wait(s, 60000) == 150
+    assert standby_due(mut s.accounts, 120000) == .Some(0)
+    s.accounts.background.next = 1
+    assert standby_due(mut s.accounts, 120000) == .Some(2)
+    s.accounts.book.items[0].outgoing = 115000
+    assert standby_due(mut s.accounts, 120000) == .Some(0)
+    s.accounts.background.boxes[0].reconnect = true
+    assert standby_due(mut s.accounts, 120000) == .Some(2)
+    s.accounts.background.boxes[2].retry_at = 180000
+    assert standby_due(mut s.accounts, 120000).is_none()
+    assert s.accounts.background.wake == 180000
+    s.accounts.background.active = .Send
+    s.accounts.background.owner = "third@example.test"
+    assert standby_writing(s.accounts, 2) && !standby_writing(s.accounts, 0)
+    assert standby_wait(s, 500000) == 500000
+    assert other_account(s.accounts.book, s.bound).is_none()
+}
+
+test "a refreshed account must match Gmail before any delivery or notification" {
+    let s = test_standby()
+    let item = s.accounts.book.items[0].clone()
+    item.outgoing = 101000
+    let box = PassiveMailbox {}
+    assert passive_task(box, item, 105000) == .Refresh
+    box.expires = 200
+    box.token = "fresh"
+    assert passive_task(box, item, 105000) == .Verify
+    box.verified = true
+    assert passive_task(box, item, 105000) == .Send
+    assert passive_task(box, item, 185000) == .Refresh
+    box.history = "201"
+    assert passive_task(box, item, 100000) == .History
+    item.alerts = false
+    assert passive_task(box, item, 100000) == .History
+}
+
+test "a message ID shared by two accounts only opens in its original mailbox" {
+    let s = test_standby()
+    s.arrivals.recent.push(Arrival { token: 15, id: "shared" })
+    s.accounts.background.boxes[0].recent.push(Arrival { token: 14, id: "shared" })
+    assert other_arrival(s.accounts, 14) == .Some(0)
+    assert other_arrival(s.accounts, 15).is_none()
+    assert !known_arrival(s, 18)
+    select_arrival(mut s, 0, 14)
+    assert s.accounts.target == .Some(0) && s.accounts.background.open == 14
+    s.accounts.book.current = 0
+    park_mailbox(mut s, 1)
+    take_standby(mut s)
+    assert arrival_id(s.arrivals, 14) == "shared"
+    assert arrival_id(s.arrivals, 15).is_empty()
+    s.accounts.book.items[1].alerts = false
+    assert !known_arrival(s, 15)
+    assert !s.accounts.background.boxes[1].recent.is_empty()
+}
+
+test "inactive notification cursors never advance the foreground index or duplicate replayed arrivals" {
+    let s = test_standby()
+    let update = "{\"historyId\":\"202\",\"history\":[{\"messagesAdded\":[{\"message\":{\"id\":\"a1\"}},{\"message\":{\"id\":\"a2\"}},{\"message\":{\"id\":\"a2\"}}]}]}"
+    s.accounts.background.boxes[0].recent.push(Arrival { token: 5, id: "a1" })
+    passive_changes(mut s.accounts.background.boxes[0], std.json.Cursor.new(update), s.accounts.book.items[0])
+    passive_changes(mut s.accounts.background.boxes[0], std.json.Cursor.new(update), s.accounts.book.items[0])
+    assert s.accounts.background.boxes[0].headers.len() == 1 && s.accounts.background.boxes[0].headers[0] == "a2"
+    assert s.accounts.book.items[0].history == "201" && s.accounts.background.boxes[0].history == "202"
+    assert s.store.history.is_empty()
+    let gap = "{\"historyId\":\"303\",\"nextPageToken\":\"more\",\"history\":[{\"messagesAdded\":[{\"message\":{\"id\":\"old\"}}]}]}"
+    passive_changes(mut s.accounts.background.boxes[0], std.json.Cursor.new(gap), s.accounts.book.items[0])
+    assert s.accounts.background.boxes[0].headers.len() == 1
+    assert s.accounts.background.boxes[0].history == "303"
+}
+
+test "queued sends keep subsecond deadlines across switches and never replay a missed or uncertain attempt" {
+    let early = Queued { id: "one", when: 120, fraction: 500, draft: Draft {} }
+    let late = Queued { id: "two", when: 200, draft: Draft {} }
+    assert next_outgoing([late.clone(), early.clone()]) == 120500
+    assert !missed_outgoing(early, 120499, 0)
+    assert !missed_outgoing(early, 120500, 101000)
+    assert missed_outgoing(early, 120500, 120500)
+    assert missed_outgoing(early, 120600, 0)
+    assert missed_outgoing(early, 240501, 101000)
+    early.held = true
+    assert next_outgoing([late.clone(), early.clone()]) == 200000
+    late.held = true
+    assert next_outgoing([late, early]) == 0
+}
+
+priv fn test_warm_index() -> App {
+    let s = test_standby()
+    // The new selection has already committed. The source index is still
+    // owned by the account we are leaving.
+    s.bound = "a@example.test"
+    s.sync.subject = "first-id"
+    s.library.book = MailBook { account: s.bound.clone(), count: 1024, complete: true, files: 32, history: "120" }
+    for i in 0..1024 {
+        store_ref(mut s.library, i, MailRef { id: "mail$i", file: 1 + i / 35, when: 10000, flags: Flags {} })
+    }
+    s.library.order.push(8)
+    s.library.memory.insert(MAIL_HEADERS + 1, "private body")
+    move s
+}
+
+test "only the verified owner of the same encrypted checkpoint can reuse a recent index" {
+    let s = test_warm_index()
+    let manifest = std.json.encode(s.library.book)
+    park_index(mut s, 0)
+    assert s.accounts.indexes.len() == 1 && s.library.entries.is_empty()
+    assert take_index(mut s.accounts, "a@example.test", manifest, 101).is_none()
+    assert s.accounts.indexes.len() == 1
+    s.accounts.book.current = 0
+    let restored = take_index(mut s.accounts, "a@example.test", manifest, 101) ?? return assert_failed()
+    assert restored.entries.len() == 1024 && restored.lookup.contains("mail8")
+    assert restored.memory.is_empty() && restored.order.is_empty()
+    assert s.accounts.indexes.is_empty()
+}
+
+test "recent indexes expire idle and reject altered manifests, storage directories, subjects and disabled caching" {
+    for case in 0..6 {
+        let s = test_warm_index()
+        if case == 0 { s.prefs.keep_cache = false }
+        let manifest = std.json.encode(s.library.book)
+        park_index(mut s, 0)
+        s.accounts.book.current = 0
+        if case == 1 { manifest.push(" ") }
+        if case == 2 { s.accounts.book.items[0].directory = "other" }
+        if case == 3 { s.accounts.book.items[0].subject = "someone-else" }
+        if case == 4 { s.accounts.book.items[0].login.bucket = "different" }
+        if case == 5 {
+            assert s.accounts.indexes.len() == 1
+            expire_indexes(mut s.accounts, s.seconds + RECENT_INDEX_TTL)
+            assert s.accounts.indexes.is_empty()
+        }
+        assert take_index(mut s.accounts, s.bound, manifest, 101).is_none()
+        assert s.accounts.indexes.is_empty()
+    }
+}
+
+test "returning to the sending account restores only the remaining Undo window" {
+    let s = test_standby()
+    s.queue = [
+        Queued { id: "original", when: 103, fraction: 255, draft: Draft {}, immediate: true },
+        Queued { id: "held", when: 105, draft: Draft {}, immediate: true, held: true },
+        Queued { id: "scheduled", when: 107, draft: Draft {} }
+    ]
+    resume_countdown(mut s)
+    assert s.undo_send == "original" && s.toast_end == 104 && countdown(s) == 4
+    s.seconds = 103
+    s.fraction = 254
+    resume_countdown(mut s)
+    assert s.undo_send == "original" && countdown(s) == 1
+    s.fraction = 255
+    s.undo_send = ""
+    resume_countdown(mut s)
+    assert s.undo_send.is_empty() && countdown(s) == 0
+}
+
+test "account numbers follow saved order across the workspace, picker search and initial sync" {
+    provide { Window, Platform } {
+        let s = App { sample: false, bound: "b@example.test" }
+        let one = Input { kind: KEY, key: 49, mods: CTRL }
+        let two = Input { kind: KEY, key: 50, mods: CTRL }
+        assert typing(mut s, one, "") == .Inbox && typing(mut s, two, "") == .Calendar
+        s.accounts.book = test_book()
+        assert typing(mut s, Input { kind: KEY, key: 51, mods: CTRL }, "") == .None
+        for page in [Page.Mail, .Reader, .Settings, .Compose, .Calendar, .Deliveries, .Lists, .Edit, .Review] {
+            s.page = page
+            assert typing(mut s, one, "") == .UseAccount(0)
+            assert typing(mut s, two, "") == .UseAccount(1)
+        }
+        let alt = CTRL | (if std.os.macos() { ALT } else { SHIFT })
+        assert binding_for(s, "calendar") == Chord { key: 50, mods: alt }
+        assert typing(mut s, Input { kind: KEY, key: 50, mods: alt }, "") == .Calendar
+        assert typing(mut s, Input { kind: KEY, key: 50, mods: CTRL, delta: 1 }, "") == .Calendar
+        s.popup = .Find
+        assert typing(mut s, one, "") == .SetFind(.Replies)
+        s.popup = .Account
+        open_account_picker(mut s)
+        s.account_menu.search.fields[0] = "b@"
+        filter_accounts(mut s)
+        assert s.account_menu.rows.len() == 1
+        assert typing(mut s, one, "") == .UseAccount(0)
+        s.popup = .None
+        s.welcome = .Syncing
+        assert typing(mut s, one, "") == .UseAccount(0)
+        s.popup = .SignOut
+        assert typing(mut s, one, "") == .None
+    }
+}
+
+test "all nine shortcuts resolve to different mailboxes and leave the tenth on the cycle" {
+    let s = App { sample: false }
+    s.accounts.book = test_book()
+    for _ in 2..10 { s.accounts.book.items.push(s.accounts.book.items[0].clone()) }
+    for i in 0u64..9u64 {
+        let c = Chord { key: i.to_i64() + 49, mods: CTRL }
+        assert app_shortcut(mut s, c, false) == .Some(.UseAccount(i))
+        assert binding_for(s, "account-${i + 1}") == c
+    }
+    s.accounts.book.current = 8
+    assert cycle_account(s, false) == .UseAccount(9)
+    for i in 0..SHORTCUTS.len() {
+        let c = key_default(s, SHORTCUTS[i])
+        if c.key != 0 {
+            assert key_conflict(s, i, c).is_empty()
+            assert key_problem(SHORTCUTS[i], c).is_empty()
+        }
+    }
+}
+
+test "explicit number bindings survive adding an account and the recorder can restore its slot" {
+    let s = App { sample: false }
+    let one = Chord { key: 49, mods: CTRL }
+    s.prefs.shortcuts.push(KeyOverride { id: "refresh", key: 49, mods: CTRL })
+    s.accounts.book = test_book()
+    assert binding_for(s, "account-1").key == 0
+    assert app_shortcut(mut s, one, false) == .Some(.Refresh)
+    for i in 0..SHORTCUTS.len() {
+        if SHORTCUTS[i].id == "account-1" {
+            assert key_conflict(s, i, one) == "Refresh"
+            replace_key(mut s, i, one)
+            assert binding_for(s, "refresh").key == 0
+            assert app_shortcut(mut s, one, false) == .Some(.UseAccount(0))
+            replace_key(mut s, i, Chord { key: 53, mods: CTRL })
+            assert app_shortcut(mut s, one, false).is_none()
+            assert app_shortcut(mut s, Chord { key: 53, mods: CTRL }, false) == .Some(.UseAccount(0))
+        }
+    }
+    s.accounts.book = AccountBook {}
+    assert app_shortcut(mut s, one, false) == .Some(.Inbox)
+    assert app_shortcut(mut s, Chord { key: 53, mods: CTRL }, false).is_none()
+}
+
+test "filtered pickers shrink toward the search caret without moving the input or titlebar anchor" {
+    let s = App { sample: false, bound: "b@example.test", w: 920, h: 700 }
+    s.accounts.book = test_book()
+    for _ in 2..12 { s.accounts.book.items.push(s.accounts.book.items[0].clone()) }
+    for page in [Page.Mail, .Calendar, .Settings] {
+        s.page = page
+        open_account_picker(mut s)
+        let full = account_panel(s, account_commands(s))
+        let y = account_search_y(full)
+        for q in ["b@", "nobody"] {
+            s.account_menu.search.fields[0] = q.clone()
+            filter_accounts(mut s)
+            let panel = account_panel(s, account_commands(s))
+            assert panel.h < full.h && account_search_y(panel) == y
+            assert account_slots(s) == 1
+            assert panel.y == full.y && panel.x == full.x
+        }
+    }
+}
+
+test "a top-anchored account menu retains its selected row across a live resize" {
+    let s = App { page: .Mail, popup: .Account, sample: false, bound: "last@example.test", w: 1140, h: 780 }
+    s.accounts.book = test_book()
+    for _ in 2..6 { s.accounts.book.items.push(s.accounts.book.items[0].clone()) }
+    s.accounts.book.current = 5
+    open_account_picker(mut s)
+    assert account_slots(s) == 6
+    size_workspace(mut s, Input { width: 560, height: 420 })
+    assert account_top(s) + account_slots(s) == 6
+    let at = account_top(s)
+    let _ = scroll_accounts(mut s,-1)
+    size_workspace(mut s, Input { width: 660, height: 421 })
+    assert account_top(s) == at - 1
+}

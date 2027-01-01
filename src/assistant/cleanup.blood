@@ -1,0 +1,58 @@
+namespace boltmail
+
+// Match the entire user turn. Neither an excerpt nor a model completion
+// can start a folder-wide operation, and text cannot confirm one.
+priv fn cleanup_command(question: str) -> str {
+    let q = command_text(question).trim_matches("?").trim_matches(".").trim_matches("!")
+    if q is "delete this draft" | "discard this draft" | "delete the selected draft" { return "propose_delete_draft" }
+    for verb in ["empty ", "clear ", "delete all ", "discard all "] {
+        if !q.starts_with(verb) { continue }
+        let target = q[verb.len()..].trim()
+        for prefix in ["my ", "the ", "all my ", "all ", "messages in ", "emails in ", "my ", "the "] {
+            if target.starts_with(prefix) { target = target[prefix.len()..].trim() }
+        }
+        if target is "drafts" | "saved drafts" { return "propose_clear_drafts" }
+        if verb == "discard all " { return "" }
+        if target is "trash" | "bin" | "deleted items" | "trash folder" { return "propose_empty_trash" }
+        if target is "spam" | "junk" | "junk mail" | "spam folder" { return "propose_empty_spam" }
+    }
+    ""
+}
+
+priv fn chat_cleanup(mut s: App, question: str) -> bool {
+    let kind = cleanup_command(question)
+    let folder = cleanup_folder(kind) ?? return false
+    withdraw_review(mut s.chat, .Replaced, "Replaced by a new request")
+    if s.chat.turns.len() >= 16 { let _ = s.chat.turns.remove(0) ?? return false }
+    s.chat.serial += 1
+    s.chat.turns.push(ChatTurn { question: question.clone(), engine: .Rules, request: kind.clone(), number: s.chat.serial })
+    s.chat.entry = Form { fields: [""], multiline: 0 }
+    s.chat.follow = true
+    s.chat.remind = false
+    let id = ""
+    if kind == "propose_delete_draft" {
+        if mail_selected(s) is .Some(i) && i < s.store.mail.len() && s.store.mail[i].flags.draft { id = s.store.mail[i].id.clone() }
+        if id.is_empty() {
+            end_turn(mut s.chat, "Select a saved draft in Drafts and ask again.", "")
+            return true
+        }
+    }
+    if s.cleanup.step != .Idle || s.popup != .None {
+        end_turn(mut s.chat, "Finish the current review first.", "")
+        return true
+    }
+    start_cleanup(mut s, folder, id)
+    if s.popup == .Cleanup {
+        s.cleanup.chat_turn = s.chat.serial
+        end_turn(mut s.chat, "Review the account and count before deleting. Nothing has changed yet.", "")
+    } else { end_turn(mut s.chat, s.toast.clone(), "") }
+    true
+}
+
+priv fn cleanup_receipt(mut s: App, outcome: ChatOutcome, message: str) {
+    if s.cleanup.chat_turn == 0 { return }
+    for turn in mut s.chat.turns {
+        if turn.number == s.cleanup.chat_turn { chat_receipt(mut turn, outcome, message); break }
+    }
+    s.cleanup.chat_turn = 0
+}

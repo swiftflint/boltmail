@@ -1,0 +1,186 @@
+namespace boltmail
+
+@derive(Copy, Eq)
+priv enum ReviewTab { Now, Waiting, Promises, Replies, Later, Junk, Agents }
+
+@derive(Copy, Eq)
+priv enum ReviewKind { Held, Code, Question, Invite, Meeting, Delivery, FollowUp, Owed, Promised, Snoozed, Risk, Proposal, Reminder }
+
+@derive(Copy)
+priv struct ReviewRow { kind: ReviewKind, index: u64, when: i64 = 0, rank: i64 = 0 }
+
+priv fn review_section(kind: ReviewKind) -> str {
+    match kind {
+        .Held => "Check before sending", .Code => "Sign-in codes", .Question => "Needs a reply",
+        .Invite => "Invitations", .Meeting | .Delivery => "Coming up", .FollowUp => "Waiting for a reply",
+        .Owed => "You promised", .Promised => "Promised to you",
+        .Snoozed => "Returning to Inbox", .Risk => "Likely spam", .Proposal => "Pending your review",
+        .Reminder => "Reminders if nobody replies"
+    }
+}
+
+priv fn kept(prefs: Preferences, id: str) -> bool {
+    for lesson in prefs.lessons { if !lesson.junk && lesson.id == id { return true } }
+    false
+}
+
+priv fn routed_to_review(prefs: Preferences, insight: Insight, id: str) -> bool {
+    prefs.separate_spam && insight.group == .Review && !kept(prefs, id)
+}
+
+priv fn reply_wanted(m: Mail, info: Insight) -> bool {
+    if info.group == .Reply { return true }
+    if !m.loaded || (info.group != .Priority && info.group != .Personal) || !info.code.is_empty() || m.bulk || !m.invite.is_empty() { return false }
+    let body = bounded(m.body, 450).ascii_lower_str()
+    body.contains("can you ") || body.contains("could you ") || body.contains("let me know") ||
+        body.contains("please confirm") || body.contains("what do you think")
+}
+
+priv fn review_now(s: App) -> Vec<ReviewRow> {
+    let list: Vec<ReviewRow> = []
+    let codes: Vec<ReviewRow> = []
+    let questions: Vec<ReviewRow> = []
+    let invitations: Vec<ReviewRow> = []
+    let upcoming: Vec<ReviewRow> = []
+    let follow: Vec<ReviewRow> = []
+    let today = day_of(s.now)
+    for i in 0..s.queue.len() {
+        if s.queue[i].held && !sending_now(s, s.queue[i].id) { list.push(ReviewRow { kind: .Held, index: i }) }
+    }
+    for i in 0..s.prefs.reminders.len() {
+        let item = s.prefs.reminders[i]
+        if item.ready { list.push(ReviewRow { kind: .Reminder, index: i, when: item.due / 60 + s.offset }) }
+    }
+    for i in 0..s.store.events.len() {
+        let e = s.store.events[i]
+        if e.declined || e.end <= s.now || s.prefs.hidden.contains(e.calendar) || !calendar_visible(s.store.calendars, e.calendar) { continue }
+        if e.response == "needsAction" {
+            invitations.push(ReviewRow { kind: .Invite, index: i, when: e.start })
+        } else if day_of(e.start) <= today + 1 {
+            upcoming.push(ReviewRow { kind: .Meeting, index: i, when: e.start })
+        }
+    }
+    for i in 0..s.store.orders.len() {
+        let o = s.store.orders[i]
+        if delivery_section(o, s.now) != .Upcoming || day_of(o.start) > today + 1 { continue }
+        upcoming.push(ReviewRow { kind: .Delivery, index: i, when: o.start })
+    }
+    for i in 0..std.num.min(s.store.mail.len(), s.insights.len()) {
+        let m = s.store.mail[i]
+        let info = s.insights[i]
+        if m.flags.trash || m.flags.spam || m.flags.scheduled || m.flags.draft || info.group == .Review ||
+            info.group == .Quiet || is_snoozed(s.prefs.later, m.id, s.seconds) { continue }
+        if m.flags.sent {
+            if m.when < s.now - 2 * DAY && m.when > s.now - 15 * DAY && m.snippet.contains("?") &&
+                !m.recipient.is_empty() && thread_row(s, i).latest {
+                follow.push(ReviewRow { kind: .FollowUp, index: i, when: m.when })
+            }
+        } else if m.flags.inbox {
+            if code_ready(s, i) {
+                codes.push(ReviewRow { kind: .Code, index: i, when: m.when })
+            } else if reply_wanted(m, info) && thread_row(s, i).latest {
+                questions.push(ReviewRow { kind: .Question, index: i, when: m.when })
+            }
+        }
+    }
+    codes.sort_by { a, b => b.when.cmp(a.when) }
+    questions.sort_by { a, b => b.when.cmp(a.when) }
+    invitations.sort_by { a, b => a.when.cmp(b.when) }
+    upcoming.sort_by { a, b => a.when.cmp(b.when) }
+    follow.sort_by { a, b => a.when.cmp(b.when) }
+    for row in codes { list.push(row) }
+    for row in questions { list.push(row) }
+    for row in invitations { list.push(row) }
+    for row in upcoming { list.push(row) }
+    for row in follow { list.push(row) }
+    move list
+}
+
+priv fn prepare_review(mut s: App) {
+    s.review_rows.clear()
+    match s.review_tab {
+        .Now => s.review_rows = review_now(s),
+        .Waiting => s.waiting.stale = true,
+        .Promises => s.review_rows = open_promises(s),
+        .Replies => prune_replies(mut s),
+        .Later => {
+            for i in 0..s.prefs.later.len() {
+                let item = s.prefs.later[i]
+                s.review_rows.push(ReviewRow { kind: .Snoozed, index: i, when: item.until / 60 + s.offset })
+            }
+            for i in 0..s.prefs.reminders.len() {
+                let item = s.prefs.reminders[i]
+                if !item.ready { s.review_rows.push(ReviewRow { kind: .Reminder, index: i, when: item.due / 60 + s.offset }) }
+            }
+        },
+        .Junk => {
+            for i in 0..std.num.min(s.insights.len(), s.store.mail.len()) {
+                let m = s.store.mail[i]
+                if in_folder(m, .Inbox) && s.insights[i].group == .Review && !kept(s.prefs, m.id) {
+                    s.review_rows.push(ReviewRow { kind: .Risk, index: i, when: m.when, rank: s.insights[i].confidence })
+                }
+            }
+            s.review_rows.sort_by { a, b =>
+                if a.rank == b.rank { b.when.cmp(a.when) } else { b.rank.cmp(a.rank) }
+            }
+        },
+        .Agents => {
+            for i in 0..s.agents.pending.len() {
+                s.review_rows.push(ReviewRow { kind: .Proposal, index: i })
+            }
+        }
+    }
+}
+
+priv fn review_action(mut s: App, action: Action) needs { Window } {
+    match action {
+        .Review => {
+            show_page(mut s, .Review)
+            s.review_tab = .Now
+            prepare_review(mut s)
+        },
+        .ReviewTab(tab) => {
+            if s.page != .Review { show_page(mut s, .Review) }
+            s.review_tab = tab
+            s.scroll = 0
+            prepare_review(mut s)
+        },
+        .Snooze => { s.popup = .Later; s.menu_choice = -1 },
+        .SnoozeUntil(choice) => { let until = later_time(s, choice); snooze_message(mut s, until) },
+        .Wake(i) => {
+            if i >= s.prefs.later.len() { return }
+            let _ = s.prefs.later.remove(i) ?? return
+            rebuild_mail(mut s)
+            note_change(mut s)
+            notice(mut s, "Removed snooze")
+        },
+        .ViewLater(i) => {
+            if i >= s.prefs.later.len() { return }
+            let index = find_mail(s.store.mail, s.prefs.later[i].id) ?? return notice(mut s, "Message isn’t in the local cache")
+            read_message(mut s, index)
+        },
+        .CopyOtp(i) => copy_code(mut s, i),
+        .FinishPromise(i) => finish_promise(mut s, i),
+        .Trust(i) => {
+            if i >= s.store.mail.len() { return }
+            reset_categories(mut s)
+            teach(mut s.prefs.lessons, s.store.mail[i], false)
+            rebuild_mail(mut s)
+            note_change(mut s)
+            notice(mut s, "Kept in your inbox")
+        },
+        .Report(i) => apply_change(mut s, i, .Spam, true),
+        .Answer(i) => {
+            if i >= s.store.mail.len() { return }
+            s.current = i
+            write_message(mut s, .Reply)
+        },
+        .LocateEvent(i) => {
+            if i >= s.store.events.len() { return }
+            let cal = s.store.events[i].calendar.clone()
+            let id = s.store.events[i].id.clone()
+            show_appointment(mut s, cal, id)
+        },
+        _ => {}
+    }
+}

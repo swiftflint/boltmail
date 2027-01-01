@@ -1,0 +1,50 @@
+name: Prepare release dependencies
+
+# Tags can read the default branch's cache but cannot read another tag's.
+# This job builds no app, receives no signing secrets and publishes nothing.
+on:
+  push:
+    branches: [main]
+    paths:
+      - package.lock
+      - tools/release_toolchain.mjs
+      - tools/compact-http.sh
+      - tools/compact-fonts.sh
+      - .github/actions/release-setup/action.yml
+      - .github/workflows/release-cache.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: prepare-release-dependencies
+  cancel-in-progress: true
+
+jobs:
+  prepare:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: linux-x86_64
+            os: ubuntu-24.04
+          - target: macos-arm64
+            os: macos-26
+          - target: windows-x86_64
+            os: windows-2025
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/release-setup
+        with:
+          target: ${{ matrix.target }}
+          linux-libraries: 'true'
+      - name: Compile Linux libraries for reuse
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          tools/compact-http.sh --prepare
+          tools/compact-fonts.sh --prepare

@@ -1,0 +1,91 @@
+namespace boltmail
+
+// Support both MCP wire generations over newline-delimited stdio. The
+// discovery and schema checks contain no mailbox data.
+priv const INFERENCE_INFO: str = "{\"name\":\"boltmail-intelligence\",\"version\":\"$APP_VERSION\"}"
+
+priv fn tool_packet(id: u64, method: str, params: str, modern: bool) -> str {
+    let extra = ""
+    if modern {
+        let comma = if params.is_empty() { "" } else { "," }
+        extra = "$comma\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"$VERSION\",\"io.modelcontextprotocol/clientInfo\":$INFERENCE_INFO,\"io.modelcontextprotocol/clientCapabilities\":{}}"
+    }
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"$method\",\"params\":{$params$extra}}\n"
+}
+
+priv fn discover_request() -> str { tool_packet(1, "server/discover", "", true) }
+
+priv fn legacy_greeting(mut flow: ModelDialogue) -> Packet {
+    flow.step = 2
+    flow.modern = false
+    .Write(tool_packet(2, "initialize", "\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":$INFERENCE_INFO", false))
+}
+
+priv fn tool_argument(schema: std.json.Cursor) -> str {
+    if field(schema, "type") != "object" { return "" }
+    let inputs = sub(schema, "properties")
+    let name = if field(sub(inputs, "prompt"), "type") == "string" { "prompt" }
+        else if field(sub(inputs, "text"), "type") == "string" { "text" } else { return "" }
+    let required = sub(schema, "required")
+    while (required.next_elem() ?? .None) is .Some(item) {
+        if (item.as_str() ?? "") != name { return "" }
+    }
+    name
+}
+
+priv fn next_tool_page(mut flow: ModelDialogue, result: std.json.Cursor, name: str, job: AnalysisRequest) -> Packet {
+    let tools = sub(result, "tools")
+    while (tools.next_elem() ?? .None) is .Some(item) {
+        if field(item, "name") != name { continue }
+        let argument = tool_argument(sub(item, "inputSchema"))
+        if argument.is_empty() || flow.asked || !valid_model_name(name) { return .Reject }
+        flow.asked = true
+        flow.step += 1
+        let payload = "\"name\":${quote(name)},\"arguments\":{\"$argument\":${quote(agent_prompt(job))}}"
+        return .Write(tool_packet(flow.step, "tools/call", payload, flow.modern))
+    }
+    let cursor = field(result, "nextCursor")
+    if cursor.is_empty() || cursor.len() > 1024 || flow.pages >= 4 { return .Reject }
+    flow.pages += 1
+    flow.step += 1
+    .Write(tool_packet(flow.step, "tools/list", "\"cursor\":${quote(cursor)}", flow.modern))
+}
+
+priv fn tool_result(result: std.json.Cursor) -> Packet {
+    if result.bool_or("isError", false) ?? true { return .Reject }
+    let structured = sub(result, "structuredContent")
+    if (structured.kind() ?? .Null) == .Object {
+        let value = structured.raw() ?? return .Reject
+        return .Ready(std.text.from_utf8_slice(value) ?? return .Reject)
+    }
+    let parts = sub(result, "content")
+    let part = (parts.next_elem() ?? .None) ?? return .Reject
+    if field(part, "type") != "text" { return .Reject }
+    let text = field(part, "text")
+    if (parts.next_elem() ?? .None).is_some() { return .Reject }
+    .Ready(text)
+}
+
+priv fn tool_response(mut flow: ModelDialogue, root: std.json.Cursor, name: str, job: AnalysisRequest) -> Packet {
+    let error = sub(root, "error")
+    if (error.kind() ?? .Null) != .Null {
+        if flow.step == 1 && number_or_text(error, "code") != "-32022" { return legacy_greeting(mut flow) }
+        return .Reject
+    }
+    let result = sub(root, "result")
+    if (result.kind() ?? .Null) != .Object { return .Reject }
+    if flow.modern && field(result, "resultType") != "complete" { return .Reject }
+    if flow.step <= 2 {
+        if (sub(sub(result, "capabilities"), "tools").kind() ?? .Null) != .Object { return .Reject }
+        let ready = ""
+        if !flow.modern {
+            let v = field(result, "protocolVersion")
+            if v != "2025-11-25" && v != "2025-06-18" && v != "2025-03-26" && v != "2024-11-05" { return .Reject }
+            ready = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n"
+        }
+        flow.step = 3
+        return .Write("$ready${tool_packet(3, "tools/list", "", flow.modern)}")
+    }
+    if !flow.asked { return next_tool_page(mut flow, result, name, job) }
+    tool_result(result)
+}

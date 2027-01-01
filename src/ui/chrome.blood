@@ -1,0 +1,363 @@
+namespace boltmail
+
+priv fn folder_icon(folder: Folder) -> str {
+    match folder {
+        .Inbox => "tray", .Starred => "star", .Drafts => "file", .Scheduled => "clock",
+        .Important => "chevrons-right", .Sent => "paper-plane", .Archive => "archive",
+        .Spam => "shield-alert", .Trash => "trash", .Deliveries => "package", .Search => "magnifier", .Labelled => "tag"
+    }
+}
+
+priv fn count_in(s: App, folder: Folder) -> u64 {
+    if folder == .Deliveries { return delivery_count(s.store.orders, .Upcoming, s.now) }
+    match folder {
+        .Inbox => s.counts.inbox, .Drafts => s.counts.drafts,
+        .Scheduled => s.counts.scheduled, .Spam => s.counts.spam, _ => 0
+    }
+}
+
+priv fn nav_row(mut f: Frame, y: i64, height: i64, icon: str, title: str, count: str, action: Action, active: bool) needs { Window } {
+    let slim = f.side < 132
+    let r = rect(8, y, f.side - 16, height)
+    let p = f.p
+    let heat = warmth(f, action)
+    if active {
+        let prior = f.motion.nav.value
+        let goal = rect(8, y, 1, height)
+        if prior.w != 0 && (prior.y > y + 100 || prior.y < y - 100) {
+            // A long leap shouldn't light every folder on the way.
+            f.motion.nav.value.y = y + (if prior.y > y { 9 } else { -9 })
+        }
+        slide(mut f.motion.clock, mut f.motion.nav, goal, 151)
+        let mark = f.motion.nav.value
+        fill(rect(mark.x, mark.y, r.w, mark.h), 8, p.rail_on)
+        box(mark.x, mark.y + mark.h / 2 - 8, 3, 16, 2, p.spark)
+    } else if heat > 0 { tint(r, 8, p.accent, tween(0, 13, heat)) }
+    let cx = if f.side <= 60 { f.side / 2 } else { 28 }
+    let cy = y + height / 2
+    glyph(icon, cx, cy, tween(16, 14, pressure(f, action)), if active { p.action_ink } else { hover_color(p.icon, p.action_ink, heat) })
+    if !slim {
+        let room = std.num.clamp((f.side - 132) * 13, 0, 1000)
+        label(title, 46, cy, f.side - 91, 14, if active { 600 } else { 480 }, hover_color(p.chrome, if active { p.action_ink } else { p.ink }, room))
+        right(count, f.side - 66, cy, 42, 12, numerals(), hover_color(p.chrome, if active { p.action_ink } else { p.muted }, room))
+    } else {
+        if f.hover == action { hint(mut f, title, cx + 24, cy) }
+        if !count.is_empty() && action != .New { circle(cx + 7, cy - 6, 6, p.blue) }
+    }
+    hit(mut f, r, action)
+}
+
+// Flat designs make writing the one filled action in the sidebar.
+priv fn compose_row(mut f: Frame, y: i64, height: i64) needs { Window } {
+    let r = rect(10, y, f.side - 20, height)
+    button_face(mut f, r, .New)
+    let cy = y + height / 2
+    if f.side < 132 {
+        glyph("pencil-square", f.side / 2, cy, 15, f.p.on_button)
+        if f.hover == .New { hint(mut f, "New Email", f.side / 2 + 24, cy) }
+        return
+    }
+    glyph("pencil-square", 28, cy, 15, f.p.on_button)
+    label("New Email", 46, cy, f.side - 66, 14, 560, f.p.on_button)
+}
+
+priv fn sidebar_draw(s: App, mut f: Frame) needs { Window } {
+    let section = mail_section(s)
+    let gap: i64 = if s.h >= 570 { 12 } else { 3 }
+    let rows = if s.h >= 540 { 15i64 } else if s.h >= 510 { 14 } else { 13 }
+    let space = s.h - 55 - 3 * gap - 56
+    let reserve = if sync_sidebar(s) { 94 + sync_extra(s) } else { 0i64 }
+    let h = std.num.clamp((space - reserve) / rows - 1, 22, 35)
+    let y: i64 = 55
+    let new_key = shortcut_hint(s, "new-alt")
+    if f.p.flat { compose_row(mut f, y, h) }
+    else { nav_row(mut f, y, h, "pencil-square", "New Email", if Window.measure(new_key, 12, MONO) <= 42 { new_key } else { "" }, .New, s.page == .Compose) }
+    y += h + gap
+    for folder in FOLDERS {
+        if folder == .Deliveries && s.h >= 510 {
+            nav_row(mut f, y, h, "tag", "Labels", "", .BrowseLabels, s.folder == .Labelled && section == .Mail)
+            y += h + 1
+        }
+        if folder == .Drafts || folder == .Deliveries {
+            if gap > 4 { tint(rect(21, y + gap / 2, f.side - 42, 1), 0, f.p.ink, 22) }
+            y += gap
+        }
+        if folder == .Deliveries {
+            nav_row(mut f, y, h, "calendar-blank", "Calendar", "", .Calendar, false)
+            y += h + 1
+        }
+        let count = count_in(s, folder)
+        let badge = if count > 0 { "$count" } else { "" }
+        let action: Action = if folder == .Deliveries { .Deliveries } else { .Folder(folder) }
+        let active = if folder == .Deliveries { section == .Deliveries }
+            else { s.folder == folder && section == .Mail }
+        nav_row(mut f, y, h, folder_icon(folder), folder_name(folder), badge, action, active)
+        y += h + 1
+    }
+    nav_row(mut f, y, h, "list", "Subscriptions", "", .Lists, section == .Lists)
+    if s.h >= 540 {
+        let n = s.agents.pending.len() + due_reminders(s)
+        nav_row(mut f, y + h + 1, h, "check-circle", "Review", if n > 0 { "$n" } else { "" }, .Review, section == .Review)
+    }
+    draw_account_dots(s, mut f)
+}
+
+priv struct TabFace {
+    x: i64, w: i64, title: str, icon: str, action: Action, close: Action, active: bool
+}
+
+priv fn tab_cross(mut f: Frame, x: i64, y: i64, action: Action, title: str) needs { Window } {
+    let heat = warmth(f, action)
+    hit(mut f, rect(x - 12, y - 12, 24, 24), action)
+    if heat > 0 { tint(rect(x - 9, y - 9, 18, 18), 5, f.p.ink, tween(0, 28, heat)) }
+    if f.hover == action { hint(mut f, title, x, y) }
+    glyph("x", x, y, 12, hover_color(f.p.muted, f.p.ink, heat))
+}
+
+// Use the measured titlebar at its actual scale. Until AppKit lays out
+// the buttons (and while full screen hides them), keep a safe leading inset.
+priv fn fit_titlebar(mut s: App, right: i64, center: i64) {
+    s.control_right = if right > 0 { std.num.clamp(right, 78, 112) } else { 88 }
+    s.header_y = if center >= 18 && center <= 30 { center } else { 25 }
+}
+
+priv fn tab_center(f: Frame) -> i64 {
+    if std.os.macos() { f.header_y } else { 26 }
+}
+
+priv fn pane_alpha(page: Page, dark: bool, material: bool) -> i64 {
+    if !material { return 255 }
+    if page is .Reader | .Compose | .Settings | .Help { return if dark { 220 } else { 239 } }
+    if dark { 184 } else { 222 }
+}
+
+// The page has no border to join, so one accent line marks the open tab.
+priv fn tab_surface(s: App, f: Frame, x: i64, w: i64) needs { Window } {
+    let writing = s.page == .Compose && !beside_thread(s) && !full_editor(s)
+    // The floating writer has no paper edge to connect the tab to.
+    if writing {
+        if w > 0 { tint(rect(x, tab_center(f) - 17, w, 34), 10, f.p.accent, if f.dark { 32 } else { 22 }) }
+        return
+    }
+    if w > 0 { box(x + 10, 45, w - 20, 3, 2, f.p.accent) }
+}
+
+priv fn place_tab(mut f: Frame, x: i64, limit: i64, move title: str, move icon: str,
+    action: Action, close: Action, active: bool) -> i64 needs { Window } {
+    let extra = if close == .None { 50i64 } else { 65i64 }
+    let w = if limit <= 72 { limit } else { std.num.min(limit, std.num.max(94, Window.measure(title, 14, 520) + extra)) }
+    f.strip.push(TabFace { x, w, title: move title, icon: move icon, action, close, active })
+    x + w + 2
+}
+
+// Let the leading edge arrive a little before the trailing edge. The
+// extra width is bounded by both end points, including mid-glide reversals.
+priv fn tab_outline(state: Slide) -> Rect {
+    let r = state.value
+    if state.start < 0 { return r }
+    let x = std.num.min(state.origin.x, state.goal.x)
+    let end = std.num.max(state.origin.x + state.origin.w, state.goal.x + state.goal.w)
+    let gap = std.num.min(r.x - x, end - r.x - r.w)
+    let pull = std.num.clamp(gap / 3, 0, 6)
+    rect(r.x - pull, r.y, r.w + 2 * pull, r.h)
+}
+
+priv fn tab_weight(tab: Rect, x: i64, w: i64) -> i64 {
+    if w <= 0 { return 0 }
+    let overlap = std.num.min(x + w, tab.x + tab.w) - std.num.max(x, tab.x)
+    std.num.clamp(overlap * 1000 / w, 0, 1000)
+}
+
+priv fn draw_tabs(s: App, mut f: Frame) needs { Window } {
+    let cy = tab_center(f)
+    let tab = rect(0, 0, 0, 0)
+    for slot in f.strip {
+        if !slot.active { continue }
+        let dest = rect(slot.x, f.header_y - 17, slot.w, 40)
+        if f.motion.panel.value != f.motion.panel.goal { f.motion.tab = Slide {} }
+        slide(mut f.motion.clock, mut f.motion.tab, dest, 184)
+        tab = tab_outline(f.motion.tab)
+        tab.x = std.num.max(f.strip[0].x, tab.x)
+        break
+    }
+    tab_surface(s, f, tab.x, tab.w)
+    for i in 0..f.strip.len() {
+        let x = f.strip[i].x
+        let w = f.strip[i].w
+        let action = f.strip[i].action
+        let close = f.strip[i].close
+        let active = f.strip[i].active
+        let heat = std.num.max(warmth(f, action), if close == .None { 0 } else { warmth(f, close) })
+        if !active && heat > 0 { tint(rect(x + 1, cy - 17, w - 2, 33), 9, f.p.accent, tween(0, 18, heat)) }
+        let weight = tab_weight(tab, x, w)
+        let color = hover_color(f.p.secondary, f.p.action_ink, std.num.max(heat, weight))
+        let compact = w < 91 && close != .None || w < 67
+        let cx = if compact { x + (w - (if close == .None { 0 } else { 20 })) / 2 } else { x + 18 }
+        glyph(f.strip[i].icon, cx, cy, tween(16, 14, pressure(f, action)), color)
+        if !compact { label(f.strip[i].title, x + 32, cy, w - (if close == .None { 39 } else { 60 }), 14, 520, color) }
+        if f.hover == action && (compact || action is .Resume(_) || w >= 190) {
+            let text = f.strip[i].title.clone()
+            hint(mut f, text, x + w / 2, cy)
+        }
+        hit(mut f, rect(x, f.header_y - 18, w, 48 - (f.header_y - 18)), action)
+        if close != .None {
+            let title = if action is .Resume(_) { "Close draft" } else { "Close tab" }
+            tab_cross(mut f, x + w - 15, cy, close, title)
+        }
+    }
+}
+
+priv fn sidebar_control(s: App, mac: bool) -> Rect {
+    let account = account_control_bounds(s, mac)
+    let room = if s.page == .Calendar { 72i64 } else { 36i64 }
+    let side = sidebar(s)
+    // Beside a narrow sidebar the button sits fully on the page.
+    let narrow = side > 8 && side < account.x + account.w / 2 + room + 16
+    let cx = if narrow { std.num.max(account.x + account.w / 2 + room, side + 22) }
+        else { std.num.max(account.x + account.w / 2 + room, side - 27) }
+    rect(cx - 16, s.header_y - 16, 32, 32)
+}
+
+priv fn toolbar_item(mut f: Frame, x: i64, name: str, title: str, action: Action, active: bool) needs { Window } {
+    let heat = warmth(f, action)
+    let push = pressure(f, action)
+    hit(mut f, rect(x - 16, f.header_y - 16, 32, 32), action)
+    let alpha = if active { 30i64 } else { tween(0, 19, heat) + tween(0, 20, push) }
+    if alpha > 0 { tint(rect(x - 14, f.header_y - 14, 28, 28), 7, f.p.ink, alpha) }
+    if f.hover == action { hint(mut f, title, x, f.header_y) }
+    let ink = if active { f.p.ink } else { hover_color(f.p.secondary, f.p.ink, heat) }
+    if action == .Refresh && f.motion.turn > 0 && f.motion.turn < 1000 {
+        let (sine, cosine) = std.f64.sin_cos(f.motion.turn.to_f64() * std.f64.TAU / 1000.0)
+        Window.icon(name, x - 8, f.header_y - 8, 16, ink, cosine, sine)
+    } else {
+        glyph(name, x, f.header_y, tween(16, 14, push), ink)
+    }
+}
+
+priv fn toolbar(s: App, mut f: Frame, end: i64, mac: bool, extra: i64) needs { Window } {
+    // Three points of inset keep the inner control curves parallel to the glass.
+    let r = rect(end - 119 - extra, s.header_y - 17, 136 + extra, 34)
+    let glass = mac && !s.prefs.opaque && Window.glass(r.x, r.y, r.w, r.h, 10) == 1
+    if !glass && !f.p.flat {
+        tint(r, 10, f.p.ink, if f.dark { 17 } else { 14 })
+        tint(rect(r.x + 1, r.y + 1, r.w - 2, r.h - 2), 9, if f.dark { 0x000000 } else { 0xffffff }, if f.dark { 38 } else { 196 })
+    }
+    if extra > 0 { draw_sync_mini(s, mut f, rect(r.x, r.y, extra, r.h)) }
+    toolbar_item(mut f, end - 102, "refresh", "Refresh", .Refresh, false)
+    let clear = s.page == .Mail && s.searching
+    toolbar_item(mut f, end - 69, if clear { "x" } else { "magnifier" },
+        if clear { "Close search" } else { "Search mail" }, if clear { .Clear } else { .QuickFind }, s.popup == .Find)
+    toolbar_item(mut f, end - 36, "sliders-horizontal", "View options", .View, s.popup == .View)
+    if !f.p.flat { tint(rect(end - 18, s.header_y - 7, 1, 14), 0, f.p.ink, if f.dark { 29 } else { 23 }) }
+    toolbar_item(mut f, end, if f.dark { "sun" } else { "moon" }, "Switch appearance", .Theme, false)
+    finish_glass(glass)
+}
+
+priv fn chrome(s: App, mut f: Frame) needs { Window } {
+    let p = f.p
+    let mac = std.os.macos()
+    let controls = if mac { 0i64 } else { 105i64 }
+    let width = window_width(s)
+    hit(mut f, rect(0, 0, width, 48), .Drag)
+    let icon = p.icon
+    draw_surfaces(s, f)
+    let toggle = sidebar_control(s, mac)
+    let toggle_x = toggle.x + toggle.w / 2
+    let account = account_control_bounds(s, mac)
+    if f.side >= account.x + account.w { f.p = rail_palette(p) }
+    title_account(s, mut f, mac)
+    let wordmark = account.x + account.w + 9
+    if f.side >= 180 && toggle.x - wordmark >= 72 { label("Boltmail", wordmark, s.header_y, toggle.x - wordmark, 16, 600, f.p.ink) }
+    f.p = if toggle.x + toggle.w <= f.side { rail_palette(p) } else { p }
+    tool(mut f, toggle_x, s.header_y, "sidebar", "Toggle sidebar", .Collapse, f.p.icon)
+    f.p = p
+    if s.page == .Calendar {
+        tool(mut f, toggle_x - 36, s.header_y, "pencil-square", "New email", .New, icon)
+    }
+    let tab_x = std.num.max(toggle_x + 27, f.side)
+    let section = mail_section(s)
+    let inbox = if section == .Lists { "Subscriptions" }
+        else if section == .Deliveries { "Orders" } else if section == .Review { "Review" }
+        else if s.searching { "Search" }
+        else if s.folder == .Labelled { s.label_title.clone() } else { folder_name(s.folder) }
+    let mark = if section == .Lists { "list" }
+        else if section == .Deliveries { "package" } else if section == .Review { "check-circle" }
+        else if s.searching { "magnifier" } else { folder_icon(s.folder) }
+    let end = width - controls - (if mac { 30 } else { 20 })
+    let mail = is_mail(s) && s.page != .Compose
+    let calendar = s.page is .Calendar | .Edit
+    let settings = s.page is .Settings | .Help
+    let mini = sync_active(s) && !sync_sidebar(s)
+    let room = end - 40 - if mini && end - tab_x > 345 { 70 } else { 0 }
+    let compact = room - tab_x < (if settings { 483 } else { 391 }) + (if visible_drafts(s) == 0 { 0 } else { 126 })
+    let limit = if compact { 52i64 } else { std.num.min(190, room - tab_x - 202) }
+    let x = tab_x
+    f.strip.clear()
+    if s.mail_tab || mail {
+        let close: Action = if !mail { .CloseMail } else if current_tab_close(s) != .None { .CloseTab } else { .None }
+        x = place_tab(mut f, x, limit, move inbox, move mark, .Inbox, close, mail)
+    }
+    if s.calendar_tab || calendar {
+        x = place_tab(mut f, x, limit, "Calendar", "calendar-blank", .Calendar,
+            if calendar { .CloseTab } else { .CloseCalendar }, calendar)
+    }
+    if settings { x = place_tab(mut f, x, limit, "Settings", "gear", .Settings, .CloseTab, true) }
+    if visible_drafts(s) > 0 { x = compose_tabs(s, mut f, x, room) }
+    draw_tabs(s, mut f)
+    x -= 2
+    let gap = end - x
+    if gap > (if mini { 245 } else { 175 }) {
+        let extra = if mini { 70i64 } else { 0i64 }
+        toolbar(s, mut f, end, mac, extra)
+        chat_toggle(s, mut f, end - 144 - extra)
+    } else {
+        if gap > 70 {
+            if mini && gap > 150 { draw_sync_mini(s, mut f, rect(end - 122, s.header_y - 17, 66, 34)) }
+            tool(mut f, end - 36, s.header_y, "dots-horizontal", "View options", .View, icon)
+        }
+        chat_toggle(s, mut f, end)
+    }
+    if !mac {
+        tool(mut f, width - 83, 25, "minus", "Minimize", .Minimize, p.secondary)
+        tool(mut f, width - 52, 25, "square", "Maximize", .Zoom, p.secondary)
+        tool(mut f, width - 21, 25, "x", "Close", .Close, p.secondary)
+    }
+    if is_mail(s) && f.side > 8 {
+        f.p = rail_palette(p)
+        sidebar_draw(s, mut f)
+        f.p = p
+    }
+}
+
+// Preserve room for the toolbar or the compact view button. When
+// space is tight the active draft still has an icon and a dedicated close hit.
+@derive(Copy)
+priv struct TabRange { first: u64, count: u64, width: i64 }
+
+priv fn draft_range(room: i64, n: u64, selected: u64) -> TabRange {
+    let reserved: i64 = if room >= 282 { 140 } else { 37 }
+    let have = room - reserved
+    let overflow = have < n.to_i64() * 111
+    let usable = have - (if overflow && n > 1 { 34 } else { 0 })
+    let count = if n == 0 { 0u64 } else { std.num.min(n, std.num.max(1, usable / 111).to_u64()) }
+    let first = if selected >= count && count != 0 { std.num.min(n - count, selected + 1 - count) } else { 0u64 }
+    let width = if count == 0 { 0i64 } else { std.num.clamp(usable / count.to_i64() - 2, 52, 190) }
+    TabRange { first, count, width }
+}
+
+priv fn compose_tabs(s: App, mut f: Frame, x: i64, end: i64) -> i64 needs { Window } {
+    let range = draft_range(end - x, visible_drafts(s), if s.page == .Compose { s.tab } else { 0 })
+    let at = x
+    for i in range.first..range.first + range.count {
+        let active = s.page == .Compose && i == s.tab
+        let icon = if s.tabs[i].forwarding { "forward" } else if s.tabs[i].context.is_empty() { "pencil-square" }
+            else if s.tabs[i].title == "Reply all" { "reply-all" } else { "reply" }
+        at = place_tab(mut f, at, range.width, tab_title(s, i), move icon, .Resume(i), .CloseDraft(i), active)
+    }
+    if range.count < visible_drafts(s) {
+        let cy = tab_center(f)
+        tool(mut f, at + 16, cy, "chevron-down", "All open drafts", .ShowTabs, f.p.secondary)
+        at += 34
+    }
+    at
+}

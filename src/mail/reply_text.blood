@@ -1,0 +1,201 @@
+namespace boltmail
+
+// Byte offsets into the original, sanitized body. No message is edited or
+// fabricated from a quoted attribution. The raw form, link and image offsets
+// still agree when the reader discloses the original.
+@derive(Copy)
+priv struct ReplyText { start: u64 = 0, end: u64 = 0, history: bool = false, open: bool = false }
+
+priv fn folded_reply(part: ReplyText) -> bool { part.history || part.start > 0 }
+
+priv fn reply_header(m: Mail) -> bool {
+    !m.in_reply_to.is_empty() || !m.references.is_empty() || conversation_subject(m.subject) != m.subject.trim()
+}
+
+priv fn relay_mail(m: Mail) -> bool {
+    m.address.ascii_lower_str().ends_with("@duck.com") || parse_sender(m.recipient).1.ascii_lower_str().ends_with("@duck.com")
+}
+
+// Keep the relay controls available in the original. Require a real relay
+// header and a matching link. A correspondent writing "Report spam" in
+// their message is not a reason to remove the first line.
+priv fn relay_prefix(m: Mail) -> u64 {
+    if m.body.is_empty() || m.spans.is_empty() || !relay_mail(m) { return 0 }
+    for span in m.spans {
+        if span.start > 400 { break }
+        if span.link == 0 || span.link > m.links.len() || span.end > m.body.len() ||
+            span.end <= span.start || span.end - span.start > 50 { continue }
+        let title = m.body[span.start..span.end].trim()
+        if !title.eq_ignore_ascii_case("Report spam") { continue }
+        let host = https_host(m.links[span.link - 1]) ?? continue
+        if host != "duck.com" && host != "duckduckgo.com" && !host.ends_with(".duckduckgo.com") && !host.ends_with(".duck.com") { continue }
+        let before = m.body[0..span.start].trim().ascii_lower_str()
+        if !before.is_empty() && !before.starts_with("duckduckgo email protection") &&
+            !before.starts_with("duckduckgo removed") && !before.starts_with("email protection") { return 0 }
+        let i = span.end
+        while i < m.body.len() && m.body.byte(i) <= 32 { i += 1 }
+        if i < m.body.len() && i > span.end { return i }
+    }
+    0
+}
+
+priv fn attribution_lead(line: str) -> bool {
+    let first = bounded(line, 12).ascii_lower_str()
+    first.starts_with("on ") || first.starts_with("le ") || first.starts_with("el ") ||
+        first.starts_with("am ") || first.starts_with("il ")
+}
+
+priv fn reply_attribution(line: str) -> bool {
+    if line.len() < 12 || line.len() > 640 || !attribution_lead(line) { return false }
+    let text = line.lower()
+    let wrote = text.ends_with("wrote:") || text.ends_with("a écrit :") || text.ends_with("a écrit:") ||
+        text.ends_with("escribió:") || text.ends_with("ha scritto:") || text.starts_with("am ") &&
+        text.contains(" schrieb ") && text.ends_with(":")
+    if !wrote { return false }
+    if text.contains("@") { return true }
+    let digits = 0i64
+    for i in 0..text.len() { if std.text.is_ascii_digit(text.byte(i)) { digits += 1 } }
+    digits >= 3 && (text.contains(":") && text.contains(",") || digits >= 6)
+}
+
+// Gmail wraps long names and relay addresses over several physical
+// lines. Limit lookahead at each candidate to keep long messages linear.
+priv fn attribution_end(text: str, start: u64, stop: u64) -> Option<u64> {
+    let first = text[start..stop].trim()
+    if !attribution_lead(first) || first.len() > 640 { return .None }
+    let end = stop
+    for _ in 0..4 {
+        if end - start > 640 { break }
+        let heading = text[start..end].trim()
+        if reply_attribution(heading) { return .Some(end) }
+        if end == text.len() { break }
+        let next = text.find_from("\n", end + 1) ?? text.len()
+        if next == end + 1 || next - start > 640 || text[end+1..next].trim().is_empty() || attribution_lead(text[end+1..next].trim()) { break }
+        end = next
+    }
+    .None
+}
+
+priv fn outlook_tail(text: str, start: u64) -> bool {
+    if text.byte(start) != 45 && text.byte(start) != 70 && text.byte(start) != 102 { return false }
+    let sample = text[start..text.floor_char_boundary(std.num.min(text.len(), start + 768))].clone().ascii_lower_str()
+    if !sample.starts_with("from:") && !sample.starts_with("-----original message-----") { return false }
+    sample.contains("from:") && sample.contains("\nsubject:") &&
+        (sample.contains("\nsent:") || sample.contains("\ndate:")) && sample.contains("\nto:")
+}
+
+priv fn reply_slice(m: Mail) -> ReplyText {
+    let body = m.body
+    let part = ReplyText { end: body.len() }
+    if !m.loaded || body.is_empty() || m.flags.draft || m.flags.scheduled || m.flags.spam || m.auth_failed ||
+        m.misleading_link || m.report || m.bulk || !m.list_id.is_empty() || !m.order.is_empty() || !m.invite.is_empty() { return part }
+    part.start = relay_prefix(m)
+    let reply = reply_header(m)
+    let subject = m.subject.trim().ascii_lower_str()
+    if subject.starts_with("fwd:") || subject.starts_with("fw:") { return part }
+    let at = part.start
+    let cursor = 0u64
+    let fresh = false
+    let heading = body.len()
+    let content = body.len()
+    let tail = body.len()
+    let marked = false
+    while at < body.len() {
+        let start = at
+        let end = body.find_from("\n", at) ?? body.len()
+        at = end + 1
+        let line = body[start..end].trim()
+        if line.is_empty() { continue }
+        while cursor < m.spans.len() && m.spans[cursor].end <= start { cursor += 1 }
+        let lead = start
+        while lead < end && body.byte(lead) <= 32 { lead += 1 }
+        let style = if cursor < m.spans.len() && m.spans[cursor].start <= lead { m.spans[cursor].style } else { 0u64 }
+        let code = style & (BLOCK_TEXT | CODE_TEXT) != 0
+        let quote = style & QUOTED_TEXT != 0 || !code && line.starts_with(">")
+        if fresh && !code && !quote && heading == body.len() {
+            if attribution_end(body, start, end) is .Some(stop) {
+                heading = start
+                content = stop
+                at = stop + 1
+                continue
+            }
+            if reply && outlook_tail(body, start) { heading = start; content = end; break }
+        }
+        if quote {
+            if fresh && tail == body.len() { tail = start }
+            marked = true
+        } else {
+            // Inline answers after an explicit quote always remain visible.
+            if marked { heading = body.len(); tail = body.len(); marked = false }
+            fresh = true
+        }
+    }
+    let cut = if heading < body.len() && content < body.len() && !body[content..].trim().is_empty() { heading } else if reply { tail } else { body.len() }
+    if cut > part.start && cut < body.len() && !body[cut..].trim().is_empty() &&
+        !body[part.start..cut].trim().is_empty() {
+        part.end = cut
+        part.history = true
+    }
+    part
+}
+
+// Remove a repeated sign-off only if a loaded source actually contains
+// the sender's name on its own line. Never read more mail to do this.
+priv fn preview_line(m: Mail, line: str) -> str {
+    if m.loaded && !m.flags.sent && !m.sender.is_empty() && !m.sender.contains("@") {
+        let end = m.sender.find(" ") ?? m.sender.len()
+        let name = m.sender[0..end]
+        if name.len() >= 2 && name.len() <= 48 && line.len() > name.len() + 5 && line.ends_with(" $name") {
+            let beginning = bounded(m.body, 1024).replace("\r", "")
+            if beginning.ends_with("\n$name") || beginning.contains("\n$name\n") {
+                return bounded(line[0..line.len() - name.len() - 1].trim().clone(), 256)
+            }
+        }
+    }
+    bounded(line, 256)
+}
+
+priv fn thread_snippet(m: Mail, has_file: bool) -> str {
+    let text = clean_line(bounded(m.snippet, 600))
+    if text.is_empty() { return if has_file { "" } else { bounded(m.subject, 256) } }
+    let lower = text.ascii_lower_str()
+    let start = if lower.starts_with("report spam ") && relay_mail(m) { 12u64 } else { 0u64 }
+    // Use the nearest attribution. Words such as "meet on Tuesday" in
+    // the authored sentence also contain " on ".
+    if reply_header(m) && (try lower.find_from(" wrote:", start)) is .Ok(end) &&
+        (try lower[0..end].rsplit_once(" on ")) is .Ok(pair) {
+        let i = pair.before.len()
+        if i > start && reply_attribution(text[i+1..end+7]) {
+            return preview_line(m, text[start..i].trim().clone())
+        }
+    }
+    preview_line(m, text[start..].clone())
+}
+
+// The reader's Select All follows what is disclosed in the chosen letter.
+// Keep the original byte offsets so Copy, forwarding and links still agree.
+priv fn select_letter(mut s: App) {
+    if !thread_mode(s) || s.form.fields.is_empty() || !selected_open(s.conversation) { return }
+    let body = s.form.fields[0]
+    let part = s.reader.reply
+    let original = !s.reader.layout.printed.is_empty()
+    let start = reply_begin(part, !s.store.mail[s.current].paper.is_empty())
+    let begin = if original { 0u64 } else { std.num.min(start, body.len()) }
+    let end = if !original && !part.open && part.history { std.num.min(part.end, body.len()) } else { body.len() }
+    while begin < end && body.byte(begin) <= 32 { begin += 1 }
+    while end > begin && body.byte(end - 1) <= 32 { end -= 1 }
+    s.form.anchor = begin
+    s.form.pos = end
+}
+
+// Keep the disclosure anchored as history opens. With a separate original
+// layout, relay controls remain there instead of pushing the reply down.
+priv fn reply_begin(part: ReplyText, paper: bool) -> u64 {
+    if part.open && (!part.history || !paper) { 0u64 } else { part.start }
+}
+
+priv fn folded_image(reader: Reader, m: Mail, at: u64) -> bool {
+    if !reader.simplified && !m.paper.is_empty() { return false }
+    let part = reader.reply
+    at < reply_begin(part, !m.paper.is_empty()) || part.history && !part.open && at >= part.end
+}

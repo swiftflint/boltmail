@@ -1,0 +1,121 @@
+namespace boltmail
+
+priv const MEET_SITE: str = "https://meet.google.com/"
+priv const MEET_LINE: str = "Google Meet · "
+
+// Normalize pasted meeting codes and direct links. Drop account selectors,
+// tracking parameters and fragments rather than sharing them with guests.
+priv fn canonical_meet(raw: str) -> str {
+    if raw.len() > 2048 || !safe_header(raw) { return "" }
+    let text = raw.trim().ascii_lower_str()
+    let prefix = if text.starts_with(MEET_SITE) { MEET_SITE.len() }
+        else if text.starts_with("meet.google.com/") { 16u64 } else { 0u64 }
+    let end = if prefix == 0 { text.len() } else { std.num.min(text.find("?") ?? text.len(), text.find("#") ?? text.len()) }
+    if end <= prefix { return "" }
+    if text.byte(end - 1) == 47 { end -= 1 }
+    let value = text[prefix..end].clone()
+    if value.contains("-") {
+        if value.len() > 128 { return "" }
+        let groups = value.split("-")
+        if groups.len() != 3 { return "" }
+        for group in groups {
+            if group.is_empty() { return "" }
+            for c in group.chars() { if c < 97 || c > 122 { return "" } }
+        }
+        return "$MEET_SITE$value"
+    }
+    if value.len() != 10 { return "" }
+    let code = ""
+    for i in prefix..end {
+        let c = text.byte(i)
+        if c < 97 || c > 122 { return "" }
+        if code.len() == 3 || code.len() == 8 { code.push("-") }
+        code.push(text[i..i + 1])
+    }
+    "$MEET_SITE$code"
+}
+
+// Existing links are ordinary, guest-visible event notes in other calendar
+// apps. Google owns conferenceData and creates its own links on request.
+priv fn meeting_notes(e: Event) -> str {
+    if e.conference || e.meet.is_empty() || canonical_meet(e.meet) != e.meet { return e.notes.clone() }
+    let prefix = if e.notes.is_empty() { "" } else { "${e.notes}\n\n" }
+    "$prefix$MEET_LINE${e.meet}"
+}
+
+priv fn read_meeting_notes(mut e: Event) {
+    if e.conference || !e.meet.is_empty() { return }
+    let at = e.notes.rfind(MEET_LINE) ?? return
+    if at != 0 && !e.notes[0..at].ends_with("\n\n") { return }
+    let url = e.notes[at + MEET_LINE.len()..e.notes.len()]
+    let validated = canonical_meet(url)
+    if validated.is_empty() || validated != url { return }
+    e.meet = move validated
+    e.notes = if at == 0 { "" } else { e.notes[0..at - 2].clone() }
+}
+
+priv fn edit_link(mut s: App) {
+    if s.saving || s.page != .Edit || !s.editing.editable || s.editing.conference { return }
+    s.meet_form = Form { fields: [s.editing.meet.clone()] }
+    focus_field(mut s.meet_form, 0, true)
+    s.error = ""
+    s.popup = .MeetLink
+}
+
+priv fn use_link(mut s: App) {
+    if s.popup != .MeetLink || s.meet_form.fields.is_empty() || s.page != .Edit || s.editing.conference { return }
+    let url = canonical_meet(s.meet_form.fields[0])
+    if url.is_empty() { s.error = "Use a Google Meet link or a ten-letter meeting code."; return }
+    s.editing.meet = move url
+    s.meet_request = ""
+    s.form.dirty = true
+    dismiss(mut s)
+}
+
+priv fn copy_meet(mut s: App) needs { Window } {
+    let url = event_room(s)
+    if https_host(url).is_none() { return }
+    Window.copy(url)
+    s.copied_id = "meet:$url"
+    s.copied_until = s.seconds + 2
+}
+
+priv fn watch_meet(mut s: App, event: Event) {
+    if !event.meet.is_empty() || !event.meet_pending { return }
+    s.sync.meeting = event.id.clone()
+    s.sync.meeting_calendar = event.calendar.clone()
+    s.sync.meet_attempts = 0
+    s.sync.meet_due = s.seconds + 2
+}
+
+priv fn check_meet(mut s: App) {
+    s.sync.meet_due = 0
+    let calendar = s.sync.meeting_calendar.clone()
+    let id = s.sync.meeting.clone()
+    if id.is_empty() || calendar.is_empty() { return }
+    if event_index(s.store.events, calendar, id) is .Some(i) {
+        if !s.store.events[i].meet.is_empty() { return }
+    }
+    let url = "${event_path(calendar)}/${encode(id)}?timeZone=${encode(s.zone)}"
+    s.sync.meet_attempts += 1
+    enqueue(mut s, Job { task: .MeetCheck, request: Request { url }, aux: calendar, id, background: true })
+}
+
+priv fn meet_result(mut s: App, job: Job, root: std.json.Cursor) {
+    if job.id != s.sync.meeting || job.aux != s.sync.meeting_calendar || field(root, "id") != job.id { return }
+    let cal = calendar_index(s.store.calendars, job.aux) ?? return
+    let e = parse_event(root, s.store.calendars[cal], cal) ?? return
+    if e.meet_pending && s.sync.meet_attempts < 5 {
+        s.sync.meet_due = s.seconds + 2 * s.sync.meet_attempts
+        return
+    }
+    if event_index(s.store.events, job.aux, job.id).is_none() { return }
+    let ready = !e.meet.is_empty()
+    let pending = e.meet_pending
+    put_event(mut s.store, move e)
+    note_change(mut s)
+    refresh_calendar_view(mut s)
+    if s.toast_end <= s.seconds && !pending {
+        notice(mut s, if ready { "Google Meet link ready" } else { "Event saved without a Meet link" })
+    }
+}

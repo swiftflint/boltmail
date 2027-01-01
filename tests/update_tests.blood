@@ -1,0 +1,53 @@
+namespace boltmail
+
+test "update progress reports transferred bytes and verified versions" {
+    assert update_percent(0, 0) == 0
+    assert update_percent(1023, 4096) == 24
+    assert update_percent(-1, 100) == 0
+    assert update_percent(9999999, 10000000) == 99
+    assert update_percent(1234, 1024) == 100
+    let u = Updates { phase: .Available, version: "1.10.0", total: 3145728 }
+    let (title, body) = update_copy(u)
+    assert title == "Boltmail 1.10.0"
+    assert body.contains("3.0 MB")
+    assert update_phase(8) == .NoRelease && update_phase(7) == .Current
+    assert update_problem(update_phase(10)) && update_problem(update_phase(-1))
+    assert !update_busy(.Ready) && update_busy(.Verifying) && update_busy(.Preparing)
+}
+
+test "updates belong to a device even when switching to an empty account" {
+    provide { Platform } {
+        let s = App { demo_only: true }
+        s.updates = Updates { phase: .Downloading, version: "0.3.2", bytes: 42, total: 150, visible: true }
+        let fresh = fresh_session(mut s)
+        assert fresh.updates.phase == .Downloading && fresh.updates.version == "0.3.2"
+        assert fresh.updates.bytes == 42 && fresh.updates.total == 150 && fresh.updates.visible
+        assert s.updates.phase == .Idle && !s.updates.visible
+        update_action(mut fresh, .UpdateLater)
+        assert !fresh.updates.visible && !fresh.updates.deferred
+        update_action(mut fresh, .CheckUpdates)
+        assert fresh.updates.visible && fresh.updates.phase == .Downloading
+    }
+}
+
+test "restarting is blocked by calendar edits, OAuth, mail writes and inactive sends" {
+    let s = App { sample: false, page: .Edit }
+    assert restart_block(s).is_empty()
+    s.form.dirty = true
+    assert !restart_block(s).is_empty()
+    s.form.dirty = false
+    s.accounts.adding.active = true
+    assert !restart_block(s).is_empty()
+    s.accounts.adding.active = false
+    s.accounts.background.active = .Send
+    assert !restart_block(s).is_empty()
+    s.accounts.background.active = .Idle
+    s.saving = true
+    assert !restart_block(s).is_empty()
+    s.saving = false
+    s.undo_send = "id"
+    s.toast_end = 3
+    assert !restart_block(s).is_empty()
+    s.seconds = 5
+    assert restart_block(s).is_empty()
+}

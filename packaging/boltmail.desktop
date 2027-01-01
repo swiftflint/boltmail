@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Boltmail
+Comment=Gmail and Google Calendar
+Exec=boltmail
+Icon=boltmail
+Terminal=false
+StartupWMClass=Boltmail
+Categories=Network;Email;Office;Calendar;

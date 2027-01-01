@@ -1,0 +1,153 @@
+namespace boltmail
+
+// Both the confirmation and the approved batches belong to a single App
+// session. Account switching parks pending writes with that session.
+priv struct ReadPlan {
+    email: str = "", bucket: str = "", chunks: Vec<Vec<str>> = [],
+    total: u64 = 0, done: u64 = 0, index: u64 = 0
+}
+
+priv struct InboxScan {
+    active: bool = false, partial: bool = false, archive: bool = false,
+    index: u64 = 0, limit: u64 = 0, plan: ReadPlan = ReadPlan {}
+}
+
+priv fn start_inbox_scan(mut s: App, archive: bool) {
+    if s.reading.total != 0 { notice(mut s, "Already marking this account’s mail as read"); return }
+    let limit = if s.demo_only { s.store.mail.len() } else { s.library.entries.len() }
+    s.scan = InboxScan { active: true, archive, limit, plan: ReadPlan { email: s.bound.clone(), bucket: s.sync.bucket.clone() } }
+    s.popup = .ReadAll
+}
+
+priv fn read_scope_matches(s: App, plan: ReadPlan) -> bool {
+    plan.email == s.bound && plan.bucket == s.sync.bucket && (s.demo_only || !s.sample && !s.bound.is_empty())
+}
+
+// Freeze exact unread IDs across the current mailbox's pages. Capture the
+// upper bound once so a new arrival cannot join a scan between frames.
+priv fn scan_step(mut s: App) -> bool {
+    if !s.scan.active { return false }
+    if s.popup != .ReadAll || s.accounts.target.is_some() || !read_scope_matches(s, s.scan.plan) {
+        s.scan = InboxScan {}
+        if s.popup == .ReadAll { dismiss(mut s) }
+        return true
+    }
+    let n = if s.demo_only { s.store.mail.len() } else { s.library.entries.len() }
+    if n < s.scan.limit || !s.demo_only && (!s.library.book.complete || s.library.broken || s.sync.paused) {
+        s.scan.partial = true
+        s.scan.active = false
+        return true
+    }
+    let stop = std.num.min(s.scan.index + 16384, s.scan.limit)
+    for i in s.scan.index..stop {
+        if !s.demo_only && s.library.entries[i].removed { continue }
+        let flags = if s.demo_only { s.store.mail[i].flags } else { s.library.entries[i].flags }
+        if !flags.unread || !(in_section(flags, false, .Inbox) || s.scan.archive && in_section(flags, false, .Archive)) { continue }
+        let id = if s.demo_only { s.store.mail[i].id.clone() } else { s.library.lookup.at(i).to_owned() }
+        if !valid_id(id) { continue }
+        let at = s.scan.plan.total / 1000
+        if at == s.scan.plan.chunks.len() { s.scan.plan.chunks.push([]) }
+        s.scan.plan.chunks[at].push(move id)
+        s.scan.plan.total += 1
+    }
+    s.scan.index = stop
+    s.scan.active = stop < s.scan.limit
+    !s.scan.active
+}
+
+priv fn finish_read_plan(mut s: App, success: bool) {
+    let count = sync_number(s.reading.done)
+    s.reading = ReadPlan {}
+    if success { notice(mut s, "Marked $count as read") }
+    else { notice(mut s, "$count confirmed · Sync and retry the remaining messages") }
+    if local_mail(s) { s.library.sorted = false; count_and_filter(mut s) }
+    else { rebuild_mail(mut s) }
+}
+
+priv fn queue_read_chunk(mut s: App) {
+    let index = s.reading.index
+    if index >= s.reading.chunks.len() || !read_scope_matches(s, s.reading) {
+        finish_read_plan(mut s, false)
+        return
+    }
+    let ids = std.mem.replace(mut s.reading.chunks[index], [])
+    let patch = LabelPatch { ids, add: "", remove: "UNREAD" }
+    let request = batch_labels(patch)
+    let job = Job { task: .MarkRead, request, id: s.bound.clone(), aux: s.sync.bucket.clone(),
+        page: index, ids: move patch.ids }
+    if s.demo_only { read_result(mut s, job, true) }
+    else { enqueue(mut s, move job) }
+}
+
+priv fn read_all_action(mut s: App, a: Action) {
+    if a == .MarkAll {
+        if s.page != .Mail || s.folder != .Inbox || s.popup != .None || s.searching || s.accounts.target.is_some() { return }
+        start_inbox_scan(mut s, false)
+        return
+    }
+    if s.popup != .ReadAll { return }
+    if s.accounts.target.is_some() || !read_scope_matches(s, s.scan.plan) { dismiss(mut s); return }
+    if a == .IncludeArchive { let archive = !s.scan.archive; start_inbox_scan(mut s, archive); return }
+    if a != .ConfirmAll || s.scan.active || s.scan.partial || s.scan.plan.total == 0 || s.reading.total != 0 { return }
+    if !s.demo_only && (s.sync.paused || !s.sync.verified || !s.library.book.complete || s.library.broken) {
+        s.scan.partial = true
+        return
+    }
+    s.reading = std.mem.replace(mut s.scan.plan, ReadPlan {})
+    dismiss(mut s)
+    queue_read_chunk(mut s)
+}
+
+priv fn apply_read_ids(mut s: App, list: Vec<str>) -> u64 {
+    let ids: Set<str> = []
+    let applied: u64 = 0
+    for id in list {
+        if ids.contains(id) { continue }
+        ids.insert(id.clone())
+        applied += 1
+        let at = s.library.lookup.get_str(id) ?? continue
+        if !s.library.entries[at].removed && s.library.entries[at].flags.unread {
+            s.library.entries[at].flags.unread = false
+            dirty_segment(mut s.library, at)
+        }
+    }
+    for m in mut s.store.mail { if ids.contains(m.id) { put_mail_label(mut m, "UNREAD", false) } }
+    if applied > 0 { note_change(mut s) }
+    applied
+}
+
+priv fn read_result(mut s: App, job: Job, ok: bool) {
+    read_result_data(mut s, job, ok, "")
+}
+
+priv fn apply_confirmed_read(mut s: App, allowed: Vec<str>, data: str) -> Set<str> {
+    let applied: Set<str> = []
+    if data.is_empty() { return move applied }
+    let root = std.json.Cursor.new(data)
+    if (try sub(root, "confirmed").decode<Vec<str>>()) is .Ok(confirmed) {
+        let valid: Vec<str> = []
+        for id in confirmed {
+            if allowed.contains(id) && !applied.contains(id) {
+                applied.insert(id.clone())
+                valid.push(id.clone())
+            }
+        }
+        let _ = apply_read_ids(mut s, valid)
+    }
+    move applied
+}
+
+priv fn read_result_data(mut s: App, job: Job, ok: bool, data: str) {
+    if s.reading.total == 0 || job.page != s.reading.index || job.id != s.bound || job.aux != s.sync.bucket { return }
+    if !read_scope_matches(s, s.reading) { finish_read_plan(mut s, false); return }
+    if !ok {
+        let applied = apply_confirmed_read(mut s, job.ids, data)
+        s.reading.done += applied.len()
+        finish_read_plan(mut s, false)
+        return
+    }
+    s.reading.done += apply_read_ids(mut s, job.ids)
+    s.reading.index += 1
+    if s.reading.index == s.reading.chunks.len() { finish_read_plan(mut s, true) }
+    else { queue_read_chunk(mut s) }
+}

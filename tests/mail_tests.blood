@@ -1,0 +1,41 @@
+namespace boltmail
+
+priv fn example_mail() -> Mail {
+    Mail { id: "p1", sender: "Priya Bennett", address: "priya@example.com", subject: "Spring planning",
+        when: 141, flags: Flags { inbox: true, unread: true } }
+}
+
+test "local and connected inbox use the same label transitions" {
+    let mail = example_mail()
+    assert in_folder(mail, .Inbox)
+    mail.flags = changed(mail.flags, .Archive)
+    assert !in_folder(mail, .Inbox) && in_folder(mail, .Archive) && mail.flags.unread
+    mail.flags = changed(mail.flags, .Star)
+    assert in_folder(mail, .Starred)
+    mail.flags = changed(mail.flags, .Spam)
+    assert !in_folder(mail, .Archive) && in_folder(mail, .Spam)
+    mail.flags = changed(mail.flags, .Trash)
+    assert in_folder(mail, .Trash) && !in_folder(mail, .Spam)
+    mail.flags = changed(mail.flags, .Restore)
+    assert in_folder(mail, .Inbox) && !in_folder(mail, .Trash)
+}
+
+test "rows put favorites first and can be filtered with Gmail-style terms" {
+    let first = example_mail()
+    let next = example_mail()
+    next.flags.starred = true
+    next.when = 60
+    next.flags.unread = false
+    let mail: Vec<Mail> = [first, next]
+    let sorted = rows_for(mail, .Inbox, "", false)
+    assert sorted.len() == 2 && sorted[0] == 1
+    assert rows_for(mail, .Inbox, "", true).len() == 1
+    assert rows_for(mail, .Search, "from:PRIYA subject:spring -is:unread", false).len() == 1
+    assert rows_for(mail, .Search, "has:attachment", false).is_empty()
+}
+
+test "text stays valid UTF-8 at byte limits" {
+    assert initials("Zoë García") == "ZG"
+    assert bounded("Aé", 2) == "A"
+    assert clean_line(" \tfrom\n   me  ") == "from me"
+}

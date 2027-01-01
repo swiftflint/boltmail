@@ -1,0 +1,119 @@
+namespace boltmail
+
+// A reminder follows one sent message. An answer, or any later message in
+// the same conversation, removes it without telling anyone.
+@derive(std.Json)
+priv struct Reminder { id: str, mid: str = "", to: str, subject: str, due: i64, ready: bool = false }
+
+priv const REMIND_DAYS: [i64; 5] = [0, 1, 3, 7, 14]
+priv const REMINDER_LIMIT: u64 = 200
+
+priv fn remind_title(days: i64) -> str {
+    if days == 0 { "No reminder" } else if days == 1 { "No reply in 1 day" } else { "No reply in $days days" }
+}
+
+priv fn watch_reply(mut s: App, draft: Draft, id: str) {
+    if draft.remind <= 0 || id.is_empty() { return }
+    s.prefs.reminders.retain { r => r.id != id }
+    if s.prefs.reminders.len() >= REMINDER_LIMIT { let _ = s.prefs.reminders.remove(0) ?? return }
+    s.prefs.reminders.push(Reminder { id: id.clone(), mid: draft.outgoing_mid.clone(), to: draft.to.clone(),
+        subject: draft.subject.clone(), due: s.seconds + draft.remind * 86400 })
+    s.prefs.reminders.sort_by { a, b => a.due.cmp(b.due) }
+    note_change(mut s)
+}
+
+// A send can finish while another account is open. Its reminder goes into
+// that account's own settings. Unreadable settings are never replaced.
+priv fn watched_settings(saved: str, draft: Draft, id: str, now: i64) -> Option<str> {
+    let prefs = std.json.decode<Preferences>(saved) ?? return .None
+    let local = App { prefs: move prefs, seconds: now }
+    watch_reply(mut local, draft, id)
+    .Some(std.json.encode(local.prefs))
+}
+
+// Providers can rename a sent message once it syncs. Its Message-ID stays.
+priv fn reminded_mail(s: App, item: Reminder) -> str {
+    if find_mail(s.store.mail, item.id).is_some() || (try s.library.lookup.get_str(item.id)) is .Ok(_) { return item.id.clone() }
+    if !item.mid.is_empty() {
+        for m in s.store.mail { if m.message_id == item.mid && m.flags.sent { return m.id.clone() } }
+    }
+    ""
+}
+
+priv fn reply_arrived(s: App, id: str) -> bool {
+    let index = s.library.threads
+    if index.invalid { return false }
+    let i = if index.indexed { s.library.lookup.get_str(id) ?? return false } else { find_mail(s.store.mail, id) ?? return false }
+    if i >= index.nodes.len() { return false }
+    if index.indexed && s.library.entries[i].removed { return true }
+    conversation_moved(s, i, .Waiting)
+}
+
+priv fn check_reminders(mut s: App) -> bool {
+    if s.prefs.reminders.is_empty() { return false }
+    let kept: Vec<Reminder> = []
+    let changed = false
+    let fresh = ""
+    for item in s.prefs.reminders {
+        let id = reminded_mail(s, item)
+        if !id.is_empty() && reply_arrived(s, id) { changed = true; continue }
+        let next = Reminder { id: if id.is_empty() { item.id.clone() } else { id }, mid: item.mid.clone(), to: item.to.clone(),
+            subject: item.subject.clone(), due: item.due, ready: item.ready || item.due <= s.seconds }
+        if next.ready && !item.ready { fresh = next.to.clone(); changed = true }
+        if next.id != item.id { changed = true }
+        kept.push(move next)
+    }
+    if !changed { return false }
+    s.prefs.reminders = move kept
+    note_change(mut s)
+    if !fresh.is_empty() { notice(mut s, "No reply found from ${recipient_title(fresh)} · See Review") }
+    if s.page == .Review { prepare_review(mut s) }
+    true
+}
+
+priv fn due_reminders(s: App) -> u64 {
+    let n: u64 = 0
+    for item in s.prefs.reminders { if item.ready { n += 1 } }
+    n
+}
+
+priv fn recipient_title(to: str) -> str {
+    let (name, address) = parse_sender(first_recipient(to))
+    if name.is_empty() { address.clone() } else { name.clone() }
+}
+
+// Plain words that work without a model. The writer can change every one.
+priv fn nudge_text(s: App, m: Mail) -> str {
+    let name = first_name(s, recipient_addresses(m.recipient, s.store.account, ""))
+    let subject = conversation_subject(m.subject)
+    "Hi ${if name.is_empty() { "there" } else { name }},\n\nJust following up on my last email about “$subject”. Have you had a chance to look at it?"
+}
+
+priv fn reminder_action(mut s: App, action: Action, input: Input) needs { Platform } {
+    match action {
+        .Remind => open_compose_menu(mut s, .Remind, input, REMIND_DAYS.len()),
+        .RemindIn(i) => {
+            if i >= REMIND_DAYS.len() || s.page != .Compose { return }
+            dismiss(mut s)
+            s.draft.remind = REMIND_DAYS[i]
+            s.recovery_due = s.seconds + 2
+        },
+        .OpenReminder(i) | .Nudge(i) => {
+            if i >= s.prefs.reminders.len() { return }
+            let id = s.prefs.reminders[i].id.clone()
+            let at = bring_in(mut s, id) ?? return notice(mut s, "Message isn’t in the local cache")
+            if action is .OpenReminder(_) { read_message(mut s, at); return }
+            s.current = at
+            s.nudge = s.store.mail[at].id.clone()
+            write_message(mut s, .Reply)
+        },
+        .DropReminder(i) => {
+            if i >= s.prefs.reminders.len() { return }
+            let _ = s.prefs.reminders.remove(i) ?? return
+            note_change(mut s)
+            prepare_review(mut s)
+            notice(mut s, "Reminder removed")
+        },
+        _ => {}
+    }
+}

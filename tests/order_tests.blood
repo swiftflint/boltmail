@@ -1,0 +1,20 @@
+namespace boltmail
+
+test "Gmail JSON-LD maps a grocery shipment, items, promised slot and carrier" {
+    let data = r#"{"@graph":[{"@type":"ParcelDelivery","trackingNumber":"1Z1234567890123456","carrier":{"name":"UPS"},"expectedArrivalFrom":"2026-11-30T18:00:00+01:00","expectedArrivalUntil":"2026-11-30T20:00:00+01:00","partOfOrder":{"@type":"Order","seller":{"name":"Albert Heijn"},"orderNumber":"AH1234","priceCurrency":"EUR","price":"123.95","acceptedOffer":[{"itemOffered":{"name":"Broccoli"},"price":"2.69"},{"itemOffered":{"name":"Water"},"price":2.38,"orderQuantity":2}]},"deliveryStatus":{"description":"Order packed"}}]}"#
+    let o = Order {}
+    assert json_order(std.json.Cursor.new(data), mut o, 60, 0)
+    assert o.stage == PACKED && o.number == "AH1234" && o.vendor == "Albert Heijn"
+    assert o.total == "€123.95" && o.items.len() == 2 && o.items[1].quantity == 2
+    assert o.items[1].price == "€2.38"
+    assert clock_text(o.start) == "18:00" && clock_text(o.end) == "20:00"
+    assert tracking_url(o).starts_with("https://www.ups.com/")
+}
+
+test "a date without a delivery slot is all day" {
+    let o = Order {}
+    delivery_window(mut o, "", "2026-12-01", 0)
+    assert o.all_day && o.end - o.start == DAY
+    assert order_status("Will be delivered tomorrow") != DELIVERED
+    assert order_status("Your order was delivered") == DELIVERED
+}

@@ -1,0 +1,30 @@
+namespace boltmail
+
+test "contextual commands follow message flags, keyboard selection and label undo" {
+    let s = App { store: sample_account(29001080), now: 29001080, seconds: 1740064800 }
+    rebuild_mail(mut s)
+    show_actions(mut s, 0, Input {})
+    assert menu_keys(mut s, DOWN) == .None
+    assert menu_keys(mut s, 13) == .Reply
+    let list = menu_entries(s)
+    assert list[3].title == "Remove star"
+    assert list[list.len() - 1].danger
+    apply_label(mut s, 0)
+    assert s.store.mail[0].labels.contains("studio")
+    assert !s.store.mail[0].flags.inbox
+    undo_change(mut s)
+    assert !s.store.mail[0].labels.contains("studio") && s.store.mail[0].flags.inbox
+    assert s.sync.pending.is_empty()
+}
+
+test "search groups chronologically without splitting pinned rows across dates" {
+    let s = App { store: sample_account(29001080), now: 29001080, seconds: 1740064800 }
+    toggle_search(mut s, true)
+    s.query = "is:unread"
+    rebuild_mail(mut s)
+    assert !s.rows.is_empty()
+    for i in s.rows {
+        assert mail_group(s, s.store.mail[i]) != "Pinned"
+        assert s.store.mail[i].flags.unread
+    }
+}

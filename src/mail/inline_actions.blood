@@ -1,0 +1,134 @@
+namespace boltmail
+
+// Reader-only substitutions. Each button carries the original one-based
+// link index. Copy All, forwarding and the stored message keep the text.
+priv struct InlineAction { title: str, glyph: str, link: u64, width: i64 = 0 }
+priv struct InlineGroup { until: u64, items: Vec<InlineAction> = [], footer: bool = false, connect: bool = false }
+
+priv fn social_mark(title: str, url: str) -> str {
+    let host = https_host(url) ?? return ""
+    let site = if host.starts_with("www.") { host[4..host.len()].clone() } else { host.clone() }
+    let path = url[8 + host.len()..url.len()]
+    match title {
+        "X" | "Twitter" if (site == "x.com" || site == "twitter.com") &&
+            (path.starts_with("/intent/") || path.starts_with("/share")) => "brand-x",
+        "Mastodon" if site == "mastodonshare.com" || site == "sharetoot.com" ||
+            (site == "mastodon.social" && path.starts_with("/share")) => "brand-mastodon",
+        "Reddit" if site == "reddit.com" && path.starts_with("/submit") => "brand-reddit",
+        "LinkedIn" if site == "linkedin.com" && (path.starts_with("/sharing/") || path.starts_with("/shareArticle")) => "brand-linkedin",
+        "Facebook" if site == "facebook.com" && path.starts_with("/sharer") => "brand-facebook",
+        "Bluesky" if site == "bsky.app" && path.starts_with("/intent/") => "brand-bluesky",
+        _ => ""
+    }
+}
+
+priv fn share_buttons(m: Mail, start: u64, first: u64) -> Option<InlineGroup> {
+    let body = m.body
+    let at = body.find_from("\n", start) ?? return .None
+    if at - start > 10 { return .None }
+    let heading = body[start..at].trim()
+    if heading != "Share" && heading != "Share:" { return .None }
+    let group = InlineGroup { until: at }
+    let j = first
+    for _ in 0..6 {
+        while at < body.len() && body.byte(at) <= 32 { at += 1 }
+        if at >= body.len() { break }
+        let end = body.find_from("\n", at) ?? body.len()
+        if end - at > 32 { break }
+        let from = if body[at..end].starts_with("• ") { at + "• ".len() } else { at }
+        while j < m.spans.len() && m.spans[j].end <= from { j += 1 }
+        if j >= m.spans.len() { break }
+        let span = m.spans[j]
+        if span.start != from || span.end != end || span.link == 0 || span.link > m.links.len() ||
+            span.style & (BLOCK_TEXT | QUOTED_TEXT | CODE_TEXT) != 0 { break }
+        let title = body[from..end]
+        let mark = social_mark(title, m.links[span.link - 1])
+        if mark.is_empty() { break }
+        group.items.push(InlineAction { title: title.clone(), glyph: mark, link: span.link })
+        group.until = end
+        at = end
+    }
+    if group.items.len() < 2 { return .None }
+    .Some(move group)
+}
+
+priv fn github_buttons(m: Mail, start: u64, first: u64) -> Option<InlineGroup> {
+    if !m.verified || !service_domain(sender_domain(m.address), "github.com") { return .None }
+    let body = m.body
+    let at = start
+    if body[at..body.len()].starts_with("—\n") {
+        at += "—\n".len()
+        while at < body.len() && body.byte(at) <= 32 { at += 1 }
+    }
+    if !body[at..body.len()].starts_with("Reply to this email directly") { return .None }
+    let stop = at
+    let open = 0u64
+    let leave = 0u64
+    let j = first
+    for _ in 0..12 {
+        if at >= body.len() || at - start > 4096 { break }
+        let end = body.find_from("\n", at) ?? body.len()
+        let part = body[at..end].trim()
+        if !part.is_empty() && !part.starts_with("Reply to this email directly") &&
+            !part.starts_with("You are receiving this because") && !part.starts_with("You are receiving this email because") &&
+            !part.starts_with("Triage notifications on the go") &&
+            !part.starts_with("Unsubscribe:") && !part.starts_with("https://github.com/") &&
+            !part.starts_with("Message ID:") && !part.starts_with("Message-ID:") { break }
+        while j < m.spans.len() && m.spans[j].start < end {
+            let span = m.spans[j]
+            j += 1
+            if span.style & (BLOCK_TEXT | QUOTED_TEXT | CODE_TEXT) != 0 { return .None }
+            if span.link == 0 || span.link > m.links.len() { continue }
+            let url = m.links[span.link - 1]
+            if url.starts_with("https://github.com/notifications/unsubscribe-auth/") ||
+                url.starts_with("https://github.com/notifications/unsubscribe/") { leave = span.link }
+            else if url.starts_with("https://github.com/") &&
+                (url.contains("/pull/") || url.contains("/issues/") || url.contains("/discussions/") ||
+                 url.contains("/commit/") || url.contains("/actions/")) && open == 0 { open = span.link }
+            else if !part.starts_with("Triage notifications on the go") { return .None }
+        }
+        if !part.is_empty() { stop = end }
+        at = end + 1
+    }
+    if leave == 0 { return .None }
+    let group = InlineGroup { until: stop, footer: true }
+    if open != 0 { group.items.push(InlineAction { title: "View on GitHub", glyph: "brand-github", link: open }) }
+    group.items.push(InlineAction { title: "Unsubscribe", glyph: "bell-off", link: leave })
+    .Some(move group)
+}
+
+priv fn invitation_buttons(m: Mail, start: u64, first: u64) -> Option<InlineGroup> {
+    if !m.verified || !service_domain(sender_domain(m.address), "linkedin.com") { return .None }
+    let at = start
+    let j = first
+    let group = InlineGroup { until: start, connect: true }
+    for caption in ["Accept", "View profile"] {
+        if at >= m.body.len() || j >= m.spans.len() { return .None }
+        let end = m.body.find_from("\n", at) ?? m.body.len()
+        let span = m.spans[j]
+        if span.start != at || span.end != end || span.link == 0 || span.link > m.links.len() ||
+            span.style & (BLOCK_TEXT | QUOTED_TEXT | CODE_TEXT) != 0 ||
+            !m.body[at..end].eq_ignore_ascii_case(caption) { return .None }
+        let host = https_host(m.links[span.link - 1])?
+        if host != "www.linkedin.com" && host != "linkedin.com" { return .None }
+        let mark = if group.items.is_empty() { "check" } else { "user" }
+        group.items.push(InlineAction { title: caption.clone(), glyph: mark, link: span.link })
+        group.until = end
+        j += 1
+        at = end
+        while at < m.body.len() && m.body.byte(at) <= 32 { at += 1 }
+    }
+    .Some(move group)
+}
+
+priv fn inline_group(m: Mail, start: u64, first: u64) -> Option<InlineGroup> {
+    if start >= m.body.len() || first >= m.spans.len() || m.links.is_empty() ||
+        m.misleading_link || m.auth_failed || !can_read_part(m) { return .None }
+    if m.spans[first].start <= start && m.spans[first].style & (BLOCK_TEXT | QUOTED_TEXT | CODE_TEXT) != 0 { return .None }
+    let b = m.body.byte(start)
+    if b == 65 && m.body[start..m.body.len()].starts_with("Accept") { return invitation_buttons(m, start, first) }
+    if b == 83 && m.body[start..m.body.len()].starts_with("Share") { return share_buttons(m, start, first) }
+    if (b == 226 || b == 82) && (m.body[start..m.body.len()].starts_with("—\n") ||
+        m.body[start..m.body.len()].starts_with("Reply to this email directly")) { return github_buttons(m, start, first) }
+    .None
+}

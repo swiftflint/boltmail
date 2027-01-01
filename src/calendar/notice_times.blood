@@ -1,0 +1,134 @@
+namespace boltmail
+
+// Small, deterministic grammars for labelled appointment confirmations. Avoid
+// guessing numeric date order, local abbreviations, years or missing AM/PM.
+priv struct NoticeTime {
+    start: i64, end: i64, complete: bool
+}
+
+priv fn notice_month(text: str) -> Option<i64> {
+    let months = ["january", "february", "march", "april", "may", "june",
+        "july", "august", "september", "october", "november", "december"]
+    for i in 0..months.len() {
+        let name = months[i]
+        if text == name || text == name[0..3] { return .Some(i.to_i64() + 1) }
+    }
+    .None
+}
+
+priv fn notice_weekday(text: str) -> Option<i64> {
+    let days = ["sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"]
+    for i in 0..days.len() {
+        let day = days[i]
+        if text == day || text == day[0..3] { return .Some(i.to_i64()) }
+    }
+    .None
+}
+
+priv fn notice_date(words: Vec<str>, sent: i64) -> Option<(i64, u64, bool)> {
+    if words.is_empty() { return .None }
+    let weekday = notice_weekday(words[0].ascii_lower_str())
+    let i = if weekday.is_some() { 1u64 } else { 0u64 }
+    if i >= words.len() { return .None }
+    let first = words[i].ascii_lower_str()
+    let day = 0i64
+    if i == 0 && (first == "today" || first == "tomorrow") {
+        return .Some((sent + (if first == "tomorrow" { 1 } else { 0 }), 1, false))
+    }
+    if first.len() == 10 && first.byte(4) == 45 && first.byte(7) == 45 {
+        day = date_key(first)?
+        i += 1
+    } else {
+        if i + 2 >= words.len() || words[i + 2].len() != 4 || !ics_digits(words[i + 2]) { return .None }
+        let second = words[i + 1].ascii_lower_str()
+        let number = if ics_digits(first) { first.clone() } else { second.clone() }
+        if number.len() > 2 || !ics_digits(number) { return .None }
+        let d = std.num.parse_i64(number) ?? return .None
+        let month = if ics_digits(first) { notice_month(second)? } else { notice_month(first)? }
+        day = date_key("${words[i + 2]}-${two(month)}-${two(d)}")?
+        i += 3
+    }
+    if day < 0 || day > 106748 { return .None }
+    if weekday is .Some(w) { if day - week_start(day) != w { return .None } }
+    .Some((day, i, true))
+}
+
+priv fn stated_offset(zone: str) -> Option<i64> {
+    let raw = zone.ascii_lower_str()
+    if raw == "utc" || raw == "gmt" || raw == "z" { return .Some(0) }
+    let text = if raw.starts_with("utc") || raw.starts_with("gmt") { raw[3..raw.len()].clone() } else { raw.clone() }
+    if !text.starts_with("+") && !text.starts_with("-") { return .None }
+    let clock = text[1..text.len()]
+    let offset = if clock.len() == 4 && ics_digits(clock) {
+        clock_key("${clock[0..2]}:${clock[2..4]}")?
+    } else if clock.len() <= 2 && ics_digits(clock) {
+        clock_key("$clock:00")?
+    } else { clock_key(clock)? }
+    if offset > 840 { return .None }
+    .Some(if text.starts_with("-") { -offset } else { offset })
+}
+
+priv fn notice_local(wall: i64, zone: str) -> Option<i64> needs { Platform } {
+    if zone.is_empty() { return .Some(wall) }
+    let utc = if stated_offset(zone) is .Some(offset) { wall - offset }
+        else if zone.contains("/") && zone.len() <= 96 { Platform.zone_time(zone, wall) }
+        else { return .None }
+    if utc < 0 || utc > 153720000 { return .None }
+    .Some(utc + Platform.offset(utc * 60))
+}
+
+priv fn notice_clock(tokens: Vec<str>, index: u64) -> Option<(i64, u64)> {
+    if index >= tokens.len() { return .None }
+    let word = tokens[index].ascii_lower_str()
+    let i = index + 1
+    if i < tokens.len() {
+        let suffix = tokens[i].ascii_lower_str()
+        if suffix == "am" || suffix == "pm" || suffix == "a.m." || suffix == "p.m." {
+            word.push(suffix.replace(".", ""))
+            i += 1
+        }
+    }
+    .Some((clock_word(word)?, i))
+}
+
+// Parse only the labelled date/time value. Never search unrelated message
+// text for a second clock to turn into a duration.
+priv fn notice_time(data: str, sent: i64) -> Option<NoticeTime> needs { Platform } {
+    if data.is_empty() || data.len() > 320 { return .None }
+    let text = data.replace(",", " ").replace("·", " ").replace("(", " ").replace(")", " ")
+        .replace("–", " - ").replace("—", " - ").replace(" ", " ")
+    let words = text.split_whitespace()
+    let (day, first, dated) = notice_date(words, sent)?
+    if first >= words.len() { return .None }
+    let i = first
+    if words[i].eq_ignore_ascii_case("at") || words[i].eq_ignore_ascii_case("from") { i += 1 }
+    if i >= words.len() { return .None }
+    // A compact 09:00-10:00 range, including a separated meridiem.
+    let low = words[i].clone()
+    let packed = low.find("-") ?? 0
+    if packed > 0 {
+        let left = low[0..packed].clone()
+        let right = low[packed + 1..low.len()].clone()
+        if right.is_empty() || !left.contains(":") && !left.ascii_lower_str().ends_with("m") { return .None }
+        words[i] = left
+        words.insert(i + 1, "-") ?? return .None
+        words.insert(i + 2, right) ?? return .None
+    }
+    let (start, pos) = notice_clock(words, i)?
+    i = pos
+    let end = start + 60
+    let ranged = false
+    if i < words.len() && (words[i] == "-" || words[i].eq_ignore_ascii_case("to")) {
+        let (stop, idx) = notice_clock(words, i + 1)?
+        if stop <= start || stop - start > 720 { return .None }
+        end = stop
+        i = idx
+        ranged = true
+    }
+    if i + 1 < words.len() { return .None }
+    let zone = if i < words.len() { words[i].clone() } else { "" }
+    let local_start = notice_local(day * DAY + start, zone)?
+    let local_end = notice_local(day * DAY + end, zone)?
+    if local_end <= local_start { return .None }
+    .Some(NoticeTime { start: local_start, end: local_end, complete: dated && ranged && !zone.is_empty() })
+}

@@ -1,0 +1,44 @@
+namespace boltmail
+
+priv fn snippet_settings(s: App, mut f: Frame, x: i64, top: i64, end: i64) -> i64 needs { Window } {
+    let p = f.p
+    let y = top
+    setting_button(mut f, x, y, end, "quote", "Snippets", "Text you reuse. Type ;name and press Tab in an email.", "New snippet", .NewSnippet)
+    y += 65
+    if s.prefs.snippets.is_empty() {
+        label("No snippets yet. Save a greeting, a price list or directions to your office.", x + 36, y + 22, end - x - 36, 13, 430, p.secondary)
+        return y + 50
+    }
+    for i in 0..s.prefs.snippets.len() {
+        let item = s.prefs.snippets[i]
+        if y + 60 >= 105 && y < s.h {
+            label(item.name, x + 36, y + 20, end - x - 220, 14, 540, p.ink)
+            label(clean_line(bounded(item.text, 200)), x + 36, y + 41, end - x - 220, 13, 420, p.secondary)
+            button(mut f, rect(end - 166, y + 15, 76, 30), "Edit", .EditSnippet(i))
+            destructive_action(mut f, rect(end - 82, y + 15, 82, 30), "Delete", .DropSnippet(i))
+            line(x + 36, y + 60, end - x - 36, p.line)
+        }
+        y += 61
+    }
+    y
+}
+
+priv fn draw_snippet_editor(s: App, mut f: Frame) needs { Window } {
+    let p = f.p
+    let r = rect((s.w - 496) / 2, (s.h - 372) / 2, 496, 372)
+    let x = r.x + 23
+    let end = r.x + r.w - 23
+    overlay(mut f, r)
+    tint(rect(0, 0, f.w, f.h), 14, 0x000000, if f.dark { 88 } else { 42 })
+    let native = floating(mut f, r, 16, true)
+    label(if s.snippet_at < s.prefs.snippets.len() { "Edit snippet" } else { "New snippet" }, x, r.y + 32, 240, 17, 590, p.ink)
+    small_field(mut f, s.form, 0, rect(x, r.y + 56, 450, 36), "Name, like pricing", true)
+    box(x, r.y + 102, 450, 162, 9, p.shade)
+    hit(mut f, rect(x, r.y + 102, 450, 162), .Field(1))
+    paragraph(mut f, s.form, rect(x + 12, r.y + 112, 426, 142), s.form.top, "Text to insert…", s.form.focus == 1, false)
+    label(if s.error.is_empty() { "{first name} and {date} fill in by themselves." } else { s.error.clone() }, x, r.y + 284, 450, 12, 430,
+        if s.error.is_empty() { p.muted } else { p.red })
+    cancel_button(mut f, rect(end - 202, r.y + 316, 90, 34), .Dismiss)
+    button(mut f, rect(end - 103, r.y + 316, 103, 34), "Save", .SaveSnippet)
+    finish_glass(native)
+}

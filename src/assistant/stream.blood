@@ -1,0 +1,103 @@
+namespace boltmail
+
+// Only visible text deltas enter the transcript. A structured answer can be
+// previewed as it grows, but requires a complete JSON document AND a normal
+// end event before it becomes a source for follow-ups or can be copied.
+priv struct ChatStream {
+    seen: bool = false, complete: bool = false, failed: bool = false, raw: str = ""
+}
+
+priv fn text_event(mut st: ChatStream, engine: Engine, data: str) {
+    if data == "[DONE]" { return }
+    if data.len() > 131072 || !valid_document(data) { st.failed = true; return }
+    let obj = std.json.Cursor.new(data)
+    let name = field(obj, if engine == .Gemini { "event_type" } else { "type" })
+    if name == "error" || name == "response.failed" || name == "response.incomplete" ||
+        name == "response.refusal.delta" || name == "interaction.failed" { st.failed = true; return }
+    let text = ""
+    if engine == .OpenAI {
+        if name == "response.output_text.delta" { text = field(obj, "delta") }
+        if name == "response.output_text.done" {
+            let final = field(obj, "text")
+            if st.raw.is_empty() { text = move final }
+            else if !final.is_empty() && st.raw != final { st.failed = true }
+        }
+        if name == "response.completed" {
+            let status = field(sub(obj, "response"), "status")
+            st.complete = status.is_empty() || status == "completed"
+        }
+    } else if engine == .Anthropic {
+        let delta = sub(obj, "delta")
+        if name == "content_block_delta" && field(delta, "type") == "text_delta" { text = field(delta, "text") }
+        if name == "message_delta" {
+            let why = field(delta, "stop_reason")
+            if !why.is_empty() && why != "end_turn" && why != "stop_sequence" { st.failed = true }
+        }
+        if name == "message_stop" { st.complete = true }
+    } else if engine == .Gemini {
+        let delta = sub(obj, "delta")
+        if name == "step.delta" && field(delta, "type") == "text" { text = field(delta, "text") }
+        if name == "interaction.completed" {
+            let status = field(sub(obj, "interaction"), "status")
+            st.complete = status.is_empty() || status == "completed"
+        }
+    }
+    if text.is_empty() { return }
+    if st.complete || st.raw.len() + text.len() > 8192 { st.failed = true; return }
+    st.raw.push(text)
+}
+
+priv fn stream_lines(mut st: ChatStream, engine: Engine, data: str) {
+    st.seen = true
+    for line in data.split("\n") {
+        if st.failed { break }
+        if line.starts_with("data:") { text_event(mut st, engine, line[5..].trim()) }
+    }
+}
+
+priv fn chat_preview(st: ChatStream) -> str {
+    if st.failed || st.raw.is_empty() { return "" }
+    // A chunk might split a JSON escape or surrogate pair. Keep the last
+    // valid screen contents until the enclosing string can decode cleanly.
+    if st.raw.ends_with("}") {
+        let complete = validated_answer(.Ask, st.raw)
+        if !complete.is_empty() { return move complete }
+    }
+    if st.raw.ends_with("\"") {
+        let closed = validated_answer(.Ask, "${st.raw}}")
+        if !closed.is_empty() { return move closed }
+    }
+    validated_answer(.Ask, "${st.raw}\"}")
+}
+
+priv fn read_chat_stream(mut c: Chat, job: AnalysisRequest) -> bool needs { Network } {
+    if !chat_busy(c) || job.serial != c.serial || c.stream.failed { return false }
+    let n = Network.model_pending()
+    if n == 0 || n > 1048576 { return false }
+    let bytes: Vec<u8> = []
+    bytes.resize_u8(n, 0)
+    if Network.model_read(mut bytes) != n { return false }
+    let lines = std.Vec.into_str(move bytes) ?? { c.stream.failed = true; return false }
+    let old = c.stream.raw.len()
+    stream_lines(mut c.stream, job.engine, lines)
+    if c.stream.raw.len() == old { return false }
+    let preview = chat_preview(c.stream)
+    let i = c.turns.len() - 1
+    if preview.is_empty() || preview == c.turns[i].answer { return false }
+    // Reflow just the tail of a growing answer. A non-prefix correction
+    // invalidates all line indices (for example after Unicode normalization).
+    let width = if preview.starts_with(c.turns[i].answer) { -std.i64.abs(c.turns[i].width) } else { 0 }
+    c.turns[i].answer = move preview
+    c.turns[i].width = width
+    true
+}
+
+priv fn final_chat_text(mut st: ChatStream, job: AnalysisRequest, data: str) -> str {
+    if st.failed { return "" }
+    if !st.seen && (!(job.engine is .OpenAI | .Gemini | .Anthropic) || data.trim().starts_with("{")) {
+        return assistant_text(job, data)
+    }
+    stream_lines(mut st, job.engine, data)
+    if !st.complete || st.failed { return "" }
+    validated_answer(.Ask, st.raw)
+}

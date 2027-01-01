@@ -1,0 +1,177 @@
+namespace boltmail
+
+test "autocomplete replaces only the address at the caret and supports keyboard selection" {
+    let s = App { store: sample_account(29001080) }
+    rebuild_mail(mut s)
+    write_message(mut s, .New)
+    replace_selection(mut s.form, "one@example.org, pri, next@example.org")
+    set_caret(mut s.form, 20, false)
+    prepare_recipients(mut s)
+    assert s.aid.needle == "pri" && s.aid.people.len() == 1
+    assert contact_key(mut s, DOWN)
+    assert contact_key(mut s, 13)
+    assert s.form.fields[0] == "one@example.org, priya@example.com, next@example.org"
+    remove_recipient(mut s, 0, 1)
+    assert s.form.fields[0] == "one@example.org, next@example.org"
+    edit_history(mut s.form, false)
+    assert s.form.fields[0].contains("priya@example.com")
+    assert s.queue.is_empty() && s.sync.pending.is_empty()
+}
+
+test "recent addresses exclude spam, lists, automation, self and duplicate recipients" {
+    let s = App { store: sample_account(29001080) }
+    rebuild_mail(mut s)
+    write_message(mut s, .New)
+    prepare_recipients(mut s)
+    assert s.aid.people[0].email == "priya@example.com"
+    assert matching_people(s, "prize").is_empty()
+    assert matching_people(s, "offers@").is_empty()
+    assert matching_people(s, "updates@").is_empty()
+    assert matching_people(s, "amazon").is_empty()
+    assert matching_people(s, "alex@").is_empty()
+    s.form.fields[1] = "PRIYA@example.com"
+    assert matching_people(s, "priya").is_empty()
+}
+
+test "calendar insert checks current availability again and ignores stale choices" {
+    let s = App { store: sample_account(29001080), now: 29001080 }
+    rebuild_mail(mut s)
+    write_message(mut s, .New)
+    focus_field(mut s.form, 4, false)
+    pick_availability(mut s, Input {})
+    assert !s.aid.slots.is_empty()
+    let first = s.aid.slots[0]
+    let other = s.aid.slots[1]
+    s.store.events.push(Event { title: "Now busy", start: first, end: first + 30 })
+    insert_availability(mut s, first)
+    assert !s.error.is_empty() && s.form.fields[4].is_empty()
+    insert_availability(mut s, other)
+    assert s.error.is_empty() && s.form.fields[4].contains(clock_text(other))
+    assert s.form.dirty && s.queue.is_empty() && s.sync.pending.is_empty()
+    s.sample = false
+    assert open_times(s, day_of(s.now), 30, 12).is_empty()
+}
+
+test "the reply reference fits a laptop and gets out of the way in narrow windows" {
+    let s = App { store: sample_account(29001080), w: 1140, h: 708 }
+    rebuild_mail(mut s)
+    read_message(mut s, 2)
+    write_message(mut s, .Reply)
+    assert s.sheet.open && !beside_thread(s)
+    expand_sheet(mut s)
+    assert beside_thread(s)
+    let context = reference_panel(s)
+    let editor = writing_panel(s)
+    assert editor.x > context.x + context.w && editor.w >= 390 && context.w >= 420
+    s.w = 560
+    s.h = 420
+    s.cc_open = true
+    s.error = "Check address"
+    s.draft.attachments.push(Attachment { id: "", name: "test.txt" })
+    assert !beside_thread(s)
+    let body = compose_bounds(s)
+    assert body.h >= LINE_HEIGHT && body.y + body.h <= writing_panel(s).y + writing_panel(s).h - 120
+}
+
+test "the recipient stage advances to matching subjects and only explicit choices link a thread" {
+    let s = App { store: sample_account(29001080) }
+    rebuild_mail(mut s)
+    write_message(mut s, .New)
+    prepare_recipients(mut s)
+    assert recent_choices(s) && compose_stage(s) == .People
+    pick_contact(mut s, 0)
+    prepare_topics(mut s)
+    assert compose_stage(s) == .Topic && s.form.focus == 3 && s.aid.matches[0].id == "m2"
+    assert s.form.fields[0] == "priya@example.com"
+    replace_selection(mut s.form, "studio")
+    prepare_topics(mut s)
+    assert s.aid.matches.len() == 1
+    assert topic_key(mut s, 13)
+    assert compose_stage(s) == .Body && s.draft.thread.is_empty() && s.form.fields[3] == "studio"
+    write_message(mut s, .New)
+    s.form.fields[0] = "Priya@example.com"
+    focus_field(mut s.form, 3, false)
+    prepare_topics(mut s)
+    assert topic_key(mut s, DOWN) && topic_key(mut s, 13)
+    assert s.draft.thread == "m2" && s.draft.in_reply_to == "<m2@example.com>"
+    assert s.form.fields[0] == "Priya@example.com" && s.form.fields[1].is_empty() && s.form.fields[2].is_empty()
+    assert s.form.fields[3] == "Re: Studio visit" && s.form.focus == 4 && active_context(s) == .Some(2)
+    assert s.queue.is_empty() && s.sync.pending.is_empty()
+}
+
+test "composer ignores unrelated, stale and unsafe conversations" {
+    let s = App { store: sample_account(29001080) }
+    rebuild_mail(mut s)
+    write_message(mut s, .New)
+    s.form.fields[0] = "priya@example.com, unrelated@example.org"
+    focus_field(mut s.form, 3, false)
+    assert past_threads(s).is_empty()
+    s.form.fields[0] = "priya@example.com"
+    prepare_topics(mut s)
+    assert s.aid.matches[0].id == "m2"
+    s.store.mail[2].flags.spam = true
+    continue_thread(mut s, 0)
+    assert s.draft.thread.is_empty() && s.form.focus == 3
+    s.store.mail[2].flags.spam = false
+    s.form.fields[0] = "new@example.com"
+    continue_thread(mut s, 0)
+    assert s.draft.thread.is_empty() && s.form.fields[0] == "new@example.com"
+}
+
+test "reply, reply all and forward dock the same draft beside the right message" {
+    provide { Window, Platform, Network, std.sys.Host } {
+        for action in [Action.Reply, Action.ReplyAll, Action.Forward] {
+            let s = App { store: sample_account(29001080), w: 1140, h: 708 }
+            s.store.mail[2].cc = "team@example.test"
+            rebuild_mail(mut s)
+            read_message(mut s, 2)
+            s.scroll = 72
+            activate(mut s, action, Input {})
+            assert s.sheet.open && s.sheet.message == "m2" && visible_drafts(s) == 0
+            assert active_context(s) == .Some(2) && !beside_thread(s)
+            if action == .Forward {
+                assert compose_caption(s) == "Forward" && s.form.focus == 0 && s.draft.to.is_empty()
+                assert s.draft.thread.is_empty() && s.draft.in_reply_to.is_empty() && s.tabs[0].reply_for.is_empty()
+                assert s.form.fields[4].contains("Forwarded message")
+                let _ = replace_selection(mut s.form, "archive@example.test")
+            } else {
+                assert s.form.focus == 4 && !s.draft.to.is_empty()
+                assert s.cc_open == (action == .ReplyAll)
+                if action == .ReplyAll { assert compose_caption(s) == "Reply all" && s.draft.cc.contains("team@example.test") }
+                else { assert compose_caption(s) == "Reply" }
+            }
+            focus_field(mut s.form, 4, false)
+            let _ = replace_selection(mut s.form, "Tomorrow")
+            let text = s.form.fields[4].clone()
+            let step = s.form.step
+            s.draft.attachments.push(Attachment { name: "notes.txt", id: "", size: 2, data: "SGk=" })
+            activate(mut s, .ExpandComposer, Input {})
+            assert !s.sheet.open && visible_drafts(s) == 1 && beside_thread(s)
+            assert s.form.fields[4] == text && s.form.step == step && s.draft.attachments.len() == 1
+            assert s.queue.is_empty() && s.tabs.len() == 1
+            activate(mut s, .ExpandComposer, Input {})
+            assert !beside_thread(s) && full_editor(s)
+            activate(mut s, .ExpandComposer, Input {})
+            assert beside_thread(s) && active_context(s) == .Some(2)
+            finish_compose(mut s)
+            assert s.page == .Reader && s.current == 2 && s.scroll == 72
+        }
+    }
+}
+
+test "a floating forward from the list can close or lose its original without becoming a reply" {
+    provide { Platform } {
+        let s = App { store: sample_account(29001080), w: 1140, h: 708 }
+        rebuild_mail(mut s)
+        s.current = 2
+        write_message(mut s, .Forward)
+        assert s.sheet.page == .Mail && s.form_return == .Mail
+        finish_compose(mut s)
+        assert s.page == .Mail && s.tabs.is_empty()
+        write_message(mut s, .Forward)
+        drop_row(mut s, "m2")
+        expand_sheet(mut s)
+        assert !beside_thread(s) && full_editor(s) && s.form.fields[4].contains("Forwarded message")
+        assert s.draft.thread.is_empty() && s.draft.in_reply_to.is_empty()
+    }
+}

@@ -1,0 +1,115 @@
+namespace ruido
+
+pub fn wood() -> Theme {
+    let theme = Theme { name: "wood", space: .Some(reverb(Reverb { decay: 0.55, predelay: 0.012, damping: 0.75, tone: 2800.0, mix: 0.1 })) }
+    theme.define("tap", Cue {
+        gain: 1.04, vary: Variation { pitch: 0.015, level: 0.12 }
+        layers: [
+            struck(523.25, Strike { material: .Wood, hardness: 1600.0, contact: 0.07 }, Options { decay: 0.09, peak: 0.12 })
+            knock(240.0, Options { decay: 0.03, peak: 0.16, minimum: .Normal })
+            struck(261.63, Strike { material: .Wood, hardness: 0.0 }, Options { decay: 0.14, peak: 0.1, minimum: .Strong })
+        ]
+    })
+    theme.define("type", Cue {
+        gain: 0.85, min_interval: 0.035, vary: Variation { pitch: 0.08, level: 0.22 }
+        layers: [
+            noise(.White,
+                Options { attack: 0.0008, decay: 0.006, peak: 0.16, minimum: .Normal, filter: Filter { kind: .Bandpass, frequency: 2400.0, q: 1.2 } })
+            noise(.Pink,
+                Options { attack: 0.0012, decay: 0.022, peak: 0.6, filter: Filter { kind: .Bandpass, frequency: 700.0, q: 3.0 } })
+            knock(190.0, Options { decay: 0.025, peak: 0.18 })
+            thud(160.0, Kit { options: Options { decay: 0.04, peak: 0.5, minimum: .Strong } })
+        ]
+    })
+    theme.define("select", Cue {
+        gain: 1.88, vary: Variation { pitch: 0.01, level: 0.08 }
+        layers: [
+            struck(783.99, Strike { material: .Wood, hardness: 1400.0, contact: 0.06 }, Options { decay: 0.05, peak: 0.1 })
+            tick(1900.0, Kit { q: 3.0, options: Options { decay: 0.006, peak: 0.12, minimum: .Normal } })
+            knock(196.0, Options { decay: 0.03, peak: 0.14, minimum: .Strong })
+        ]
+    })
+    theme.define("toggle", Cue {
+        gain: 0.81
+        layers: [
+            knock(280.0, Options { decay: 0.04, peak: 0.28 })
+            tick(1400.0, Kit { q: 2.0, options: Options { decay: 0.014, peak: 0.22 } })
+            knock(420.0, Options { decay: 0.03, peak: 0.16, offset: 0.035, minimum: .Normal })
+            thud(140.0, Kit { options: Options { decay: 0.05, peak: 0.3, minimum: .Strong } })
+        ]
+    })
+    theme.define("open", Cue {
+        gain: 1.01, room: 1.4
+        layers: [
+            air(400.0, 1600.0, Kit { color: .Some(.Brown), options: Options { attack: 0.04, decay: 0.2, peak: 0.13 } })
+            struck(587.33, Strike { material: .Marimba, hardness: 1200.0, contact: 0.05 },
+                Options { decay: 0.35, peak: 0.08, offset: 0.06 })
+            struck(880.0, Strike { material: .Marimba, hardness: 0.0 },
+                Options { decay: 0.35, peak: 0.05, offset: 0.12, minimum: .Strong })
+        ]
+    })
+    theme.define("close", Cue {
+        gain: 1.05
+        layers: [
+            air(1500.0, 350.0, Kit { color: .Some(.Brown), options: Options { attack: 0.01, decay: 0.18, peak: 0.12 } })
+            struck(392.0, Strike { material: .Marimba, hardness: 900.0, contact: 0.05 },
+                Options { decay: 0.2, peak: 0.09, offset: 0.03 })
+            thud(180.0, Kit { options: Options { decay: 0.07, peak: 0.3, offset: 0.03, minimum: .Strong } })
+        ]
+    })
+    theme.define("success", Cue {
+        gain: 1.02, room: 1.8, retrigger: .Stack
+        layers: [
+            struck(523.25, Strike { material: .Marimba, hardness: 1300.0, contact: 0.06 }, Options { decay: 0.8, peak: 0.1 })
+            struck(659.25, Strike { material: .Marimba, hardness: 1300.0, contact: 0.05 },
+                Options { decay: 0.8, peak: 0.08, offset: 0.07 })
+            struck(783.99, Strike { material: .Marimba, hardness: 1300.0, contact: 0.05 },
+                Options { decay: 0.9, peak: 0.08, offset: 0.14, minimum: .Normal })
+            struck(1046.5, Strike { material: .Marimba, hardness: 0.0 },
+                Options { decay: 1.0, peak: 0.06, offset: 0.21, minimum: .Strong })
+        ]
+    })
+    theme.define("warning", Cue {
+        gain: 0.94, room: 1.4
+        layers: [
+            struck(440.0, Strike { material: .Marimba, hardness: 1200.0, contact: 0.06 }, Options { decay: 0.5, peak: 0.1 })
+            struck(659.25, Strike { material: .Marimba, hardness: 0.0 }, Options { decay: 0.5, peak: 0.07, minimum: .Normal })
+            struck(220.0, Strike { material: .Marimba, hardness: 0.0 }, Options { decay: 0.6, peak: 0.08, minimum: .Strong })
+        ]
+    })
+    theme.define("error", Cue {
+        gain: 0.79
+        layers: [
+            struck(233.08, Strike { material: .Wood, hardness: 900.0, contact: 0.08 }, Options { decay: 0.22, peak: 0.16 })
+            struck(196.0, Strike { material: .Wood, hardness: 900.0, contact: 0.08 }, Options { decay: 0.3, peak: 0.16, offset: 0.1 })
+            thud(260.0, Kit { options: Options { decay: 0.06, peak: 0.3, minimum: .Normal } })
+            thud(120.0, Kit { options: Options { decay: 0.12, peak: 0.4, offset: 0.1, minimum: .Strong } })
+        ]
+    })
+    theme.define("notify", Cue {
+        gain: 1.45, room: 2.2, retrigger: .Stack
+        layers: [
+            struck(1046.5, Strike { material: .Marimba, hardness: 1800.0, contact: 0.05 }, Options { decay: 0.9, peak: 0.07 })
+            struck(1567.98, Strike { material: .Marimba, hardness: 1800.0, contact: 0.04 },
+                Options { decay: 0.9, peak: 0.05, offset: 0.11, minimum: .Normal })
+            struck(523.25, Strike { material: .Marimba, hardness: 0.0 }, Options { decay: 1.1, peak: 0.05, minimum: .Strong })
+        ]
+    })
+    theme.define("loading", Cue {
+        gain: 1.32, room: 1.4, min_interval: 0.0
+        layers: [
+            tone(196.0,
+                Options { waveform: .Triangle, attack: 0.35, decay: 0.4, sustain: 0.7, release: 0.6, hold: 1.2, peak: 0.05,
+                    tremolo: Modulation { rate: 2.8, depth: 0.3 },
+                    filter: Filter { frequency: 900.0, q: 0.5 } })
+            tone(293.66,
+                Options { waveform: .Triangle, detune: -5.0, attack: 0.45, decay: 0.4, sustain: 0.6, release: 0.7, hold: 1.2, peak: 0.035,
+                    tremolo: Modulation { rate: 2.1, depth: 0.35 },
+                    filter: Filter { frequency: 1100.0, q: 0.5 } })
+            noise(.Brown,
+                Options { attack: 0.5, decay: 0.3, sustain: 0.8, release: 0.6, hold: 1.2, peak: 0.05, minimum: .Normal, filter: Filter { kind: .Lowpass, frequency: 600.0 } })
+            tone(98.0, Options { attack: 0.6, decay: 0.5, sustain: 0.7, release: 0.8, hold: 1.2, peak: 0.04, minimum: .Strong })
+        ]
+    })
+    move theme
+}

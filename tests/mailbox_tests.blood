@@ -1,0 +1,392 @@
+namespace boltmail
+
+test "provider setup preserves saved Google logins and isolates Microsoft authorization" {
+    let c = std.json.decode<Client>("{\"id\":\"old.apps.googleusercontent.com\",\"personal\":true}") ?? return assert_failed()
+    assert usable_client(c) && !external_client(c)
+    let ms = Client { id: "00000000-0000-4000-8000-000000000001", personal: true, provider: "microsoft" }
+    assert usable_client(ms) && external_client(ms)
+    assert !ms_client_id("https://example.test/00000000")
+    let login = Login { state: "state", verifier: "private", challenge: "challenge", redirect: "http://127.0.0.1:3030/" }
+    let url = authorize_url(ms, login)
+    assert url.starts_with("https://login.microsoftonline.com/") && !url.contains("google") && !url.contains("private")
+    assert url.contains("Calendars.ReadWrite") && url.contains("Mail.Send") && url.contains("offline_access")
+    assert refresh_access(ms, "test").url == MS_TOKEN
+    assert exchange(ms, login, "code").url == MS_TOKEN
+    let s = App {}
+    s.sync.candidate = .Some(ms)
+    s.sync.reauthorizing = true
+    s.accounts.adding.active = true
+    let grant = std.json.Cursor.new("{\"access_token\":\"one\",\"refresh_token\":\"two\",\"scope\":\"Mail.ReadWrite Calendars.ReadWrite\"}")
+    assert accept_token(mut s, grant, .Some(MS_SCOPES))
+    assert s.sync.token.is_empty() && s.sync.grant.is_some() && s.sync.pending[0].id == "add-identity"
+}
+
+test "custom login validates host boundaries and collection URLs before authentication" {
+    let fields: Vec<str> = ["test-only", "alex@example.test", "", "", "", "", "", ""]
+    let c = server_login(fields) ?? return assert_failed()
+    assert c.incoming == "imap.example.test:993" && c.outgoing == "smtp.example.test:465"
+    assert refresh_access(c, "pass").url == "mailbox:refresh"
+    for host in ["https://imap.example.test", "mail:0", "mail:65536", "bad host", "user@host", "host\r\nAUTH", "host/path"] {
+        fields[2] = host.clone()
+        assert server_login(fields).is_none()
+    }
+    fields[2] = "imap.nightmail.dev:993"
+    fields[3] = "smtp.nightmail.dev:587"
+    fields[6] = "https://calendar.example.test:8443/work"
+    let night = server_login(fields) ?? return assert_failed()
+    assert night.caldav == "https://calendar.example.test:8443/work/"
+    fields[6] = "http://calendar.example.test/"
+    assert server_login(fields).is_none()
+    fields[6] = "https://bad@calendar.example.test/"
+    assert server_login(fields).is_none()
+}
+
+test "mark all snapshots every message across pages and never includes spam, drafts or future arrivals" {
+    let a = App { bound: "alex@example.test", sample: false, page: .Mail, folder: .Inbox }
+    a.sync.verified = true
+    a.library.book.complete = true
+    for i in 0..2030 {
+        let flags = Flags { inbox: true, unread: i != 0, trash: i == 1, spam: i == 2, draft: i == 3 }
+        insert_ref(mut a.library, MailRef { id: "m$i", flags, when: i.to_i64() })
+    }
+    start_inbox_scan(mut a, false)
+    assert scan_step(mut a)
+    assert a.scan.plan.total == 2026 && a.scan.plan.chunks.len() == 3
+    assert a.scan.plan.chunks[0].len() == 1000 && a.scan.plan.chunks[2].len() == 26
+    assert a.reading.total == 0
+    dismiss(mut a)
+    assert a.scan.plan.chunks.is_empty() && a.library.entries[5].flags.unread
+    start_inbox_scan(mut a, false)
+    assert scan_step(mut a)
+    insert_ref(mut a.library, MailRef { id: "new", flags: Flags { inbox: true, unread: true }, when: 2031 })
+    read_all_action(mut a, .ConfirmAll)
+    assert a.reading.total == 2026 && a.sync.pending.len() == 1
+    let first = a.sync.pending.remove(0) ?? return assert_failed()
+    assert first.task == .MarkRead && finish_before_switch(first)
+    read_result(mut a, first, true)
+    assert a.reading.done == 1000
+    assert !a.library.entries[5].flags.unread && a.library.entries[2030].flags.unread
+    let failed = a.sync.pending.remove(0) ?? return assert_failed()
+    read_result(mut a, failed, false)
+    assert a.reading.total == 0 && a.library.entries[1004].flags.unread && a.sync.pending.is_empty()
+}
+
+test "read confirmation and acknowledgements are scoped to one saved account" {
+    let a = App { bound: "alex@example.test", sample: false, page: .Mail, folder: .Inbox }
+    a.sync.bucket = "account-one"
+    a.sync.verified = true
+    a.library.book.complete = true
+    insert_ref(mut a.library, MailRef { id: "shared", flags: Flags { inbox: true, unread: true }, when: 1 })
+    read_all_action(mut a, .MarkAll)
+    assert scan_step(mut a)
+    assert a.scan.plan.total == 1 && a.scan.plan.email == a.bound
+    a.sync.bucket = "account-two"
+    read_all_action(mut a, .ConfirmAll)
+    assert a.sync.pending.is_empty() && a.library.entries[0].flags.unread && a.popup == .None
+    read_all_action(mut a, .MarkAll)
+    assert scan_step(mut a)
+    read_all_action(mut a, .ConfirmAll)
+    let request = a.sync.pending.remove(0) ?? return assert_failed()
+    let b = App { bound: "maya@example.test", sample: false, page: .Mail, folder: .Inbox }
+    b.sync.bucket = "account-three"
+    b.sync.verified = true
+    b.library.book.complete = true
+    insert_ref(mut b.library, MailRef { id: "shared", flags: Flags { inbox: true, unread: true }, when: 1 })
+    read_all_action(mut b, .MarkAll)
+    assert scan_step(mut b)
+    read_all_action(mut b, .ConfirmAll)
+    read_result(mut b, request, true)
+    assert b.library.entries[0].flags.unread && b.reading.done == 0
+    detach_writes(mut a)
+    read_result(mut a, request, true)
+    assert !a.library.entries[0].flags.unread && b.library.entries[0].flags.unread
+}
+
+test "account indicators name the active service even with Google push configured" {
+    let a = App { sample: false }
+    a.sync.push.config.invalid = true
+    a.sync.client.provider = "microsoft"
+    assert connection_label(a) == "Outlook · Automatic sync"
+    a.sync.client.provider = "imap"
+    a.sync.listener.live = true
+    assert connection_label(a) == "IMAP · Live"
+    a.sync.paused = true
+    assert connection_label(a) == "IMAP · Offline"
+}
+
+test "connection discovery cannot overwrite manually changed hosts or another login" {
+    let a = App { popup: .GoogleClient, oauth: GoogleSetup { page: .Mailbox,
+        entry: Form { fields: ["secret", "a@studio.test", "", "", "", "", "", ""] } } }
+    let job = Job { task: .Discover, id: "a@studio.test", ids: ["", ""], request: Request { url: "mailbox:servers" } }
+    let reply = Reply { status: 200, data: "{\"incoming\":\"imap.studio.test:993\",\"outgoing\":\"smtp.studio.test:587\"}" }
+    a.oauth.entry.fields[1] = "b@example.test"
+    found_servers(mut a, job, reply)
+    assert a.oauth.entry.fields[3].is_empty()
+    a.oauth.entry.fields[1] = "a@studio.test"
+    a.oauth.entry.fields[2] = "edited.test"
+    found_servers(mut a, job, reply)
+    assert a.oauth.entry.fields[2] == "edited.test" && a.oauth.entry.fields[3].is_empty()
+    a.oauth.entry.fields[2] = ""
+    found_servers(mut a, job, reply)
+    assert a.oauth.entry.fields[2] == "imap.studio.test:993" && a.oauth.entry.fields[3] == "smtp.studio.test:587"
+    assert a.oauth.entry.fields[0] == "secret"
+}
+
+test "partial indexes cannot approve an incomplete read count or extend a confirmed snapshot" {
+    let a = App { bound: "alex@example.test", sample: false, page: .Mail, folder: .Inbox }
+    a.seed.background = true
+    start_inbox_scan(mut a, false)
+    assert scan_step(mut a)
+    assert a.scan.partial
+    read_all_action(mut a, .ConfirmAll)
+    assert a.reading.total == 0
+    dismiss(mut a)
+    a.seed.background = false
+    a.library.book.complete = true
+    insert_ref(mut a.library, MailRef { id: "a", flags: Flags { unread: true }, when: 1 })
+    start_inbox_scan(mut a, false)
+    assert scan_step(mut a)
+    assert a.scan.plan.total == 0
+    read_all_action(mut a, .IncludeArchive)
+    assert scan_step(mut a)
+    assert a.scan.plan.total == 1
+}
+
+test "IMAP without CalDAV gets a local calendar that never requests a remote window" {
+    let a = App { sample: false, bound: "a@example.test" }
+    a.sync.client = Client { id: "a@example.test", personal: true, provider: "imap" }
+    ingest_calendars(mut a, std.json.Cursor.new("{\"items\":[]}"))
+    assert a.store.calendars.len() == 1 && a.store.calendars[0].id == DEVICE_CAL
+    assert a.store.calendars[0].writable && a.sync.background.is_empty()
+}
+
+test "partial read batch failure retains confirmed successes and ignores unknown IDs" {
+    let a = App { bound: "alex@example.test", sample: false, page: .Mail, folder: .Inbox }
+    a.sync.verified = true
+    a.library.book.complete = true
+    for i in 0..4 {
+        insert_ref(mut a.library, MailRef { id: "m$i", flags: Flags { inbox: true, unread: true }, when: i.to_i64() })
+        a.store.mail.push(Mail { id: "m$i", sender: "A", address: "a@example.test", subject: "S", when: i.to_i64(), flags: Flags { inbox: true, unread: true }, labels: ["INBOX", "UNREAD"] })
+    }
+    start_inbox_scan(mut a, false)
+    assert scan_step(mut a)
+    read_all_action(mut a, .ConfirmAll)
+    let job = a.sync.pending.remove(0) ?? return assert_failed()
+    read_result_data(mut a, job, false, "{\"confirmed\":[\"m0\",\"m1\",\"foreign\"]}")
+    assert a.reading.total == 0
+    assert !a.library.entries[0].flags.unread && !a.library.entries[1].flags.unread
+    assert a.library.entries[2].flags.unread && a.library.entries[3].flags.unread
+    assert !a.store.mail[0].flags.unread && !a.store.mail[1].flags.unread
+    assert a.store.mail[2].flags.unread
+    assert a.toast.starts_with("2 confirmed")
+}
+
+test "rekey_mail rewrites cached header and body blocks and replaces only exact IDs in bulk jobs" {
+    provide { Platform } {
+        let a = App { bound: "alex@example.test", sample: false }
+        a.library.transient = true
+        a.library.book.complete = true
+        let m = Mail { id: "i42_80__QUJD", sender: "A", address: "a@example.test", subject: "Moved", when: 1, flags: Flags { inbox: true, trash: true } }
+        let chunk = MailBlock {}
+        assert pack_mail(mut chunk, m, .All, "{\"id\":\"i42_80__QUJD\",\"payload\":{\"body\":{\"data\":\"aGk\"}}}")
+        assert publish_block(mut a.library, move chunk)
+        a.store.mail.push(m)
+        a.undo_id = "i42_80__QUJD"
+        let patch = LabelPatch { ids: ["i42_80__QUJD", "i42_80__QUJDRA"], add: "STARRED", remove: "" }
+        a.sync.pending.push(Job { task: .Bulk, id: "STARRED", aux: "", ids: patch.ids.clone(), request: batch_labels(patch) })
+        rekey_mail(mut a, "i42_80__QUJD", "i99_7__VFJBU0g")
+        assert a.undo_id == "i99_7__VFJBU0g"
+        assert a.sync.pending[0].ids[0] == "i99_7__VFJBU0g" && a.sync.pending[0].ids[1] == "i42_80__QUJDRA"
+        assert a.sync.pending[0].request.body.contains("\"i99_7__VFJBU0g\"") && a.sync.pending[0].request.body.contains("\"i42_80__QUJDRA\"")
+        assert a.library.entries[0].removed
+        let moved_at = a.library.lookup.get_str("i99_7__VFJBU0g") ?? return assert_failed()
+        let moved_ref = expand_ref(a.library, moved_at)
+        assert moved_ref.file > 0 && moved_ref.body > 0
+        // Simulate eviction and reload from disk cache under the new ID.
+        a.store.mail.clear()
+        let hblock = library_read(a.library, MAIL_HEADERS + moved_ref.file.to_i32())
+        let reloaded = cached_header(hblock, moved_ref.clone()) ?? return assert_failed()
+        assert reloaded.id == "i99_7__VFJBU0g" && reloaded.subject == "Moved"
+        let bblock = library_read(a.library, MAIL_BODIES + moved_ref.file.to_i32())
+        let raw_body = cached_payload(bblock, moved_ref.body) ?? return assert_failed()
+        assert field(std.json.Cursor.new(raw_body), "id") == "i99_7__VFJBU0g"
+    }
+}
+
+test "provider_tab skips password reveal when empty and visits it when nonempty" {
+    let a = App { popup: .GoogleClient }
+    open_provider(mut a, .Mailbox, Client {})
+    let f = Frame { p: themed_palette(false, 0), dark: false, w: 800, h: 600, side: 200 }
+    focus_field(mut a.oauth.entry, 0, false)
+    provider_tab(mut a, mut f, false)
+    assert f.control == .None && a.oauth.entry.focus == 2
+    a.oauth.entry.fields[0] = "secret"
+    focus_field(mut a.oauth.entry, 0, false)
+    provider_tab(mut a, mut f, false)
+    assert f.control == .ClientReveal
+    provider_tab(mut a, mut f, false)
+    assert f.control == .None && a.oauth.entry.focus == 2
+
+    a.oauth.page = .Services
+    a.oauth.entry.fields[0] = ""
+    f.control = .None
+    focus_field(mut a.oauth.entry, 0, false)
+    provider_tab(mut a, mut f, false)
+    assert f.control == .None && a.oauth.entry.focus == 6
+    a.oauth.entry.fields[0] = "smtp-secret"
+    focus_field(mut a.oauth.entry, 0, false)
+    provider_tab(mut a, mut f, false)
+    assert f.control == .ClientReveal
+    provider_tab(mut a, mut f, false)
+    assert f.control == .None && a.oauth.entry.focus == 6
+}
+
+test "401 retry on MarkRead retains partial confirmations even if refresh later abandons work" {
+    provide { std.sys.Host, Platform, Network } {
+        let a = App { bound: "alex@example.test", sample: false, page: .Mail, folder: .Inbox }
+        a.sync.verified = true
+        a.sync.refresh = "refresh-tok"
+        a.library.book.complete = true
+        for i in 0..3 {
+            insert_ref(mut a.library, MailRef { id: "m$i", flags: Flags { inbox: true, unread: true }, when: i.to_i64() })
+        }
+        start_inbox_scan(mut a, false)
+        assert scan_step(mut a)
+        read_all_action(mut a, .ConfirmAll)
+        let job = a.sync.pending.remove(0) ?? return assert_failed()
+        finish_request(mut a, move job, Reply { status: 401, data: "{\"confirmed\":[\"m0\"]}" })
+        assert a.reading.done == 1 && !a.library.entries[0].flags.unread && a.library.entries[1].flags.unread
+        assert a.sync.pending.len() == 1 && a.sync.pending[0].ids.len() == 2
+        abandon_work(mut a, 401)
+        assert a.reading.total == 0 && a.toast.starts_with("1 confirmed") && !a.library.entries[0].flags.unread
+    }
+}
+
+test "reply_body_length preserves bounded MarkRead confirmation payloads across failure statuses" {
+    assert reply_body_length(500, 128, false) == 0
+    assert reply_body_length(-1, 128, false) == 0
+    assert reply_body_length(401, 32768, false) == 0
+    assert reply_body_length(500, 32768, true) == 32768
+    assert reply_body_length(-1, 32768, true) == 32768
+    assert reply_body_length(401, 32768, true) == 32768
+    assert reply_body_length(500, 300000, true) == 0
+}
+
+test "partial bulk move failure preserves completed destination IDs and rolls back only unfinished IDs" {
+    provide { std.sys.Host, Platform, Network } {
+        let a = App { bound: "alex@example.test", sample: false }
+        a.store.mail.push(Mail { id: "src_1", sender: "A", address: "a@example.test", subject: "One", when: 1, flags: Flags { inbox: true } })
+        a.store.mail.push(Mail { id: "src_2", sender: "B", address: "b@example.test", subject: "Two", when: 2, flags: Flags { inbox: true } })
+        let job = Job { task: .Bulk, id: "INBOX", aux: "", ids: ["src_1", "src_2"], request: Request { url: "$GMAIL/messages/batchModify" } }
+        finish_request(mut a, move job, Reply { status: 500, data: "{\"confirmed\":[\"src_1\"],\"moved\":[{\"from\":\"src_1\",\"to\":\"dst_1\"}]}" })
+        assert a.store.mail[0].id == "dst_1" && a.store.mail[0].flags.inbox
+        assert a.store.mail[1].id == "src_2" && !a.store.mail[1].flags.inbox
+    }
+}
+
+test "401 Bulk partial failure keeps confirmed IDs and preserves undo for confirmed items" {
+    provide { std.sys.Host, Platform, Network } {
+        let a = App { bound: "alex@example.test", sample: false }
+        a.sync.refresh = "refresh-tok"
+        a.store.mail.push(Mail { id: "s1", sender: "A", address: "a@example.test", subject: "One", when: 1, flags: Flags { inbox: true, starred: true } })
+        a.store.mail.push(Mail { id: "s2", sender: "B", address: "b@example.test", subject: "Two", when: 2, flags: Flags { inbox: true, starred: true } })
+        a.picks.generation = 7
+        a.picks.undo = [LabelPatch { ids: ["s1", "s2"], add: "STARRED", remove: "" }]
+        a.sync.pending.push(Job { task: .Bulk, generation: 7, id: "", aux: "STARRED", ids: ["s1", "s2"], request: batch_labels(LabelPatch { ids: ["s1", "s2"], add: "", remove: "STARRED" }) })
+        let job = Job { task: .Bulk, generation: 7, id: "STARRED", aux: "", ids: ["s1", "s2"], request: Request { url: "$GMAIL/messages/batchModify" } }
+        finish_request(mut a, move job, Reply { status: 401, data: "{\"confirmed\":[\"s1\"]}" })
+        assert a.sync.pending[0].ids.len() == 1 && a.sync.pending[0].ids[0] == "s2"
+        let retry_job = a.sync.pending.remove(0) ?? return assert_failed()
+        reject_many(mut a, retry_job)
+        assert a.store.mail[0].flags.starred && !a.store.mail[1].flags.starred
+        assert a.sync.pending.len() == 1 && a.sync.pending[0].ids.len() == 1 && a.sync.pending[0].ids[0] == "s1"
+        assert a.picks.undo.len() == 1 && a.picks.undo[0].ids.len() == 1 && a.picks.undo[0].ids[0] == "s1"
+    }
+}
+
+test "external clients block tag_message and label writes while detached 401 sets write_failed" {
+    provide { std.sys.Host, Platform, Network } {
+        let a = App { bound: "alex@example.test", sample: false }
+        a.sync.client = Client { id: "alex@example.test", provider: "imap", personal: true }
+        a.store.mail.push(Mail { id: "m1", sender: "A", address: "a@example.test", subject: "S", when: 1, flags: Flags { inbox: true } })
+        a.store.labels.push(Label { id: "fV29yaw", name: "Work" })
+        tag_message(mut a, 0, "fV29yaw", false)
+        assert a.sync.pending.is_empty() && !a.store.mail[0].labels.contains("fV29yaw")
+        label_editor(mut a, true)
+        assert a.popup == .None
+
+        a.sync.detached = true
+        let job = Job { task: .Bulk, retry: true, id: "STARRED", aux: "", ids: ["m1"], request: Request { url: "$GMAIL/messages/batchModify" } }
+        finish_request(mut a, move job, Reply { status: 401, data: "{\"confirmed\":[]}" })
+        assert a.sync.write_failed
+    }
+}
+
+test "pending MarkRead does not suppress automatic spam Modify completion" {
+    provide { std.sys.Host, Platform, Network } {
+        let a = App { bound: "alex@example.test", sample: false }
+        a.store.mail.push(Mail { id: "m1", sender: "A", address: "a@example.test", subject: "Junk", when: 1, flags: Flags { inbox: true, unread: true }, labels: ["INBOX", "UNREAD"] })
+        a.sync.pending.push(Job { task: .MarkRead, ids: ["m1"], request: Request { url: "$GMAIL/messages/batchModify" } })
+        let spam_job = Job { task: .Modify, id: "m1", automatic_spam: true, request: Request { url: "$GMAIL/messages/m1/modify" } }
+        finish_request(mut a, move spam_job, Reply { status: 200, data: "{\"id\":\"m1\",\"labelIds\":[\"SPAM\",\"UNREAD\"]}" })
+        assert a.store.mail[0].flags.spam && !a.store.mail[0].flags.inbox
+    }
+}
+
+test "reconnect preserves separate SMTP password unless outgoing server or username changes" {
+    let saved = Client { id: "alex@example.test", provider: "imap", personal: true,
+        incoming: "imap.example.test:993", outgoing: "smtp.example.test:465",
+        username: "alex", smtp_user: "mailer", smtp_secret: "smtp-only-secret" }
+    let a = App { sample: true }
+    open_provider(mut a, .Mailbox, saved)
+    assert a.oauth.saved_smtp_secret == "smtp-only-secret"
+    assert a.oauth.entry.fields[0].is_empty()
+    assert a.oauth.alternate_password.is_empty()
+}
+
+test "Fastmail defaults to browser sign-in even for custom domains" {
+    let s = App {}
+    open_provider(mut s, .Fastmail, Client {})
+    s.oauth.entry.fields[1] = " alex@example.test "
+    s.oauth.entry.fields[4] = "old-user"
+    let c = fastmail_login(s.oauth.entry.fields) ?? return assert_failed()
+    assert c.id == "alex@example.test" && c.provider == "fastmail" && c.personal
+    assert usable_client(c) && client_provider_page(c) == .Fastmail && provider_name(c) == "Fastmail"
+    assert !provider_transport(c, true) && provider_transport(c, false)
+    assert c.secret.is_empty() && c.username.is_empty()
+    assert c.incoming == "imap.fastmail.com:993" && c.outgoing == "smtp.fastmail.com:465"
+}
+
+test "Fastmail uses its secure mail servers even for custom domains" {
+    let s = App {}
+    open_provider(mut s, .Fastmail, Client {})
+    s.oauth.entry.fields[1] = "alex@example.test"
+    assert server_login(s.oauth.entry.fields).is_none()
+    s.oauth.entry.fields[0] = "test-only"
+    let c = fastmail_login(s.oauth.entry.fields) ?? return assert_failed()
+    assert c.id == "alex@example.test" && c.provider == "imap" && c.personal
+    assert client_provider_page(c) == .Fastmail && provider_name(c) == "Fastmail" && mail_brand(c) == "brand-fastmail"
+    assert provider_transport(c, true)
+    assert c.secret == "test-only"
+    assert c.incoming == "imap.fastmail.com:993" && c.outgoing == "smtp.fastmail.com:465"
+}
+
+test "custom Fastmail logins keep the advanced server form" {
+    let fields: Vec<str> = ["test-only", "alex@example.test", FASTMAIL_IMAP.clone(), FASTMAIL_SMTP.clone(), "", "", "", ""]
+    for i in 4..8 {
+        fields[i] = if i < 6 { "alternate" } else { "https://example.test/collection/" }
+        let c = server_login(fields) ?? return assert_failed()
+        assert client_provider_page(c) == .Mailbox && provider_name(c) == "Mail server"
+        fields[i] = ""
+    }
+}
+
+test "Fastmail asks for an app password while browser sign-in is unavailable" {
+    provide { Platform, Window, Network } {
+        let s = App {}
+        open_provider(mut s, .Fastmail, Client {})
+        s.oauth.entry.fields[1] = "alex@example.test"
+        provider_action(mut s, .ClientSubmit)
+        assert FASTMAIL_BROWSER || s.error == "Enter a Fastmail app password." && s.sync.candidate.is_none()
+    }
+}

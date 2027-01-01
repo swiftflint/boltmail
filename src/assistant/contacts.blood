@@ -1,0 +1,203 @@
+namespace boltmail
+
+// Match on-device only. A model never sees the directory, the candidate
+// list or a synthetic address assembled from a display name.
+@derive(Copy, Eq)
+priv enum PersonSource { Entered, Saved, Other, Sent, Received }
+
+priv struct PersonMatch {
+    name: str, email: str, via: PersonSource, id: str = "", when: i64 = 0, score: i64 = 0
+}
+
+priv struct PersonSearch {
+    query: str = "", matches: Vec<PersonMatch> = [], extra: bool = false,
+    wait_until: i64 = 0, directory: u64 = 0, memory: u64 = 0, header: u64 = 0, count: u64 = 0
+}
+
+priv fn person_label(name: str, email: str) -> str {
+    if name.is_empty() || name.len() > 160 || !clean_preview(name, false) ||
+        name.contains("@") || name.contains("<") || name.contains(">") {
+        let at = email.find("@") ?? email.len()
+        return email[0..at].clone()
+    }
+    clean_line(name)
+}
+
+priv fn directory_visible(s: App, rank: u8) -> bool {
+    let scope = if rank == 3 { FACE_CONTACTS } else { FACE_OTHERS }
+    s.prefs.contact_photos && s.photos.scopes & scope != 0
+}
+
+priv fn person_words(label: str) -> Vec<str> {
+    label.lower().replace(",", " ").replace(".", " ").replace("_", " ").replace("-", " ").split_whitespace()
+}
+
+// A middle name, family-name-first display, or a single Google profile
+// name shouldn't make a full name unsearchable. Partial matches always
+// need an explicit selection. Never construct an address from the words.
+priv fn person_rank(query: str, name: str, address: str) -> i64 {
+    if query.is_empty() { return 0 }
+    let display = name.lower()
+    if display == query { return 50 }
+    let at = address.find("@") ?? address.len()
+    let handle = address[0..at].clone().ascii_lower_str()
+    let words = person_words(display)
+    let wanted = person_words(query)
+    if wanted.is_empty() { return 0 }
+    if wanted.len() > 1 {
+        let all = for word in wanted { if !words.contains(word) { break false } } else { true }
+        if all && wanted[0] != wanted[wanted.len()-1] { return 45 }
+        if wanted == person_words(handle) || std.text.join(wanted, "") == handle { return 30 }
+        if words.len() == 1 && wanted[0] == words[0] && words[0].len() >= 3 { return 15 }
+        return 0
+    }
+    if words.contains(query) { return 40 }
+    if handle == query { return 35 }
+    if query.len() < 3 { return 0 }
+    if display.starts_with(query) || handle.starts_with(query) { return 20 }
+    for word in words { if word.starts_with(query) { return 15 } }
+    0
+}
+
+priv fn person_priority(via: PersonSource) -> i64 {
+    match via { .Saved => 4, .Other => 3, .Sent => 2, .Received => 1, .Entered => 0 }
+}
+
+priv fn offer_person(s: App, mut search: PersonSearch, name: str, address: str,
+    via: PersonSource, id: str, when: i64) {
+    if !email_address(address) || address.eq_ignore_ascii_case(s.store.account) || address.eq_ignore_ascii_case(s.bound) { return }
+    let key = address.ascii_lower_str()
+    if key.contains("noreply") || key.contains("no-reply") || key.contains("do-not-reply") ||
+        key.starts_with("notifications@") || key.starts_with("mailer-daemon@") || key.starts_with("automated@") { return }
+    // A prior message must not supply a different name for a saved contact.
+    if (via is .Received | .Sent) && directory_row(s.photos.directory, key) is .Some(i) &&
+        directory_visible(s, s.photos.directory.people[i].rank) && s.photos.directory.people[i].name_len > 0 { return }
+    let label = person_label(name, address)
+    let weight = person_rank(search.query, label, address)
+    if weight == 0 { return }
+    let score = weight * 10 + person_priority(via)
+    for i in 0..search.matches.len() {
+        let other = search.matches[i]
+        if !other.email.eq_ignore_ascii_case(address) { continue }
+        if other.score > score || other.score == score && other.when >= when { return }
+        let _ = search.matches.remove(i) ?? return
+        break
+    }
+    search.matches.push(PersonMatch { name: move label, email: address.clone(), via, id: id.clone(), score, when })
+    search.matches.sort_by { a, b =>
+        if a.score != b.score { b.score.cmp(a.score) }
+        else if a.when != b.when { b.when.cmp(a.when) }
+        else { a.email.cmp(b.email) }
+    }
+    if search.matches.len() > 4 { search.matches.truncate(4); search.extra = true }
+}
+
+priv fn contact_header(s: App, mut search: PersonSearch, m: Mail) {
+    if !can_read_part(m) || m.bulk || m.automated || m.auth_failed || m.misleading_link ||
+        !m.list_id.is_empty() || !m.unsubscribe.is_empty() || m.report || m.id.is_empty() || m.id.starts_with("local-") { return }
+    if m.flags.sent {
+        for field in [m.recipient.clone(), m.cc.clone()] {
+            if field.is_empty() { continue }
+            for part in field.split(",") {
+                let (name, email) = parse_sender(part.trim())
+                offer_person(s, mut search, name, email, .Sent, m.id, m.when)
+            }
+        }
+    } else if m.verified && m.invite.is_empty() && m.order.is_empty() &&
+        !m.labels.contains("CATEGORY_UPDATES") && !m.labels.contains("CATEGORY_SOCIAL") &&
+        person_rank(search.query, m.sender, m.address) > 0 {
+        let info = mail_insight(s, m)
+        if (info.group is .Reply | .Priority | .Personal) && allowed_excerpt(s, m, info) {
+            offer_person(s, mut search, m.sender, m.address, .Received, m.id, m.when)
+        }
+    }
+}
+
+// A lookup just after sign-in can overlap a paginated directory refresh.
+// Wait only for contact pages, never for avatars or a new network request.
+priv fn pending_directory(s: App) -> bool {
+    if !s.prefs.contact_photos || s.sync.paused || s.photos.directory_ready { return false }
+    if s.photos.active is .Some(job) && (job.kind is .Contacts | .Others) { return true }
+    for job in s.photos.pending { if job.kind is .Contacts | .Others { return true } }
+    false
+}
+
+priv fn waiting_for_people(s: App, people: PersonSearch) -> bool {
+    !people.query.is_empty() && people.wait_until > s.seconds && pending_directory(s)
+}
+
+// Use the same short slices and single decrypted block as mailbox search.
+// Only headers are read. The search never opens mail or marks it read.
+priv fn search_people(s: App, mut lookup: Lookup) -> bool needs { Platform } {
+    if waiting_for_people(s, lookup.people) { return false }
+    if pending_directory(s) || s.prefs.contact_photos && s.photos.unavailable { lookup.incomplete = true }
+    let stop = Platform.millis() + 4
+    let ids = s.library.lookup
+    // A name or handle match always contains the first search word. Skip
+    // unrelated rows before normalizing names or constructing candidates.
+    let words = person_words(lookup.people.query)
+    while lookup.people.directory < s.photos.directory.people.len() {
+        let i = lookup.people.directory
+        if i % 16 == 0 && Platform.millis() >= stop { return false }
+        lookup.people.directory += 1
+        let p = s.photos.directory.people[i]
+        if directory_visible(s, p.rank) && (words.is_empty() || directory_search(p).contains(words[0])) {
+            offer_person(s, mut lookup.people, directory_label(p).to_owned(), directory_email(p).to_owned(),
+                if p.rank == 3 { .Saved } else { .Other }, "", 0)
+        }
+    }
+    while lookup.people.memory < s.store.mail.len() {
+        let i = lookup.people.memory
+        if i % 16 == 0 && Platform.millis() >= stop { return false }
+        lookup.people.memory += 1
+        if lookup.people.count > 0 { lookup.resident.put(s.store.mail[i].id.clone(), true) }
+        contact_header(s, mut lookup.people, s.store.mail[i])
+    }
+    // Full address-book matches need no walk through years of encrypted
+    // history. Prefer those contacts and the current working set. Partial
+    // matches still search the archive before offering a choice.
+    for p in lookup.people.matches {
+        if (p.via is .Saved | .Other) && p.score >= 400 { return true }
+    }
+    while lookup.people.header < lookup.people.count {
+        let i = lookup.people.header
+        if i >= ids.len() || i >= s.library.entries.len() { lookup.incomplete = true; break }
+        if i % 16 == 0 && Platform.millis() >= stop { return false }
+        lookup.people.header += 1
+        let row = s.library.entries[i]
+        if row.removed || row.file == 0 || row.flags.spam || row.flags.trash || row.flags.draft ||
+            row.flags.scheduled || lookup.resident.contains_str(ids.at(i)) { continue }
+        if !row.flags.sent && row.group != focus_code(.Personal).to_u8() && row.group != focus_code(.Reply).to_u8() &&
+            row.group != focus_code(.Priority).to_u8() { continue }
+        if lookup_header(s, mut lookup, i) is .Some(m) { contact_header(s, mut lookup.people, m) }
+        else { lookup.incomplete = true }
+    }
+    true
+}
+
+priv fn matching_source(s: App, who: PersonMatch, m: Mail) -> bool {
+    if m.id != who.id || m.when != who.when { return false }
+    let search = PersonSearch { query: who.name.lower() }
+    contact_header(s, mut search, m)
+    for p in search.matches {
+        if p.via == who.via && p.email == who.email && p.name == who.name { return true }
+    }
+    false
+}
+
+priv fn live_contact(s: App, who: PersonMatch) -> bool needs { Platform } {
+    if !email_address(who.email) { return false }
+    if who.via == .Entered { return true }
+    if who.via is .Saved | .Other {
+        let i = directory_row(s.photos.directory, who.email.ascii_lower_str()) ?? return false
+        let p = s.photos.directory.people[i]
+        return directory_visible(s, p.rank) && (p.rank == 3) == (who.via == .Saved) && directory_email(p) == who.email &&
+            person_label(directory_label(p), directory_email(p)) == who.name
+    }
+    if find_mail(s.store.mail, who.id) is .Some(i) { return matching_source(s, who, s.store.mail[i]) }
+    let i = s.library.lookup.get_str(who.id) ?? return false
+    if s.library.entries[i].removed || s.library.entries[i].file == 0 { return false }
+    let lookup = Lookup { plan: AskPlan {} }
+    let m = lookup_header(s, mut lookup, i) ?? return false
+    matching_source(s, who, m)
+}

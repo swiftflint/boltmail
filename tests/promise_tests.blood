@@ -1,0 +1,111 @@
+namespace boltmail
+
+// 20000 is a Thursday: week_start(20000) == 19996.
+priv fn promise_note(id: str, text: str, when: i64, sent: bool) -> Mail {
+    let m = sample_message(id, if sent { "Alex Morgan" } else { "Priya Bennett" },
+        if sent { "alex@example.com" } else { "priya@example.com" }, "Proofs", bounded(text, 80), text, when, false, false)
+    m.recipient = if sent { "priya@example.com" } else { "alex@example.com" }
+    m.flags = Flags { sent, inbox: !sent }
+    move m
+}
+
+test "a promise needs a commitment and ignores questions, conditions and quoted history" {
+    for text in ["Hi Priya,\n\nI’ll send the contract tomorrow.\n\nAlex", "Thanks! We will get back to you on Friday.",
+        "I'm going to review the draft today.", "Sure. I'll also share\nthe files by Monday."] {
+        assert find_promise(promise_note("a", text, 20000 * DAY, true)).is_some()
+    }
+    for text in ["Should I'll send be a phrase?", "I'll send it if you need it.", "I'll be at the office tomorrow.",
+        "Hawaii will send the form tomorrow.", "Thanks for the update on the contract.",
+        "Great, thanks.\n\nOn Monday Priya wrote:\n> I'll send the contract tomorrow.", "Ok!\n> I will send the files today."] {
+        assert find_promise(promise_note("a", text, 20000 * DAY, true)).is_none()
+    }
+}
+
+test "promise dates follow the day a message was sent" {
+    assert promise_due("I'll send it today.", 20000) == 20000
+    assert promise_due("I'll send it tomorrow.", 20000) == 20001
+    let base = week_start(20000)
+    assert promise_due("I'll send it by Friday.", base + 4) == base + 5
+    assert promise_due("I'll send it on Friday.", base + 5) == base + 12
+    assert promise_due("I'll send it on Monday", base + 4) == base + 8
+    assert promise_due("I'll send it soon.", 20000) == 0
+}
+
+test "open promises separate yours from theirs, settle on delivery and stay done" {
+    let now = 20000 * DAY + 600
+    let store = Store {}
+    store.mail.push(promise_note("mine", "I'll send the contract tomorrow.", now - 3 * DAY, true))
+    store.mail.push(promise_note("theirs", "I will share the final proofs on Monday.", now - DAY, false))
+    store.mail.push(promise_note("old", "I'll send the keys tomorrow.", now - 45 * DAY, true))
+    store.mail.push(promise_note("bulk", "We will send the newsletter tomorrow.", now - DAY, false))
+    store.mail[3].bulk = true
+    let s = App { store, now, seconds: now * 60 }
+    rebuild_mail(mut s)
+    let rows = open_promises(s)
+    assert rows.len() == 2 && rows[0].kind == .Owed && rows[0].index == 0
+    assert rows[1].kind == .Promised && rows[1].index == 1
+    assert promise_line(s, rows[0]).starts_with("Overdue since ")
+    let thanks = promise_note("thanks", "Thanks again!", now - 2 * DAY, true)
+    thanks.thread = "mine"
+    s.store.mail.push(move thanks)
+    rebuild_mail(mut s)
+    assert open_promises(s).len() == 2
+    let sent = promise_note("sent", "The contract is attached.", now - DAY, true)
+    sent.thread = "mine"
+    s.store.mail.push(move sent)
+    rebuild_mail(mut s)
+    assert open_promises(s).len() == 1
+    finish_promise(mut s, 1)
+    finish_promise(mut s, 1)
+    assert open_promises(s).is_empty() && s.prefs.promises_done == ["theirs"]
+    let saved = std.json.decode<Preferences>(std.json.encode(s.prefs))?
+    assert saved.promises_done == ["theirs"] && s.sync.pending.is_empty()
+}
+
+test "calendar notices and automated senders never owe you a promise" {
+    let now = 20000 * DAY + 600
+    let s = App { store: sample_account(now), now, seconds: now * 60 }
+    rebuild_mail(mut s)
+    let rows = open_promises(s)
+    assert rows.len() == 2 && rows[0].kind == .Owed && rows[1].kind == .Promised
+    assert s.store.mail[rows[1].index].sender == "Margaret Lin"
+    assert promise_line(s, rows[0]) == "Due today  ·  I’ll send the final proofs tomorrow."
+}
+
+test "unanswered mail respects the waiting period and later replies" {
+    let now = 20000 * DAY + 600
+    let store = Store {}
+    store.mail.push(promise_note("quiet", "Sharing the quote for the studio.", now - 6 * DAY, true))
+    store.mail.push(promise_note("recent", "A note for the team.", now - 2 * DAY, true))
+    store.mail.push(promise_note("answered", "A second quote.", now - 8 * DAY, true))
+    let reply = promise_note("reply", "Looks good.", now - 7 * DAY, false)
+    reply.thread = "answered"
+    store.mail.push(move reply)
+    let s = App { store, now, seconds: now * 60 }
+    rebuild_mail(mut s)
+    provide { Platform } {
+        assert waiting_ids(s, 5) == ["quiet"]
+        assert waiting_ids(s, 1) == ["recent", "quiet"]
+    }
+}
+
+test "agents need sent access for follow-ups and text access for promise wording" {
+    provide { Platform } {
+        let s = agent_sample()
+        s.store.mail.push(promise_note("mine", "I'll send the contract tomorrow.", s.now - 6 * DAY, true))
+        s.store.mail[s.store.mail.len() - 1].opened = true
+        rebuild_mail(mut s)
+        let none = std.json.Cursor.new("{}")
+        assert invoke_tool(mut s, "mail_waiting", none).failed
+        assert !invoke_tool(mut s, "mail_promises", none).data.contains("\"madeBy\":\"you\"")
+        s.prefs.share_folders = true
+        let hidden = invoke_tool(mut s, "mail_promises", none)
+        assert hidden.data.contains("\"madeBy\":\"you\"") && hidden.data.contains("permission_required")
+        assert !hidden.data.contains("contract") && hidden.data.contains("\"overdue\":true")
+        s.prefs.share_text = true
+        assert invoke_tool(mut s, "mail_promises", none).data.contains("I'll send the contract tomorrow.")
+        let waiting = invoke_tool(mut s, "mail_waiting", std.json.Cursor.new("{\"days\":5}"))
+        assert !waiting.failed && waiting.data.contains("\"daysWaiting\":6")
+        assert invoke_tool(mut s, "mail_waiting", std.json.Cursor.new("{\"days\":0}")).failed
+    }
+}

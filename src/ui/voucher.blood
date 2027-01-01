@@ -1,0 +1,42 @@
+namespace boltmail
+
+priv fn draw_voucher(s: App, mut f: Frame, o: Order) needs { Window } {
+    let p = f.p
+    let h = 183i64
+    if !o.number.is_empty() { h += 26 }
+    if o.expires > 0 { h += 26 }
+    if !o.total.is_empty() && o.total != o.face_value { h += 26 }
+    let r = anchor_rect(s, 336, h)
+    r.y += f.motion.rise
+    overlay(mut f, r)
+    let native = floating(mut f, r, 14, true)
+    let x = r.x + 17
+    let w = r.w - 34
+    let y = r.y
+    avatar(f, o.vendor, if o.verified { o.domain.clone() } else { "" }, x + 14, y + 29, 28)
+    label(o.vendor, x + 38, y + 20, w - 68, 13, 570, p.ink)
+    label(delivery_line(o, day_of(s.now)), x + 38, y + 39, w - 43, 12, 460, delivery_ink(o, p))
+    tool(mut f, x + w - 7, y + 21, "x", "Close", .Dismiss, p.icon)
+    let face = rect(x, y + 60, w, 53)
+    fill(face, 10, blend(p.raised, p.action_ink, 13))
+    let price = if o.face_value.is_empty() { 0i64 } else { std.num.min(110, Window.measure(o.face_value, 16, 580) + 3) }
+    label(voucher_description(o), x + 12, y + 86, w - price - 32, 14, 540, p.ink)
+    if price > 0 { right(o.face_value, x + w - 12 - price, y + 86, price, 16, 580, p.ink) }
+    y += 132
+    if o.expires > 0 {
+        label(if day_of(s.now) > o.expires { "Expired" } else { "Valid until" }, x, y, 95, 13, 440, p.secondary)
+        right(plan_stamp(o.expires), x + 96, y, w - 96, 13, 490, p.ink)
+        y += 26
+    }
+    if !o.total.is_empty() && o.total != o.face_value {
+        label("Order total", x, y, 95, 13, 440, p.secondary)
+        right(o.total, x + 96, y, w - 96, 13, 490, p.ink)
+        y += 26
+    }
+    if !o.number.is_empty() {
+        label("Order", x, y, 74, 13, 440, p.secondary)
+        right(o.number, x + 76, y, w - 76, 12, MONO, p.secondary)
+    }
+    button(mut f, rect(x, r.y + h - 49, w, 33), "View email", .Original)
+    finish_glass(native)
+}

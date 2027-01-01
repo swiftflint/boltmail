@@ -1,0 +1,159 @@
+namespace ruido
+
+@derive(Copy, Eq)
+pub enum Emphasis { Subtle, Normal, Strong }
+
+priv fn includes(level: Emphasis, minimum: Emphasis) -> bool {
+    minimum == .Subtle || level == .Strong || level == minimum
+}
+
+priv fn emphasis_gain(level: Emphasis) -> f64 {
+    match level { .Subtle => 0.8, .Normal => 1.0, .Strong => 1.12 }
+}
+
+priv fn finite(value: f64, fallback: f64) -> f64 {
+    if value.is_finite() { value } else { fallback }
+}
+
+priv fn unit(value: f64) -> f64 { value.clamp(0.0, 1.0) }
+
+@derive(Copy)
+pub struct Envelope {
+    attack: f64 = 0.002
+    decay: f64 = 0.2
+    sustain: f64 = 0.0
+    release: f64 = 0.15
+    hold: f64 = 0.4
+    peak: f64 = 0.2
+}
+
+pub fn Envelope.stretched(env: Envelope, scale: f64) -> Envelope {
+    Envelope {
+        attack: env.attack * scale, decay: env.decay * scale, sustain: env.sustain
+        release: env.release * scale, hold: env.hold * scale, peak: env.peak
+    }
+}
+
+pub fn Envelope.length(env: Envelope) -> f64 {
+    if env.sustain > 0.0 { env.attack + env.hold + env.release } else { env.attack + env.decay }
+}
+
+// Ruido specifies decay and release as time to -60 dB.
+priv fn fall(seconds: f64, duration: f64) -> f64 {
+    (-6.907755278982137 * seconds / duration.max(0.0001)).exp()
+}
+
+pub fn Envelope.value(env: Envelope, elapsed: f64) -> f64 {
+    if elapsed <= 0.0 { return 0.0 }
+    if elapsed < env.attack { return env.peak * elapsed / env.attack }
+    let target = env.sustain * env.peak
+    target + (env.peak - target) * fall(elapsed - env.attack, env.decay)
+}
+
+@derive(Copy)
+pub struct Variation { pitch: f64 = 0.0, level: f64 = 0.0, time: f64 = 0.0 }
+
+@derive(Copy, Eq)
+pub enum Retrigger { Replace, Stack }
+
+pub struct Cue {
+    layers: Vec<Layer>
+    effects: Vec<Effect> = []
+    gain: f64 = 1.0
+    room: f64 = 1.0
+    vary: Variation = Variation {}
+    retrigger: Retrigger = .Replace
+    min_interval: f64 = 0.02
+}
+
+pub struct Theme {
+    name: str
+    cues: Map<str, Cue> = Map.new()
+    gain: f64 = 1.0
+    room: f64 = 1.0
+    space: Option<Effect> = .Some(room())
+}
+
+pub fn Theme.extend(base: Theme, name: str) -> Theme {
+    let derived = base.clone()
+    derived.name = name.clone()
+    move derived
+}
+
+pub fn Theme.define(mut theme: Theme, name: str, move cue: Cue) {
+    theme.cues.insert(name.clone(), move cue)
+}
+
+pub struct Play {
+    emphasis: Emphasis = .Normal
+    volume: f64 = 1.0
+    pitch: f64 = 0.0
+    pan: f64 = 0.0
+    theme: str = ""
+    delay: f64 = 0.0
+    stretch: f64 = 1.0
+}
+
+pub fn Cue.length(cue: Cue, emphasis: Emphasis, stretch: f64) -> f64 {
+    let end = 0.0
+    for layer in cue.layers {
+        for part in layer.parts {
+            if includes(emphasis, part.minimum) {
+                end = end.max((part.offset + part.env.length()) * stretch)
+            }
+        }
+    }
+    end
+}
+
+priv fn active(layer: Layer, emphasis: Emphasis) -> bool {
+    for part in layer.parts {
+        if includes(emphasis, part.minimum) { return true }
+    }
+    false
+}
+
+@derive(Copy)
+priv struct Tails { tail: f64 = 0.0, linger: f64 = 0.0 }
+
+// Inserts lengthen the path. Each send hears the signal at its own position.
+priv fn account(mut tails: Tails, effects: [Effect]) {
+    for fx in effects {
+        if fx.mode == .Insert {
+            tails.linger += fx.tail
+            tails.tail = tails.tail.max(tails.linger)
+        } else if fx.mix > 0.0 {
+            tails.tail = tails.tail.max(tails.linger + fx.tail)
+        }
+    }
+}
+
+priv fn tails_for(cue: Cue, theme: Theme, emphasis: Emphasis) -> Tails {
+    let result = Tails {}
+    for layer in cue.layers {
+        if !active(layer, emphasis) { continue }
+        let group = Tails {}
+        account(mut group, layer.effects)
+        result.tail = result.tail.max(group.tail)
+        result.linger = result.linger.max(group.linger)
+    }
+    account(mut result, cue.effects)
+    if theme.space is .Some(space) && space.mix * theme.room * cue.room > 0.0 {
+        result.tail = result.tail.max(result.linger + space.tail)
+    }
+    result
+}
+
+pub struct RenderOptions {
+    play: Play = Play {}
+    sample_rate: u32 = 48000
+    tail: bool = true
+    seed: u32 = 1
+}
+
+pub fn duration(cue: Cue, theme: Theme, options: RenderOptions) -> f64 {
+    let p = options.play
+    let stretch = finite(p.stretch, 1.0).max(0.1) * (1.0 + cue.vary.time.abs())
+    let tail = if options.tail { tails_for(cue, theme, p.emphasis).tail } else { 0.0 }
+    finite(p.delay, 0.0).max(0.0) + cue.length(p.emphasis, stretch) + tail + 0.05
+}

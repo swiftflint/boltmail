@@ -1,0 +1,111 @@
+namespace boltmail
+
+// An issued voucher is a delivery, but its expiry is never a parcel ETA.
+// Keep only display facts. Redemption codes, PINs and links stay in mail.
+priv fn voucher_ready(text: str) -> bool {
+    for phrase in ["view your gift card", "view gift card", "view your voucher", "view voucher", "view your code",
+        "claim your gift card", "redeem your gift card", "redeem your voucher", "your voucher is ready",
+        "gift card is ready", "here is your gift card", "here's your gift card", "gift card code:",
+        "gift card number:", "voucher code:", "your coupon code:", "redemption code:", "your gift code:",
+        "gift card has been issued", "voucher has been issued"] {
+        if text.contains(phrase) { return true }
+    }
+    false
+}
+
+priv fn voucher_title(value: str) -> str {
+    let name = clean_line(value)
+    let lower = name.ascii_lower_str()
+    let end = name.len()
+    for stop in [" code", " pin", " gift card number", " voucher number", " number:", " redeem", " valid until",
+        " expires", " serial", " claim", " https:", " http:", " value:", " denomination:", " #"] {
+        let i = lower.find(stop) ?? continue
+        end = std.num.min(end, i)
+    }
+    let safe = name[0..end].trim()
+    if safe.len() > 84 || safe.starts_with("#") || lower.starts_with("code") || lower.starts_with("pin") ||
+        lower.starts_with("redeem") || lower.starts_with("view your") || safe.contains(":") { return "" }
+    // Never use an opaque redemption token as a product.
+    for word in safe.split_whitespace() {
+        let n = 0u64
+        for c in word.chars() { if c >= 48 && c <= 57 { n += 1 } }
+        if n >= 7 || n > 2 && word.len() > 9 && plan_amount(word).is_empty() { return "" }
+    }
+    product_name(safe)
+}
+
+priv fn voucher_amount(body: str, item: str) -> str {
+    let next = false
+    for raw in body.split("\n") {
+        let line = clean_line(raw)
+        if line.is_empty() { continue }
+        let lower = line.ascii_lower_str()
+        let labelled = lower.starts_with("value:") || lower.starts_with("face value") ||
+            lower.starts_with("gift card value") || lower.starts_with("card value") ||
+            lower.starts_with("voucher value") || lower.starts_with("denomination") || lower == "value"
+        if next || labelled {
+            let amount = plan_amount(line)
+            if !amount.is_empty() { return amount }
+        }
+        next = labelled && (line.ends_with(":") || line.len() <= 16)
+    }
+    plan_amount(item)
+}
+
+priv fn digital_item(name: str) -> bool {
+    let lower = name.ascii_lower_str()
+    lower.contains("gift card") || lower.contains("giftcard") || lower.contains("e-gift") ||
+        lower.contains("voucher") || lower.contains("coupon") || lower.contains("gift code")
+}
+
+priv fn classify_voucher(mut o: Order, m: Mail, body: str, text: str) {
+    if !o.verified || !o.tracking.is_empty() || !o.carrier.is_empty() || o.stage == PACKED || o.stage == SHIPPED ||
+        text.contains("physical gift card") || text.contains("shipped via") || text.contains("shipping address") { return }
+    let seller = o.domain == "bitrefill.com"
+    let title = if !o.items.is_empty() { o.items[0].name.clone() } else { "" }
+    let ready = voucher_ready(text)
+    let named = digital_item(m.subject) || digital_item(title)
+    let instant = seller && !text.contains("top-up") && !text.contains("top up") && !text.contains("esim") &&
+        !text.contains("bill payment") && !title.is_empty()
+    if !instant && !named && !(seller && ready) { return }
+    if !seller && !ready && !text.contains("digital gift") && !text.contains("e-gift") &&
+        !text.contains("digital voucher") && !text.contains("delivered by email") { return }
+    let pending = text.contains("awaiting payment") || text.contains("payment pending") ||
+        text.contains("pending payment") || text.contains("payment failed") || text.contains("unpaid") ||
+        text.contains("being processed") || text.contains("processing your order") || text.contains("still processing") ||
+        text.contains("will be sent") || text.contains("will be delivered") || text.contains("not yet available") ||
+        text.contains("not ready") || text.contains("not been delivered") || text.contains("payment is pending") ||
+        text.contains("payment is being confirmed") || text.contains("still pending") || text.contains("not yet sent") || text.contains("not delivered")
+    let confirmed = seller && (text.contains("order confirmation") || text.contains("order confirmed") ||
+        text.contains("your order has been completed") || text.contains("order completed") ||
+        text.contains("purchase successful") || text.contains("confirmed your order") ||
+        text.contains("order receipt") || text.contains("payment received") ||
+        !o.number.is_empty() && (m.subject.ascii_lower_str().contains("confirmed") || m.subject.ascii_lower_str().contains("receipt")))
+    if o.number.is_empty() && !ready && !confirmed { return }
+    o.digital = true
+    if !closed_shipment(o) {
+        o.stage = if !pending && (ready || confirmed || o.stage == DELIVERED) { DELIVERED } else { ORDERED }
+        o.note = ""
+    }
+    let name = voucher_title(title)
+    o.face_value = voucher_amount(body, name)
+    if !o.face_value.is_empty() { name = name.replace(o.face_value, "").trim().trim_matches("-").trim() }
+    if name.is_empty() { name = "Digital gift card" }
+    o.items = [Item { name }]
+    for marker in ["valid until", "valid through", "expires on", "expiry date", "expiration date", "redeem by"] {
+        let expiry = plan_date(text, marker, day_of(m.when))
+        if expiry > 0 { o.expires = expiry; break }
+    }
+    o.link = ""
+    o.start = 0
+    o.end = 0
+    o.estimate_at = 0
+    o.all_day = false
+    o.rescheduled_at = 0
+}
+
+priv fn voucher_description(o: Order) -> str {
+    if o.items.is_empty() { return "Digital gift card" }
+    let name = o.items[0].name
+    if digital_item(name) { name.clone() } else { "$name gift card" }
+}

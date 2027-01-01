@@ -1,0 +1,245 @@
+namespace boltmail
+
+priv fn pending_example(book: AccountBook, n: u64, lane: i32) -> PendingMailbox {
+    let item = book.items[n]
+    let s = App { sample: false, bound: item.login.account.clone() }
+    s.sync = Sync { detached: true, lane, storage: item.login.storage.clone(),
+        bucket: item.login.bucket.clone(), subject: item.subject.clone() }
+    PendingMailbox { state: move s, directory: item.directory.clone() }
+}
+
+test "inactive indexing requires a verified cached mailbox and a dedicated lane" {
+    let s = test_standby()
+    s.accounts.book.items[0].cache_mail = true
+    s.accounts.background.boxes[0] = PassiveMailbox { token: "synthetic", expires: 1000 }
+    assert index_candidate(s, 0).is_none()
+    s.accounts.background.boxes[0].verified = true
+    assert index_candidate(s, 1) == .Some(0)
+    let w = AccountWrites { index: .Some(pending_example(s.accounts.book, 0, 1)) }
+    assert switch_lane(w, 0, true, .None) == 2
+    s.accounts.background.boxes[0].writing = true
+    assert index_candidate(s, 0).is_none()
+    s.accounts.background.boxes[0].writing = false
+    s.accounts.target = .Some(0)
+    assert index_candidate(s, 0).is_none()
+}
+
+test "standby import advances the owner's cursor without opening a reader or sending writes" {
+    provide { Platform } {
+        let s = test_standby()
+        let owner = pending_example(s.accounts.book, 0, 1).state
+        owner.sync.verified = true
+        owner.library.transient = true
+        owner.seed.background = true
+        let listing = Job { task: .Folder, id: "initial", request: Request { url: "" } }
+        index_reply(mut owner, listing, Reply { status: 200, data: r#"{"messages":[{"id":"m1"}]}"# })
+        let batch = owner.sync.background.remove(0)?
+        assert batch.ids == ["m1"] && seed_job(batch)
+        index_reply(mut owner, batch, Reply { status: 429, data: "", retry_after: 71 })
+        assert owner.seed.wake == owner.seconds + 71 && owner.seed.remaining == ["m1"]
+        owner.seconds += 71
+        wake_import(mut owner)
+        let retry = owner.sync.background.remove(0)?
+        index_reply(mut owner, retry, Reply { status: 200, data: "--a\r\nContent-Type: application/http\r\n\r\nHTTP/1.1 404 Missing\r\n\r\n{}\r\n--a--\r\n" })
+        assert owner.library.book.complete && owner.sync.pending.is_empty() && owner.sync.background.is_empty()
+        assert s.library.entries.is_empty() && s.bound == "b@example.test"
+    }
+}
+
+test "inactive calendar throttling keeps discovery and paginated events in place while mail continues" {
+    provide { Platform } {
+        let s = test_standby()
+        let owner = pending_example(s.accounts.book, 0, 1).state
+        owner.seconds = 1000
+        owner.sync.verified = true
+        request_calendars(mut owner)
+        let list = owner.sync.background.remove(0)?
+        index_reply(mut owner, list, Reply { status: 429, data: "", retry_after: 83 })
+        assert owner.sync.calendar_limit == 1083 && owner.sync.background.len() == 1
+        assert owner.sync.archive.cursor == 0 && owner.sync.archive.failures == 0
+        owner.sync.background.push(Job { task: .Message, id: "a", request: message_get("a", true), background: true })
+        let wake = 0i64
+        assert ready_request(owner, owner.sync.background, mut wake) == .Some(1) && wake == 1083
+        owner.sync.background.clear()
+        owner.seconds = 1083
+        archive_request(mut owner, "holidays", 0, 90, "nextpage", 2)
+        let page = owner.sync.background.remove(0)?
+        index_reply(mut owner, page, Reply { status: 403, data: r#"{"error":{"errors":[{"reason":"rateLimitExceeded"}]}}"# })
+        assert owner.sync.background.len() == 1 && owner.sync.background[0].page == 2
+        assert owner.sync.background[0].request.url.contains("nextpage") && owner.sync.archive.cursor == 0
+        assert ready_request(owner, owner.sync.background, mut wake).is_none()
+        owner.seconds = owner.sync.calendar_limit
+        assert ready_request(owner, owner.sync.background, mut wake) == .Some(0)
+        assert owner.toast.is_empty() && owner.library.book.budget.limited_until == 0
+    }
+}
+
+test "inactive indexing resumes interrupted calendar discovery without requesting the foreground view" {
+    provide { Platform } {
+        let s = test_standby()
+        let owner = pending_example(s.accounts.book, 0, 1).state
+        owner.sync.verified = true
+        request_calendars(mut owner)
+        let list = owner.sync.background.remove(0)?
+        index_reply(mut owner, list, Reply { status: 200, data: r#"{"items":[{"id":"h","summary":"Holidays","selected":true}]}"# })
+        assert owner.store.calendars.len() == 1 && owner.store.calendars[0].visible
+        assert owner.sync.archive.next == owner.seconds
+        assert owner.sync.pending.is_empty() && owner.sync.background.is_empty()
+        assert s.store.calendars.is_empty()
+    }
+}
+
+test "rapid switches use one lane per live mailbox and reuse settled channels" {
+    let s = test_standby()
+    let w = AccountWrites {}
+    assert switch_lane(w, 0, false, .None) == 0
+    assert switch_lane(w, 0, true, .None) == 1
+    w.sessions.push(pending_example(s.accounts.book, 0, 0))
+    let owner = pending_owner(w, s.accounts.book, 0)
+    assert owner == .Some(0) && pending_owner(w, s.accounts.book, 1).is_none()
+    assert switch_lane(w, 1, true, owner) == 0
+    w.sessions.push(pending_example(s.accounts.book, 1, 1))
+    w.draining.push(2)
+    assert switch_lane(w, 3, true, .None) == 4
+    let _ = w.sessions.remove(0) ?? return assert_failed()
+    assert switch_lane(w, 3, true, .None) == 0
+    assert switch_lane(w, 3, false, pending_owner(w, s.accounts.book, 1)) == 1
+}
+
+test "a pending write follows a reordered account but never a replacement login or storage profile" {
+    let book = test_book()
+    let w = AccountWrites {}
+    w.sessions.push(pending_example(book, 1, 1))
+    let _ = book.items.remove(0) ?? return assert_failed()
+    assert pending_owner(w, book, 0) == .Some(0) && pending_owner(w, book, 1).is_none()
+    for case in 0..5 {
+        let copy = book.clone()
+        if case == 0 { copy.items[0].login.account = "other@example.test" }
+        if case == 1 { copy.items[0].subject = "different" }
+        if case == 2 { copy.items[0].login.storage = "rotated" }
+        if case == 3 { copy.items[0].login.bucket = "other" }
+        if case == 4 { copy.items[0].directory = "other" }
+        assert pending_owner(w, copy, 0).is_none()
+    }
+}
+
+test "switching while marking read retains the edit and cancels the rest of the old view" {
+    let s = test_standby()
+    s.sync.verified = true
+    s.sync.token = "local-token"
+    s.sync.expires = 1200
+    s.sync.email = s.bound.clone()
+    s.sync.active = .Some(Job { task: .Modify, id: "shared", request: Request { url: "test" } })
+    enqueue(mut s, Job { task: .History, request: Request { url: "history" } })
+    enqueue(mut s, Job { task: .SaveDraft, request: Request { url: "draft" } })
+    enqueue(mut s, Job { task: .Batch, request: Request { url: "batch" }, background: true })
+    choose_account(mut s, 0)
+    assert s.accounts.target == .Some(0) && s.toast.is_empty()
+    s.sync.detached = account_writing(s)
+    park_mailbox(mut s, 1)
+    assert s.accounts.background.boxes[1].writing && s.accounts.background.boxes[1].token.is_empty()
+    s.accounts.book.current = 0
+    assert standby_due(mut s.accounts, 400000).is_none()
+    detach_writes(mut s)
+    assert s.accounts.book.items.is_empty() && s.sync.token == "local-token"
+    assert fetching(s.sync, .Modify, "shared")
+    assert s.sync.pending.len() == 1 && s.sync.background.is_empty()
+    let job = next_request(mut s) ?? return assert_failed()
+    assert job.task == .SaveDraft && next_request(mut s).is_none()
+}
+
+test "an expired access token retries once on the detached owner's channel" {
+    provide { Platform, Network, std.sys.Host } {
+        let s = test_standby()
+        s.sync.verified = true
+        s.sync.refresh = "owner-refresh"
+        s.sync.token = "expired"
+        s.sync.client = Client { id: "test.apps.googleusercontent.com", personal: true }
+        s.sync.detached = true
+        let job = Job { task: .Modify, request: Request { url: "$GMAIL/messages/shared/modify" }, id: "shared" }
+        finish_request(mut s, move job, Reply { status: 401, data: "" })
+        assert s.sync.token.is_empty() && !s.sync.write_failed
+        let refresh = pick_request(mut s) ?? return assert_failed()
+        assert refresh.task == .Refresh && refresh.request.body.contains("owner-refresh")
+        finish_request(mut s, move refresh, Reply { status: 200, data: r#"{"access_token":"new","refresh_token":"rotated"}"# })
+        assert s.sync.token == "new" && s.sync.refresh == "rotated"
+        let retry = pick_request(mut s) ?? return assert_failed()
+        assert retry.task == .Modify && retry.id == "shared" && retry.retry
+        finish_request(mut s, move retry, Reply { status: 401, data: "" })
+        assert s.sync.write_failed && s.sync.paused && s.sync.pending.is_empty() && !account_writing(s)
+    }
+}
+
+test "a detached edit waits for the correct Gmail profile and rejects a different identity" {
+    provide { Platform, Network, std.sys.Host } {
+        let s = test_standby()
+        s.sync.detached = true
+        s.sync.token = "fresh"
+        s.sync.expires = 200
+        enqueue(mut s, Job { task: .Send, id: "shared", request: Request { url: "send" } })
+        let profile = pick_request(mut s) ?? return assert_failed()
+        assert profile.task == .Profile && s.sync.pending.len() == 1
+        finish_request(mut s, move profile, Reply { status: 200, data: r#"{"emailAddress":"a@example.test"}"# })
+        assert s.sync.paused && !s.sync.verified && s.sync.write_failed && !account_writing(s)
+    }
+}
+
+test "a pending scheduled send can be opened but cannot be edited or submitted twice" {
+    provide { Platform } {
+        let s = test_standby()
+        s.queue.push(Queued { id: "shared", draft: Draft { subject: "Draft" }, when: 99, held: true })
+        s.accounts.background.active = .Send
+        s.accounts.background.owner = "a@example.test"
+        s.accounts.background.id = "shared"
+        assert !sending_now(s, "shared")
+        s.accounts.background.owner = s.bound.clone()
+        assert sending_now(s, "shared") && !sending_now(s, "other")
+        cancel_queued(mut s, 0)
+        assert s.queue.len() == 1 && s.page == .Mail
+        s.accounts.background.active = .Idle
+        assert receive_selected(mut s, .Send, Reply { status: 503, data: "" })
+        assert !sending_now(s, "shared") && s.queue[0].held && next_outgoing(s.queue) == 0
+        assert s.toast.contains("on hold") && !account_writing(s)
+    }
+}
+
+test "a returning account uses its in-flight standby refresh before requesting any other token" {
+    provide { Platform } {
+        let s = test_standby()
+        s.accounts.background.active = .Refresh
+        s.accounts.background.owner = s.bound.clone()
+        enqueue(mut s, Job { task: .Profile, request: Request { url: "$GMAIL/profile" }, id: "resume" })
+        assert pick_request(mut s).is_none() && s.sync.pending.len() == 1
+        s.accounts.background.active = .Idle
+        let reply = Reply { status: 200, data: r#"{"access_token":"standby-token","expires_in":3600}"# }
+        assert !receive_selected(mut s, .Refresh, reply)
+        let profile = pick_request(mut s) ?? return assert_failed()
+        assert profile.task == .Profile && !s.sync.verified && s.sync.token == "standby-token"
+    }
+}
+
+test "inactive refresh keeps omitted scopes and drops bulk access on an explicit reduction" {
+    provide { Platform } {
+        let s = test_standby()
+        s.accounts.book.items[0].login.can_imap = true
+        assert passive_refresh(mut s, 0, std.json.Cursor.new(r#"{"access_token":"one"}"#))
+        assert s.accounts.book.items[0].login.can_imap
+        assert passive_refresh(mut s, 0, std.json.Cursor.new(r#"{"access_token":"two","scope":"openid email"}"#))
+        assert !s.accounts.book.items[0].login.can_imap && !s.accounts.book.items[0].login.imap
+        assert !s.accounts.background.boxes[0].verified
+    }
+}
+
+test "only pending IMAP slices need a subsecond standby wake" {
+    provide { Platform } {
+        let s = test_standby()
+        let p = pending_example(s.accounts.book, 0, 1)
+        p.retry_at = s.seconds + 2
+        p.state.index_budget.resume = Platform.millis() + 150
+        let w = AccountWrites { index: .Some(p.clone()) }
+        assert write_wait(s, w, 3000) == 2000 - s.fraction
+        p.state.seed.bulk.window.left = 2
+        w.index = .Some(move p)
+        assert write_wait(s, w, 3000) <= 150
+    }
+}

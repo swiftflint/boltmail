@@ -1,0 +1,132 @@
+namespace boltmail
+
+test "week spans adjacent years and appointments split at midnight" {
+    let day = date_key("2026-12-31") ?? 0
+    let (first, last) = bounds(day, .Week)
+    assert iso(first) == "2026-12-27" && iso(last) == "2027-01-03"
+    let events: Vec<Event> = [
+        Event { start: -30, end: 60 }, Event { start: 30, end: 120 },
+        Event { start: 60, end: 180 }, Event { start: 200, end: 215 },
+        Event { start: 0, end: 1440, all_day: true }
+    ]
+    let slots = day_slots(events, 0)
+    assert slots.len() == 4 && slots[0].first == 0
+    assert slots[0].columns == 2 && slots[1].col == 1
+    assert slots[2].columns == 2 && slots[2].col == 0 && slots[3].columns == 1
+}
+
+test "local repeats, hidden calendars and delivery overlays" {
+    let day = date_key("2026-11-30") ?? 0
+    let e = Event { id: "one", title: "Lunch", start: day * DAY + 720, end: day * DAY + 780, repeat: "DAILY" }
+    let o = Order { key: "groceries", vendor: "Albert Heijn", start: day * DAY + 1080, end: day * DAY + 1200 }
+    let list = appointments([e.clone()], [o.clone()], [], day, .Week)
+    assert list.len() == 7 && list[1].source_order == "groceries"
+    let hidden = Calendar { id: "primary", name: "Me", visible: false }
+    assert appointments([e.clone()], [o], [hidden], day, .Month).len() == 1
+    assert validate_event(e).is_empty() && time_range(e) == "12:00–13:00"
+    assert !validate_event(Event { title: "bad", start: 100, end: 0 }).is_empty()
+}
+
+test "striped delivery columns stay narrow and can share a lane without covering a longer meeting" {
+    let events: Vec<Event> = [
+        Event { id: "work", start: 540, end: 720 },
+        Event { id: "order1", start: 555, end: 600, source_order: "1" },
+        Event { id: "order2", start: 600, end: 660, source_order: "2" },
+        Event { id: "order3", start: 620, end: 640, source_order: "3" },
+        Event { id: "work2", start: 710, end: 735 },
+        Event { id: "late", start: 760, end: 800 }
+    ]
+    let grid = index_calendar(events, 0, .Day)
+    let timed = grid[0].timed
+    assert timed.len() == 6 && timed[0].bars == 2 && timed[0].columns == 4
+    assert timed[1].col == timed[2].col && timed[3].col != timed[2].col
+    assert timed[0].col != timed[4].col && timed[5].bars == 0 && timed[5].columns == 1
+}
+
+test "day indexing clips overnight and month-spanning appointments and bounds dense month cells" {
+    let (a, b) = bounds(20, .Month)
+    let mail: Vec<Event> = []
+    mail.push(Event { start: a * DAY - 1, end: a * DAY + 1 })
+    for i in 0..55 {
+        mail.push(Event { title: "show $i", start: (a + 3) * DAY, end: (b + 2) * DAY, all_day: true })
+    }
+    let month = index_calendar(mail, 20, .Month)
+    assert month.len() == 42 && month[0].count == 1 && month[1].count == 0
+    assert month[41].count == 55 && month[41].cards.len() == 36 && month[41].timed.is_empty()
+    let day = index_calendar(mail, a, .Day)
+    assert day.len() == 1 && day[0].timed[0].first == 0 && day[0].timed[0].last == 1
+}
+
+test "the miniature month can cross years without fetching or changing the visible week" {
+    let day = date_key("2026-12-31") ?? return assert_failed()
+    let s = App { page: .Calendar, day, w: 1160, h: 728 }
+    browse_month(mut s, 1)
+    assert iso(mini_month(s)) == "2027-01-01"
+    assert calendar_week(day) == 53 && calendar_week(day + 4) == 1
+    assert s.day == day && s.sync.pending.is_empty()
+    select_mini_day(mut s, day + 4)
+    assert s.day == day + 4 && s.mini.offset == 0 && s.period == .Week
+    assert s.calendar_days.len() == 7 && grid_time(s, 48, 340).is_none()
+    assert grid_time(s, grid_left(s), GRID_TOP) == .Some(week_start(s.day) * DAY + s.cal_scroll)
+    assert sidebar(s) == 234
+    s.prefs.calendar_collapsed = true
+    assert sidebar(s) == 8 && !s.prefs.collapsed
+    s.prefs.calendar_collapsed = false
+    s.w = 560
+    assert sidebar(s) == 8 && grid_time(s, 64, GRID_TOP).is_some()
+}
+
+test "calendar source toggles are independent and include real color and mail layers" {
+    let s = App { page: .Calendar, day: 0 }
+    s.store.calendars = [Calendar { id: "family", name: "Family", color: "#b85EC2" }, Calendar { id: "holidays", name: "Holidays" }]
+    s.store.events = [Event { id: "personal", calendar: "family", start: 5, end: 70 }]
+    s.store.orders = [Order { key: "groceries", vendor: "Store", start: 120, end: 300 }]
+    rebuild_calendar(mut s)
+    assert calendar_rgb(s.store.calendars[0].color) == .Some(0xb85ec2)
+    assert calendar_rgb("#zzaaaa").is_none() && calendar_rgb("#fff").is_none()
+    assert s.shown.len() == 2
+    toggle_calendar(mut s, 0)
+    assert s.shown.len() == 1 && s.shown[0].source_order == "groceries"
+    toggle_calendar(mut s, 2)
+    toggle_calendar(mut s, 3)
+    assert s.shown.is_empty() && s.prefs.hidden.contains(MAIL_CAL)
+    toggle_calendar(mut s, 999)
+    assert s.shown.is_empty()
+    toggle_calendar(mut s, 0)
+    assert s.shown.len() == 1 && s.shown[0].id == "personal" && s.store.calendars[1].visible
+    s.popup = .CalendarViews
+    let items = menu_entries(s)
+    assert items.len() == 4 && items[1].checked && items[2].action == .Period(.Month)
+}
+
+test "day navigation reveals hidden meetings once without overriding a scroll" {
+    let s = App { page: .Calendar, day: 2, period: .Day, cal_scroll: 900, h: 708 }
+    s.store.calendars = [Calendar { id: "c", name: "Work" }]
+    s.store.events = [
+        Event { id: "noon", calendar: "c", start: 2 * DAY + 720, end: 2 * DAY + 780 },
+        Event { id: "early", calendar: "c", start: 3 * DAY + 15, end: 3 * DAY + 90 }
+    ]
+    navigate_calendar(mut s)
+    assert s.cal_scroll == 600 && s.reveal_day.is_none()
+    s.cal_scroll = 540
+    navigate_calendar(mut s)
+    assert s.cal_scroll == 540
+    s.cal_scroll = 900
+    rebuild_calendar(mut s)
+    assert s.cal_scroll == 900
+    select_mini_day(mut s, 3)
+    assert s.cal_scroll == 0
+    s.sample = false
+    select_mini_day(mut s, 4)
+    assert s.reveal_day == .Some(4)
+    s.store.events.push(Event { id: "late", calendar: "c", start: 4 * DAY + 1395, end: 5 * DAY })
+    rebuild_calendar(mut s)
+    assert s.cal_scroll == grid_extent(s.h) && s.reveal_day.is_none()
+    select_mini_day(mut s, 5)
+    let f = Frame { p: palette(true), dark: true, w: 1140, h: 708, side: 234, extent: grid_extent(708) }
+    assert scroll_by(mut s, f, Input { x: 500, y: 440, delta: -90 })
+    let manual = s.cal_scroll
+    s.store.events.push(Event { id: "new", calendar: "c", start: 5 * DAY + 60, end: 5 * DAY + 90 })
+    rebuild_calendar(mut s)
+    assert s.cal_scroll == manual && s.reveal_day.is_none()
+}

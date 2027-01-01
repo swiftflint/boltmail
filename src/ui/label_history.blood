@@ -1,0 +1,53 @@
+namespace boltmail
+
+priv fn label_progress(s: App, mut f: Frame, x: i64, y: i64, end: i64) needs { Window } {
+    let n = s.library.entries.len()
+    let book = s.library.book
+    let model = active_engine(s.ai)
+    let available = !s.sample && !s.library.transient && n > 0 && model != .Rules && (model != .Automatic || s.ai.apple == .Ready)
+    let running = available && older_enabled(s)
+    let done = std.num.min(book.analyzed, n)
+    let progress = running && done < n
+    let messages = if n == 1 { "1 message" } else { "${sync_number(n)} messages" }
+    let caption = if repairing(s) {
+        "Updating local labels · ${sync_number(book.relabel - 1)} of ${sync_number(n)}"
+    } else if progress || book.history_paused && available {
+        let state = if progress { "Reviewing history" } else { "History paused" }
+        "$state · ${sync_number(done)} of ${sync_number(n)}"
+    } else if n == 0 { "Label incoming mail and summarize messages you open." }
+    else if running { "History up to date · $messages checked" }
+    else { "Local labels · $messages" }
+    let control = available && (!running || progress)
+    let width = end - x - if control { 135i64 } else { 0i64 }
+    label("Labels & highlights", x, y, width, 15, 560, f.p.ink)
+    label(caption, x, y + 23, width, 13, 420, f.p.secondary)
+    if control {
+        let text = if progress { "Pause" } else if book.history_paused { "Resume" } else { "Label history" }
+        let w = Window.measure(text, 13, 520) + 32
+        button(mut f, rect(end - w, y - 5, w, 32), text, .LabelHistory)
+    }
+}
+
+priv fn history_sheet(s: App, mut f: Frame) needs { Window } {
+    tint(rect(0, 0, f.w, f.h), 14, 0x000000, if f.dark { 88 } else { 42 })
+    let p = f.p
+    let provider = active_engine(s.ai)
+    let r = rect((s.w - 420) / 2, (s.h - 228) / 2 + f.motion.rise, 420, 228)
+    overlay(mut f, r)
+    let glass = floating(mut f, r, 18, true)
+    let x = r.x + 22
+    let y = r.y
+    let w = r.w - 44
+    model_mark(f, provider, x + 14, y + 34)
+    label("Label older mail with ${engine_name(provider)}?", x + 41, y + 34, w - 41, 16, 580, p.ink)
+    label("Shares sender names, subjects and short previews", x, y + 78, w, 13, 440, p.ink)
+    label("from older mail. Recognized sign-in codes stay local.", x, y + 98, w, 13, 440, p.ink)
+    let n = sync_number(std.num.max(s.library.entries.len(), s.library.book.total))
+    label("Mailbox size · $n   ·   Usage charges may apply.", x, y + 130, w, 12, 460, p.secondary)
+    let detail = if batch_engine(provider) { "Up to $LABEL_LIMIT messages per request. Pause anytime." }
+        else { "One request per eligible message. Pause anytime." }
+    label(detail, x, y + 149, w, 12, 460, p.secondary)
+    cancel_button(mut f, rect(x + w - 222, y + 175, 88, 33), .Dismiss)
+    button(mut f, rect(x + w - 128, y + 175, 128, 33), "Label history", .ApproveHistory)
+    finish_glass(glass)
+}

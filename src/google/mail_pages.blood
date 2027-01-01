@@ -1,0 +1,103 @@
+namespace boltmail
+
+priv fn request_folder(mut s: App) {
+    if indexed_folder(s) { return }
+    let index = if s.pager.tokens.is_empty() { 0u64 } else { s.pager.current.index }
+    request_mail_page(mut s, index)
+}
+
+priv fn request_mail_page(mut s: App, index: u64) {
+    if s.sample || (index > 0 && index >= s.pager.tokens.len()) { return }
+    if s.sync.paused {
+        if index != s.pager.current.index { notice(mut s, "Reconnect to open this page") }
+        return
+    }
+    let folder = active_folder(s)
+    let query = if folder == .Search { s.query.clone() } else if folder == .Labelled { s.label_view.clone() } else { "" }
+    if folder == .Labelled && !valid_id(query) { return }
+    let token = if index == 0 { "" } else { s.pager.tokens[index].clone() }
+    retire_listing(mut s)
+    s.pager.load = PageLoad { busy: true, target: MailSlice { index } }
+    let request = list_request(folder, query, token, s.unread)
+    if external_client(s.sync.client) && folder == .Search {
+        request.url.push("&term=${encode(query)}")
+        if s.unread { request.url.push("&unread=1") }
+    }
+    let job = Job { task: .Folder, folder, request, query, id: "page", generation: s.sync.mailbox, page: index }
+    enqueue(mut s, move job)
+}
+
+// Commit the cursor and IDs together once headers arrive. Until then the
+// existing page remains readable, including after a cancelled or failed load.
+priv fn commit_mail_page(mut s: App) {
+    if !s.pager.load.busy { return }
+    let load = std.mem.replace(mut s.pager.load, PageLoad {})
+    let at = load.target.index
+    if s.pager.tokens.is_empty() { s.pager.tokens.push("") }
+    if at >= s.pager.tokens.len() { return }
+    if at > s.pager.current.index && load.target.ids.is_empty() && load.next.is_empty() {
+        s.pager.tokens.truncate(at)
+        s.pager.recent.retain { item => item.index < at }
+        return
+    }
+    s.pager.recent.retain { item => item.index != at }
+    show_mail_slice(mut s, move load.target)
+    // A changed continuation invalidates only the pages that depended on it.
+    if at + 1 == s.pager.tokens.len() || s.pager.tokens[at + 1] != load.next {
+        s.pager.tokens.truncate(at + 1)
+        if !load.next.is_empty() && !s.pager.tokens.contains(load.next) { s.pager.tokens.push(move load.next) }
+        s.pager.recent.retain { item => item.index <= at }
+    }
+    if at == 0 && s.pager.tokens.len() == 1 && active_folder(s) == .Drafts {
+        let stale: Vec<str> = []
+        for m in s.store.mail {
+            if m.flags.draft && !s.pager.current.ids.contains(m.id) { stale.push(m.id.clone()) }
+        }
+        remove_headers(mut s, stale)
+    }
+}
+
+priv fn page_failure(mut s: App, job: Job) {
+    if !page_job(job) || job.generation != s.sync.mailbox || !s.pager.load.busy { return }
+    if job.task == .Metadata && s.pager.load.waiting > 1 { s.pager.load.waiting -= 1; return }
+    s.pager.load = PageLoad {}
+    if job.task == .Metadata { notice(mut s, "Couldn’t load this page. Try again.") }
+}
+
+priv fn matches_live_view(s: App, m: Mail) -> bool {
+    if !in_folder(m, s.folder) || (s.unread && !m.flags.unread) { return false }
+    s.folder != .Labelled || m.labels.contains(s.label_view)
+}
+
+// History can update flags on any cached header. Only new members belong
+// at the front. A live arrival must never push a row into an older page.
+priv fn live_page_header(mut s: App, m: Mail, known: Option<u64>) {
+    if s.pager.tokens.is_empty() || active_folder(s) == .Search || !matches_live_view(s, m) { return }
+    if known is .Some(i) { if matches_live_view(s, s.store.mail[i]) { return } }
+    if s.pager.current.ids.contains(m.id) { return }
+    if s.pager.current.index != 0 {
+        s.pager.recent.retain { page => page.index != 0 }
+        return
+    }
+    if s.pager.current.ids.len() < MAIL_PAGE_SIZE { s.pager.current.ids.push(m.id.clone()); return }
+    // A full first page needs a fresh continuation. Gmail can usually
+    // supply it with just the ID list because history delivered the headers.
+    if !s.pager.load.busy {
+        s.pager.refresh_first = true
+        refresh_live_page(mut s)
+    }
+}
+
+priv fn refresh_live_page(mut s: App) {
+    if !s.pager.refresh_first || s.sync.history_work > 0 { return }
+    s.pager.refresh_first = false
+    if s.pager.current.index == 0 && !s.pager.load.busy && !s.sync.paused {
+        request_mail_page(mut s, 0)
+        s.pager.load.live = true
+    }
+}
+
+priv fn headers_cached(mail: Vec<Mail>, ids: Vec<str>) -> bool {
+    for id in ids { if find_mail(mail, id).is_none() { return false } }
+    true
+}

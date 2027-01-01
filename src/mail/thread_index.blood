@@ -1,0 +1,63 @@
+namespace boltmail
+
+// The strip is a window onto existing headers. Pointing, dragging, paging
+// and arrow keys must never fetch bodies or change read/selection state.
+priv const INDEX_LIMIT: u64 = 10
+
+@derive(Copy)
+priv struct ThreadIndex {
+    page: Option<u64> = .None, held: bool = false,
+    revision: u64 = 0, serial: u64 = 0, count: u64 = 0
+}
+
+priv fn index_start(c: Conversation) -> u64 {
+    let count = c.parts.len()
+    if count <= INDEX_LIMIT { return 0 }
+    let middle = INDEX_LIMIT / 2
+    let origin = if c.current > middle { c.current - middle } else { 0u64 }
+    std.num.min(c.flow.index.page ?? origin, count - INDEX_LIMIT)
+}
+
+priv fn index_turn(mut c: Conversation, newer: bool) {
+    let count = c.parts.len()
+    if count <= INDEX_LIMIT { return }
+    let start = index_start(c)
+    // Keep one familiar sender at the edge as the next range appears.
+    let step = INDEX_LIMIT - 1
+    let next = if newer { std.num.min(start + step, count - INDEX_LIMIT) }
+        else if start > step { start - step } else { 0u64 }
+    c.flow.index.page = .Some(next)
+}
+
+priv fn index_key(mut c: Conversation, i: u64, key: i64) -> Action {
+    if !multiple_parts(c) || i >= c.parts.len() { return .None }
+    let last = c.parts.len() - 1
+    let next = match key {
+        LEFT => if i > 0 { i - 1 } else { 0u64 },
+        RIGHT => std.num.min(i + 1, last),
+        HOME => 0u64, END => last, _ => return .None
+    }
+    let start = index_start(c)
+    if next < start { c.flow.index.page = .Some(next) }
+    if next >= start + INDEX_LIMIT { c.flow.index.page = .Some(next + 1 - INDEX_LIMIT) }
+    .PeekPart(next)
+}
+
+priv fn hold_index(mut s: App) {
+    if !thread_mode(s) || s.popup != .None || s.accounts.target.is_some() { return }
+    s.conversation.flow.index.held = true
+    s.conversation.flow.index.revision = s.conversation.revision
+    s.conversation.flow.index.count = s.conversation.parts.len()
+    s.conversation.flow.index.serial = s.accounts.serial
+}
+
+// Header additions can shift indices without changing the open message.
+// If the list changed during a gesture, wait for a fresh selection.
+priv fn release_index(mut s: App, action: Action) -> Action {
+    let index = s.conversation.flow.index
+    s.conversation.flow.index.held = false
+    if !index.held || !thread_mode(s) || s.accounts.target.is_some() || s.accounts.serial != index.serial ||
+        s.popup != .None || index.revision != s.conversation.revision || index.count != s.conversation.parts.len() { return .None }
+    if action is .PeekPart(i) && i < index.count { return action }
+    .None
+}

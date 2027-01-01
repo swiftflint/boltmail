@@ -1,0 +1,133 @@
+namespace boltmail
+
+test "a snippet expands only after its own name and fills in the recipient" {
+    let s = App { store: sample_account(29001080), now: 29001080 }
+    rebuild_mail(mut s)
+    s.prefs.signature = "Alex"
+    s.prefs.snippets = [Snippet { name: "Price list", text: "Hi {first name}, prices from {date}." }, Snippet { name: "Price old", text: "Old" }, Snippet { name: "Bye", text: "Bye now" }]
+    write_message(mut s, .New)
+    s.form.fields[0] = "priya@example.com"
+    focus_field(mut s.form, 4, false)
+    set_caret(mut s.form, 0, false)
+    replace_selection(mut s.form, "See a;bye")
+    assert !expand_snippet(mut s)
+    replace_selection(mut s.form, " ;pri")
+    assert !expand_snippet(mut s)
+    replace_selection(mut s.form, "cel")
+    assert expand_snippet(mut s)
+    assert s.form.fields[4].starts_with("See a;bye Hi Priya, prices from ") && s.form.fields[4].ends_with("\n\nAlex")
+    edit_history(mut s.form, false)
+    assert s.form.fields[4].contains(";pricel") && s.queue.is_empty()
+    assert find_snippet(s.prefs.snippets, "price").is_none() && find_snippet(s.prefs.snippets, "").is_none()
+}
+
+test "snippets are named, saved, edited and survive a restart" {
+    provide { Window, Platform } {
+        let s = App { store: sample_account(29001080), now: 29001080, w: 1140, h: 708 }
+        rebuild_mail(mut s)
+        show_page(mut s, .Settings)
+        snippet_action(mut s, .NewSnippet, Input {})
+        assert s.popup == .SnippetEditor
+        snippet_action(mut s, .SaveSnippet, Input {})
+        assert !s.error.is_empty() && s.prefs.snippets.is_empty()
+        s.form.fields = ["hello", "Hello there"]
+        prepare_layout(mut s)
+        snippet_action(mut s, .SaveSnippet, Input {})
+        assert s.popup == .None && s.prefs.snippets.len() == 1
+        snippet_action(mut s, .NewSnippet, Input {})
+        s.form.fields = ["Hello", "Another"]
+        snippet_action(mut s, .SaveSnippet, Input {})
+        assert !s.error.is_empty() && s.prefs.snippets.len() == 1
+        dismiss(mut s)
+        let saved = std.json.decode<Preferences>(std.json.encode(s.prefs))?
+        assert saved.snippets[0].text == "Hello there" && saved.split_inbox
+        snippet_action(mut s, .DropSnippet(7), Input {})
+        snippet_action(mut s, .DropSnippet(0), Input {})
+        assert s.prefs.snippets.is_empty()
+    }
+}
+
+test "inbox tabs count unread groups and cycle in both directions" {
+    let s = App { store: sample_account(29001080), now: 29001080 }
+    rebuild_mail(mut s)
+    assert split_unread(s, .All) == s.counts.inbox
+    for focus in SPLITS {
+        if focus == .All { continue }
+        let n: u64 = 0
+        for i in 0..s.store.mail.len() {
+            if in_folder(s.store.mail[i], .Inbox) && s.store.mail[i].flags.unread && focus_match(s.insights[i].group, focus) { n += 1 }
+        }
+        assert split_unread(s, focus) == n
+    }
+    for focus in [Focus.Reply, .Priority, .Updates, .Orders, .Lists, .All] { next_split(mut s, false); assert s.focus == focus }
+    next_split(mut s, true)
+    assert s.focus == .Lists
+    let top = inbox_top(s)
+    s.prefs.split_inbox = false
+    assert inbox_top(s) == top - SPLIT_HEIGHT
+}
+
+test "a reply reminder waits, goes quiet after an answer and never sends by itself" {
+    provide { Window, Platform, Network } {
+        let now = 20000 * DAY + 600
+        let store = Store { account: "alex@example.com" }
+        store.mail.push(promise_note("asked", "Can you confirm?", now, true))
+        store.mail.push(promise_note("silent", "Any news?", now, true))
+        store.mail[0].thread = "t1"
+        store.mail[1].thread = "t2"
+        let s = App { store, now, seconds: now * 60 }
+        rebuild_mail(mut s)
+        watch_reply(mut s, Draft { to: "priya@example.com", subject: "No reminder" }, "asked")
+        assert s.prefs.reminders.is_empty()
+        watch_reply(mut s, Draft { to: "priya@example.com", subject: "One", remind: 3 }, "asked")
+        watch_reply(mut s, Draft { to: "priya@example.com", subject: "Two", remind: 3 }, "silent")
+        assert s.prefs.reminders.len() == 2 && !check_reminders(mut s)
+        s.seconds += 86400
+        s.now += DAY
+        let answer = promise_note("answer", "Confirmed.", now + 60, false)
+        answer.thread = "t1"
+        s.store.mail.push(move answer)
+        rebuild_mail(mut s)
+        assert check_reminders(mut s) && s.prefs.reminders.len() == 1 && s.prefs.reminders[0].id == "silent" && due_reminders(s) == 0
+        s.seconds += 2 * 86400
+        s.now += 2 * DAY
+        assert check_reminders(mut s) && due_reminders(s) == 1 && !check_reminders(mut s)
+        review_action(mut s, .Review)
+        let shown = false
+        for row in s.review_rows { if row.kind == .Reminder { shown = true } }
+        assert shown
+        for i in 0..s.store.mail.len() { s.store.mail[i].loaded = true }
+        reminder_action(mut s, .Nudge(0), Input {})
+        assert s.page == .Compose && s.form.fields[4].contains("following up") && s.queue.is_empty() && s.sync.pending.is_empty()
+        let saved = std.json.decode<Preferences>(std.json.encode(s.prefs))?
+        assert saved.reminders[0].ready && saved.reminders[0].to == "priya@example.com"
+    }
+}
+
+test "the chosen reminder travels with the draft and starts only after the send" {
+    provide { Window, Platform } {
+        let s = App { store: sample_account(29001080), now: 29001080, seconds: 29001080 * 60 }
+        rebuild_mail(mut s)
+        write_message(mut s, .New)
+        s.form.fields = ["priya@example.com", "", "", "Contract", "Can you sign this?"]
+        reminder_action(mut s, .Remind, Input {})
+        assert s.popup == .Remind
+        reminder_action(mut s, .RemindIn(2), Input {})
+        assert s.popup == .None && s.draft.remind == 3
+        queue_message(mut s, false)
+        assert s.queue.len() == 1 && s.queue[0].draft.remind == 3 && s.prefs.reminders.is_empty()
+        s.seconds += SEND_UNDO_SECONDS + 1
+        release_outbox(mut s)
+        assert s.queue.is_empty() && s.prefs.reminders.len() == 1 && s.prefs.reminders[0].due == s.seconds + 3 * 86400
+    }
+}
+
+test "a send that finishes in another account keeps its reminder and never replaces unreadable settings" {
+    let prefs = Preferences { signature: "Alex", snippets: [Snippet { name: "hello", text: "Hello" }] }
+    let draft = Draft { to: "priya@example.com", subject: "Quote", remind: 7 }
+    let text = watched_settings(std.json.encode(prefs), draft, "sent01", 1000) ?? ""
+    let saved = std.json.decode<Preferences>(text)?
+    assert saved.signature == "Alex" && saved.snippets.len() == 1
+    assert saved.reminders.len() == 1 && saved.reminders[0].id == "sent01" && saved.reminders[0].due == 1000 + 7 * 86400
+    assert watched_settings("", draft, "sent01", 1000).is_none() && watched_settings("{broken", draft, "sent01", 1000).is_none()
+}

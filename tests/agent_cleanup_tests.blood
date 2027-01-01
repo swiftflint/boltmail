@@ -1,0 +1,87 @@
+namespace boltmail
+
+test "agent cleanup requires folder grants for drafts and desktop consent for deletion" {
+    provide { Platform } {
+        let s = review_agent_sample()
+        let args = std.json.Cursor.new(r#"{"id":"m2"}"#)
+        s.store.mail[2].flags = Flags { draft: true }
+        assert invoke_tool(mut s, "propose_delete_draft", args).failed
+        assert invoke_tool(mut s, "propose_clear_drafts", std.json.Cursor.new("{}")).failed
+        s.prefs.share_folders = true
+        assert !invoke_tool(mut s, "propose_delete_draft", args).failed
+        assert s.popup == .None && s.agents.pending.len() == 1
+        s.review_tab = .Agents
+        show_page(mut s, .Review)
+        decide_request(mut s, 1, true, false)
+        assert s.popup == .Cleanup && s.cleanup.only == "m2" && s.cleanup.targets.len() == 1
+        dismiss(mut s)
+        assert find_mail(s.store.mail, "m2").is_some()
+        assert !valid_args("propose_empty_trash", args) && !valid_args("propose_delete_draft", std.json.Cursor.new("{}"))
+        assert !invoke_tool(mut s, "propose_empty_spam", std.json.Cursor.new("{}")).failed
+        assert s.agents.pending.len() == 1 && s.sync.pending.is_empty()
+    }
+}
+
+test "chat cleanup recognizes direct instructions only and records cancellation or completion" {
+    assert cleanup_command("Please empty my bin?") == "propose_empty_trash"
+    assert cleanup_command("delete all my drafts") == "propose_clear_drafts"
+    assert cleanup_command("clear my junk mail") == "propose_empty_spam"
+    assert cleanup_command("do not empty trash").is_empty()
+    assert cleanup_command("empty trash if it is old").is_empty()
+    assert cleanup_command("summarize this then delete all drafts").is_empty()
+    let s = agent_sample()
+    s.store.mail[2].flags = Flags { trash: true }
+    ask_question(mut s, "Empty my trash")
+    assert s.popup == .Cleanup && s.cleanup.step == .Ready && s.chat.lookup.is_none()
+    dismiss(mut s)
+    assert s.chat.turns[0].outcome == .Rejected && find_mail(s.store.mail, "m2").is_some()
+    ask_question(mut s, "Empty the bin")
+    confirm_cleanup(mut s)
+    assert s.chat.turns[1].outcome == .Done && find_mail(s.store.mail, "m2").is_none()
+}
+
+test "agent cleanup and folder tools publish valid schemas and move only reviewed mail" {
+    provide { Platform } {
+        let catalog = tool_catalog()
+        assert valid_document(catalog) && catalog.contains("propose_move") && catalog.contains("propose_empty_trash")
+        let s = review_agent_sample()
+        s.store.labels.push(Label { id: "gYQ", name: "Projects" })
+        s.sync.client.provider = "microsoft"
+        let args = std.json.Cursor.new(r#"{"id":"m2","label":"gYQ"}"#)
+        assert !invoke_tool(mut s, "propose_move", args).failed
+        assert s.store.mail[2].flags.inbox
+        approve_agent_fixture(mut s, 1)
+        assert !s.store.mail[2].flags.inbox && s.store.mail[2].labels.contains("gYQ")
+    }
+}
+
+test "chat cleanup and folder moves work with the local assistant" {
+    provide { Platform, Network } {
+        let s = approval_fixture()
+        let m = example_message()
+        m.flags.inbox = true
+        let i = s.store.mail.len()
+        s.store.mail.push(move m)
+        s.store.labels.push(Label { id: "folder", name: "Projects" })
+        s.page = .Reader
+        s.current = i
+        rebuild_mail(mut s)
+        ask_question(mut s, "Move this email to the folder Projects")
+        assert chat_step(mut s)
+        assert pending_review(s.chat).is_some() && s.store.mail[i].flags.inbox
+        let n = s.chat.serial
+        decide_chat(mut s, n, .ChatApprove(n))
+        assert !s.store.mail[i].flags.inbox && s.store.mail[i].labels.contains("folder")
+    }
+}
+
+test "chat cleanup validates provider change receipts including new IMAP UIDs" {
+    let job = Job { task: .Label, id: "old", request: label_request("old", "gYQ", true) }
+    assert confirmed_provider_change(job, r#"{"confirmed":["old"]}"#)
+    assert !confirmed_provider_change(job, r#"{"confirmed":["other"]}"#)
+    assert !confirmed_provider_change(job, r#"{"confirmed":["old"],"id":"new"}"#)
+    let reply = r#"{"confirmed":["old"],"id":"new","moved":[{"from":"old","to":"new"}]}"#
+    assert confirmed_provider_change(job, reply)
+    assert verified_change(job, "move_folder", reply) == "Moved to folder"
+    assert verified_change(job, "move_folder", r#"{"id":"old","labelIds":["gYQ","INBOX"]}"#).is_empty()
+}

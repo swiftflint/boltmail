@@ -1,0 +1,105 @@
+namespace boltmail
+
+// Arrival labels churn through the small, recent annotation cache. A
+// reader summary also has a home in a lazily opened, encrypted page. No
+// message IDs appear in file names and no archive is loaded on launch.
+priv fn brief_slot(id: str) -> i32 {
+    BRIEF_PAGES + (thread_hash(id) % BRIEF_PAGE_COUNT).to_i32()
+}
+
+priv fn matching_notes(s: App, notes: AnnotationCache, legacy: bool) -> bool {
+    if notes.version < 4 || notes.version > CLASSIFIER_VERSION || notes.account != s.bound { return false }
+    if legacy && notes.provider.is_empty() { return true }
+    notes.provider == s.ai.settings.provider && notes.generation == s.ai.settings.generation
+}
+
+priv fn brief_storage(s: App) -> bool {
+    !s.sample && !s.demo_only && s.prefs.keep_cache && !s.sync.session_only &&
+        !s.sync.storage.is_empty() && !s.bound.is_empty() && s.store.account == s.bound
+}
+
+priv fn read_brief_page(s: App, slot: i32) -> AnnotationCache needs { Platform } {
+    let empty = AnnotationCache { account: s.bound.clone(), version: CLASSIFIER_VERSION,
+        provider: s.ai.settings.provider.clone(), generation: s.ai.settings.generation }
+    let raw = read_slot(slot)
+    if raw.is_empty() { return move empty }
+    let notes = std.json.decode<AnnotationCache>(raw) ?? return move empty
+    if !matching_notes(s, notes, false) || notes.items.len() > 1024 { return move empty }
+    move notes
+}
+
+priv fn remember_brief(mut page: AnnotationCache, item: Annotation) {
+    // Limit a single lookup even in a very large mailbox. A collision
+    // selects a page only. The exact Gmail ID selects the summary.
+    page.items.retain { v => v.id != item.id }
+    if page.items.len() >= 1024 { let _ = page.items.remove(0) ?? return }
+    page.items.push(item.clone())
+}
+
+priv fn stored_brief(move page: AnnotationCache, id: str, source: Engine) -> Option<Annotation> {
+    for item in move page.items {
+        if item.id == id && item.detail && item.ready && item.author == annotation_author(source) &&
+            useful_summary(item.summary) { return .Some(move item) }
+    }
+    .None
+}
+
+priv fn cache_brief(s: App, item: Annotation) -> bool needs { Platform } {
+    if !brief_storage(s) || !item.ready || !item.detail || !valid_id(item.id) { return true }
+    let slot = brief_slot(item.id)
+    let page = read_brief_page(s, slot)
+    remember_brief(mut page, item)
+    save_slot(slot, std.json.encode(page))
+}
+
+priv fn clear_brief_pages() -> bool needs { Platform } {
+    let ok = true
+    for i in 0..BRIEF_PAGE_COUNT {
+        if !save_slot(BRIEF_PAGES + i.to_i32(), "") { ok = false }
+    }
+    ok
+}
+
+priv fn approved_brief(s: App, item: Annotation) -> bool {
+    if !item.detail || item.summary.is_empty() { return false }
+    let index = find_mail(s.store.mail, item.id) ?? return false
+    if index >= s.insights.len() { return false }
+    let mail = s.store.mail[index]
+    if !mail.loaded || !can_enrich(mail, s.prefs, s.insights[index]) || !note_fits(mail, item) { return false }
+    let part = reply_slice(mail)
+    !folded_reply(part) || part.end - part.start >= 240
+}
+
+// This runs before the first reader paint, including during reconnect.
+// No model is needed for a cache hit. Only a summary already checked
+// against the full message may appear while the body itself is loading.
+priv fn restore_reader_brief(mut s: App) -> bool needs { Platform } {
+    if s.page != .Reader || s.reader.checked_brief || s.current >= s.store.mail.len() ||
+        s.current >= s.insights.len() || !s.reader.summary.is_empty() || !s.reader.quotes.is_empty() { return false }
+    s.reader.checked_brief = true
+    let source = active_engine(s.ai)
+    if source == .Rules || s.sample || s.demo_only { return false }
+    let m = s.store.mail[s.current]
+    if !valid_id(m.id) || !can_enrich(m, s.prefs, s.insights[s.current]) { return false }
+    let id = m.id.clone()
+    if (try s.ai.lookup.get_str(id)) is .Ok(i) && s.ai.notes.items[i].detail &&
+        s.ai.notes.items[i].author == annotation_author(source) {
+        load_brief(mut s)
+        // Promote a valid pre-upgrade summary on its first use. Never
+        // migrate a preview or an answer that failed the reader checks.
+        if !s.reader.summary.is_empty() && !s.ai.notes.items[i].ready {
+            s.ai.notes.items[i].ready = true
+            s.ai.changed = true
+            let _ = cache_brief(s, s.ai.notes.items[i])
+        }
+    } else if brief_storage(s) {
+        let page = read_brief_page(s, brief_slot(id))
+        if stored_brief(move page, id, source) is .Some(item) {
+            s.ai.notes.account = s.bound.clone()
+            record_annotation(mut s.ai, move item)
+            load_brief(mut s)
+        }
+    }
+    s.reader.saved_brief = !s.reader.summary.is_empty()
+    s.reader.saved_brief
+}

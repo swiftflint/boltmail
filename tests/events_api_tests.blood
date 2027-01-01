@@ -1,0 +1,122 @@
+namespace boltmail
+
+test "Google Calendar reads local slots, RSVP and meeting links" {
+    let parsed = parse_calendars(std.json.Cursor.new(r#"{"items":[{"id":"me@example.com","summary":"My Calendar","primary":true,"accessRole":"owner","timeZone":"America/New_York"}]}"#))
+    assert parsed.len() == 1 && parsed[0].writable
+    let text = r#"{"id":"x14","etag":"abc","summary":"Project call","start":{"dateTime":"2026-03-08T10:00:00-04:00"},"end":{"dateTime":"2026-03-08T11:00:00-04:00"},"organizer":{"email":"jo@example.com"},"attendees":[{"self":true,"email":"me@example.com","responseStatus":"needsAction"}],"hangoutLink":"https://meet.google.com/abc"}"#
+    let e = parse_event(std.json.Cursor.new(text), parsed[0], 1) ?? return assert_failed()
+    assert time_range(e) == "10:00–11:00" && !e.editable && e.response == "needsAction"
+    assert delete_event(e).is_none()
+    let req = rsvp_request(e, "me@example.com", "accepted") ?? return assert_failed()
+    assert req.etag == "abc" && req.method == "PATCH" && req.body.contains("attendeesOmitted")
+    assert list_events(parsed[0].id, 3, .Week, "Asia/Kolkata", "").url.contains("timeZone=Asia%2FKolkata")
+}
+
+test "all-day dates, recurring creates, and conditional patches" {
+    let day = date_key("2026-06-02") ?? 0
+    let e = Event { title: "Test \"meeting\"", start: day * DAY, end: (day + 1) * DAY, all_day: true,
+        guests: "guest@example.com", repeat: "WEEKLY", reminder: 15 }
+    let create = save_event(e, .None, "Etc/UTC") ?? return assert_failed()
+    let root = std.json.Cursor.new(create.body)
+    assert field(sub(root, "end"), "date") == "2026-06-03"
+    assert field(root, "summary") == e.title && create.body.contains("RRULE:FREQ=WEEKLY")
+    e.id = "abcd"
+    e.etag = "v12"
+    let edit = save_event(e, .Some(e.clone()), "Etc/UTC") ?? return assert_failed()
+    assert edit.method == "PATCH" && edit.etag == "v12"
+    assert !edit.body.contains("attendees") && !edit.body.contains("reminders") && !edit.body.contains("recurrence")
+    assert delete_event(e).is_some()
+    assert invite_uid("BEGIN:VEVENT\r\nUID:long\r\n value\r\nEND:VEVENT") == "longvalue"
+}
+
+test "Meet creation follows calendar capability and leaves ordinary saves and existing conferences intact" {
+    let c = parse_calendars(std.json.Cursor.new(r#"{"items":[{"id":"work","accessRole":"owner","conferenceProperties":{"allowedConferenceSolutionTypes":["eventHangout","hangoutsMeet"]}},{"id":"home","accessRole":"writer"}]}"#))
+    assert c[0].meet_allowed && !c[1].meet_allowed
+    let s = App { page: .Calendar, sample: false, zone: "Etc/UTC" }
+    s.store.calendars = move c
+    create_event(mut s, 30000000, false, false)
+    assert can_add_meet(s) && s.meet_request.is_empty()
+    s.form.fields[0] = "Team brunch"
+    s.form.fields[6] = "one@example.org, two@example.org"
+    remove_guest(mut s, 0)
+    assert s.form.fields[6] == "two@example.org" && s.form.dirty
+    s.meet_request = "calendarRequest-2"
+    submit_event(mut s, false)
+    assert s.sync.pending.is_empty() && s.popup == .ConfirmGuests
+    submit_event(mut s, true)
+    let request = s.sync.pending[0].request
+    assert request.method == "POST" && request.url.ends_with("?sendUpdates=all&conferenceDataVersion=1")
+    let root = std.json.Cursor.new(request.body)
+    let creation = sub(sub(root, "conferenceData"), "createRequest")
+    assert field(creation, "requestId") == "calendarRequest-2"
+    assert field(sub(creation, "conferenceSolutionKey"), "type") == "hangoutsMeet"
+    let plain = save_event(s.editing, .None, s.zone) ?? return assert_failed()
+    assert !plain.body.contains("conferenceData") && !plain.url.contains("conferenceDataVersion")
+    s.saving = false
+    calendar_action(mut s, .SetCalendar(1), Input {})
+    assert !can_add_meet(s) && s.meet_request.is_empty()
+    let text = r#"{"id":"x14","start":{"dateTime":"2026-03-08T10:00:00Z"},"end":{"dateTime":"2026-03-08T11:00:00Z"},"conferenceData":{"entryPoints":[{"entryPointType":"video","uri":"https://meet.google.com/abc"}]}}"#
+    let event = parse_event(std.json.Cursor.new(text), s.store.calendars[0], 0) ?? return assert_failed()
+    assert event.conference && event.meet == "https://meet.google.com/abc"
+    assert save_event_request(event, .Some(event.clone()), s.zone, "another").is_none()
+}
+
+test "Existing Meet links stay separate from a Google conference and keep notes intact" {
+    let url = "https://meet.google.com/abc-defg-hij"
+    assert canonical_meet(" ABCDeFghij ") == url
+    assert canonical_meet("meet.google.com/abc-defg-hij/") == url
+    assert canonical_meet("$url?authuser=2#abc") == url
+    for bad in ["https://meet.google.com.invalid/abc-defg-hij", "meet.google.com/@abc-defg-hij",
+        "http://meet.google.com/abc-defg-hij", "abc-defg-hi0", "abcdefghij\nbcc", "$url/second"] {
+        assert canonical_meet(bad).is_empty()
+    }
+    let s = App { page: .Calendar, zone: "Etc/UTC" }
+    s.store.calendars = [Calendar { id: "work", name: "Work", writable: true, meet_allowed: true }]
+    create_event(mut s, 30000000, false, false)
+    s.form.fields[0] = "Catch up"
+    s.form.fields[7] = "One\n\nTwo"
+    s.meet_request = "request1"
+    edit_link(mut s)
+    assert s.popup == .MeetLink
+    s.meet_form.fields[0] = "bad input"
+    use_link(mut s)
+    assert s.popup == .MeetLink && !s.error.is_empty() && s.meet_request == "request1"
+    s.meet_form.fields[0] = "ABC-DEFG-HIJ"
+    use_link(mut s)
+    assert s.popup == .None && s.meet_request.is_empty() && !can_add_meet(s)
+    let e = parse_edit(s) ?? return assert_failed()
+    assert e.meet == url && s.form.dirty
+    let req = save_event(e, .None, s.zone) ?? return assert_failed()
+    assert !req.body.contains("conferenceData")
+    let notes = field(std.json.Cursor.new(req.body), "description")
+    assert notes == "One\n\nTwo\n\nGoogle Meet · $url"
+    let received = Event { notes }
+    read_meeting_notes(mut received)
+    assert received.meet == url && received.notes == "One\n\nTwo"
+    assert meeting_notes(received) == meeting_notes(e)
+}
+
+test "A pending Google conference refreshes only its saved event" {
+    let s = App { page: .Calendar, zone: "Etc/UTC", seconds: 100, sample: false }
+    let cal = Calendar { id: "work", name: "Work", writable: true, meet_allowed: true }
+    let details = r#""id":"one","start":{"dateTime":"2026-03-08T10:00:00Z"},"end":{"dateTime":"2026-03-08T11:00:00Z"}"#
+    let pending = r#","conferenceData":{"createRequest":{"status":{"statusCode":"pending"}}}}"#
+    let wait = std.json.Cursor.new("{$details$pending")
+    let e = parse_event(wait, cal, 0) ?? return assert_failed()
+    assert e.meet_pending && e.conference
+    s.store.calendars = [cal]
+    s.store.events = [e.clone()]
+    watch_meet(mut s, e)
+    assert s.sync.meet_due == 102
+    check_meet(mut s)
+    let job = s.sync.background[0].clone()
+    assert job.task == .MeetCheck && job.request.url.contains("/calendars/work/events/one?")
+    meet_result(mut s, job, wait)
+    assert s.sync.meet_due == 102
+    check_meet(mut s)
+    let link = r#","hangoutLink":"https://meet.google.com/abc-defg-hij"}"#
+    let done = std.json.Cursor.new("{$details$link")
+    meet_result(mut s, job, done)
+    assert s.store.events[0].meet == "https://meet.google.com/abc-defg-hij"
+    assert !s.store.events[0].meet_pending && s.sync.meet_due == 0
+}

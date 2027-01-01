@@ -1,0 +1,155 @@
+namespace boltmail
+
+// Each fact has its own source and time. A send response, a machine
+// delivery report and an image fetch have very different meanings.
+@derive(std.Json)
+priv struct SentEvidence {
+    id: str, mid: str, recipient: str, accepted: i64,
+    // Previous releases could request an MDN. Only those historical
+    // sends can still match one. New messages never ask for a response.
+    asked: bool = false, delivered: i64 = 0, delayed: i64 = 0,
+    failed: i64 = 0, displayed: i64 = 0, replied: i64 = 0,
+    signal: str = "", opened: i64 = 0, tracked: bool = false
+}
+
+@derive(std.Json)
+priv struct ReceiptBook { account: str = "", relay: str = "", items: Vec<SentEvidence> = [] }
+
+priv struct Receipts {
+    book: ReceiptBook = ReceiptBook {}, changed: bool = false,
+    access: RelayAccess = RelayAccess {}, tag: str = "", check: Option<OpenCheck> = .None,
+    setup_error: str = "", cancelled: bool = false, next: i64 = 0, retry: i64 = 0,
+    ticket: str = "", view: str = "", focused_at: i64 = 0, offline: bool = false, failures: u64 = 0, checked: Map<str, i64> = []
+}
+
+@derive(Copy, Eq)
+priv enum SentState { Sent, Delayed, Failed, Delivered, Opened, Displayed, Replied }
+
+priv const RECEIPT_LIMIT: u64 = 1024
+
+priv fn delivery_state(r: SentEvidence) -> Option<SentState> {
+    if r.failed > 0 && r.failed >= r.delivered { .Some(.Failed) }
+    else if r.delivered > 0 { .Some(.Delivered) }
+    else if r.delayed > 0 { .Some(.Delayed) }
+    else { .None }
+}
+
+priv fn sent_state(r: SentEvidence) -> SentState {
+    let delivery = delivery_state(r)
+    if r.replied > 0 { .Replied }
+    else if r.displayed > 0 { .Displayed }
+    else if delivery == .Some(.Failed) { .Failed }
+    else if r.opened > 0 { .Opened }
+    else { delivery ?? .Sent }
+}
+
+priv fn sent_index(book: ReceiptBook, id: str) -> Option<u64> {
+    let n = book.items.len()
+    while n > 0 {
+        n -= 1
+        if book.items[n].id == id { return .Some(n) }
+    }
+    .None
+}
+
+priv fn restore_receipts(mut s: App) needs { Platform } {
+    if s.bound.is_empty() { return }
+    if (try std.json.decode<RelayAccess>(read_slot(RECEIPT_CONFIG))) is .Ok(saved) {
+        if saved.account == s.bound && relay_valid(saved) {
+            s.receipts.tag = relay_tag(saved) ?? ""
+            if !s.receipts.tag.is_empty() { s.receipts.access = move saved }
+        }
+    }
+    if !s.prefs.keep_cache { return }
+    let book = std.json.decode<ReceiptBook>(read_slot(SENT_EVIDENCE)) ?? return
+    if book.account == s.bound && book.items.len() <= RECEIPT_LIMIT { s.receipts.book = move book; bind_receipts(mut s.receipts) }
+}
+
+priv fn save_receipts(mut s: App) -> bool needs { Platform } {
+    if !s.receipts.changed { return true }
+    let data = if s.prefs.keep_cache && !s.receipts.book.items.is_empty() {
+        std.json.encode(s.receipts.book)
+    } else { "" }
+    if !save_slot(SENT_EVIDENCE, data) { return false }
+    s.receipts.changed = false
+    true
+}
+
+priv fn single_target(d: Draft) -> bool {
+    email_address(d.to) && d.cc.is_empty() && d.bcc.is_empty()
+}
+
+priv fn register_sent(mut s: App, index: u64, id: str) {
+    if !valid_id(id) || index >= s.queue.len() || sent_index(s.receipts.book, id).is_some() { return }
+    let d = s.queue[index].draft
+    // One copy goes to Gmail, regardless of audience. A group image can
+    // show a load, but can never attribute it to a person or reveal Bcc.
+    let one = single_target(d)
+    let tracked = !s.queue[index].signal.is_empty()
+    if !one && !tracked { return }
+    let item = SentEvidence { id: id.clone(), mid: d.outgoing_mid.clone(),
+        recipient: if one { d.to.clone() } else { "" }, accepted: s.seconds, tracked }
+    if tracked && !s.receipts.tag.is_empty() && s.queue[index].relay == s.receipts.tag {
+        item.signal = s.queue[index].signal.clone()
+        s.receipts.next = 0
+    }
+    if s.receipts.book.items.len() >= RECEIPT_LIMIT {
+        let retired = s.receipts.book.items.remove(0) ?? return
+        let _ = s.receipts.checked.remove(retired.id)
+    }
+    s.receipts.book.account = s.store.account.clone()
+    s.receipts.book.relay = s.receipts.tag.clone()
+    s.receipts.book.items.push(move item)
+    if s.sync.next_sync > 0 && s.sync.verified && !s.sync.paused {
+        let next = std.num.min(s.sync.next_sync, s.seconds + history_delay(s))
+        s.sync.next_sync = std.num.max(next, s.sync.clock.blocked_until)
+    }
+    s.receipts.changed = true
+    note_change(mut s)
+}
+
+priv fn receipt_source(m: Mail) -> bool {
+    m.verified && !m.auth_failed && !m.flags.sent && !m.flags.draft && !m.flags.spam &&
+        !m.flags.trash && !m.flags.scheduled && email_address(m.address)
+}
+
+priv fn report_time(s: App, m: Mail) -> i64 {
+    let stamp = (m.when - s.offset) * 60
+    if stamp <= 0 || stamp > s.seconds + 300 { 0i64 } else { stamp }
+}
+
+// Match actual Gmail IDs on our own Sent copy. For replies, require both
+// the original RFC ID and the intended sender. A subject match, a thread
+// member, an out-of-office reply or a tracking image is insufficient.
+priv fn observe_envelope(mut s: App, m: Mail, fetch_report: bool) {
+    if s.receipts.book.items.is_empty() { return }
+    if m.flags.sent {
+        if !valid_mid(m.message_id) { return }
+        let i = sent_index(s.receipts.book, m.id) ?? return
+        if s.receipts.book.items[i].mid == m.message_id { return }
+        s.receipts.book.items[i].mid = m.message_id.clone()
+    } else {
+        if !receipt_source(m) { return }
+        let stamp = report_time(s, m)
+        if stamp <= 0 || stamp + 300 < s.receipts.book.items[0].accepted { return }
+        if m.report {
+            if fetch_report && !m.loaded && !fetching(s.sync, .Message, m.id) {
+                enqueue(mut s, Job { task: .Message, request: message_get(m.id, true), id: m.id.clone(),
+                    aux: "report", background: true })
+            }
+            return
+        }
+        if m.automated || m.bulk || !valid_mid(m.in_reply_to) { return }
+        let found = false
+        for r in mut s.receipts.book.items {
+            if r.mid != m.in_reply_to || !m.address.eq_ignore_ascii_case(r.recipient) ||
+                stamp + 300 < r.accepted || (r.replied > 0 && r.replied <= stamp) { continue }
+            r.replied = std.num.max(stamp, r.accepted)
+            found = true
+            break
+        }
+        if !found { return }
+    }
+    s.receipts.changed = true
+    note_change(mut s)
+}

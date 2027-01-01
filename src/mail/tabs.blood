@@ -1,0 +1,253 @@
+namespace boltmail
+
+// A tab owns its editor while it is in the background. Move the editor
+// itself so cursor, selected text, undo history and attachments survive a
+// trip to Calendar without allocating a second copy of the message.
+priv struct ComposeTab {
+    request: u64 = 0, forwarding: bool = false, reply_for: str = "", assist_id: u64 = 0,
+    form: Form = Form {}, draft: Draft = Draft {}, source: str = "", cc: bool = false,
+    parent: str = "", context: str = "", title: str = "", expanded: bool = false, writing: bool = false,
+    expanded_from: Option<Page> = .None, scroll: i64 = 0
+}
+
+@derive(std.Json)
+priv struct SavedEditor { source: str = "", draft: Draft }
+
+@derive(std.Json)
+priv struct Recovery { account: str, source: str = "", draft: Draft, more: Vec<SavedEditor> = [] }
+
+priv fn tab_title(s: App, index: u64) -> str {
+    if index >= s.tabs.len() { return "New email" }
+    let tab = s.tabs[index]
+    if tab.request != 0 { return tab.title.clone() }
+    let active = s.page == .Compose && s.tab == index
+    let subject = if active && s.form.fields.len() > 3 { s.form.fields[3].trim() } else { tab.draft.subject.trim() }
+    if subject.is_empty() { return if tab.title.is_empty() { "New email" } else { tab.title.clone() } }
+    bounded(subject, 64)
+}
+
+priv fn tab_dirty(s: App, i: u64) -> bool {
+    if s.page == .Compose && i == s.tab { s.form.dirty } else { s.tabs[i].form.dirty }
+}
+
+priv fn any_dirty(s: App) -> bool {
+    for i in 0..s.tabs.len() { if tab_dirty(s, i) { return true } }
+    false
+}
+
+// Pick the innermost open surface first. The last mailbox is the landing
+// page. Only an explicit window-close command exits Boltmail.
+priv fn current_tab_close(s: App) -> Action {
+    match s.page {
+        .Compose => .CloseDraft(s.tab),
+        .Settings | .Help | .Edit | .Reader => .Back,
+        .Deliveries | .Review | .Lists => .Inbox,
+        .Calendar => .CloseCalendar,
+        .Mail => {
+            if s.searching { return .Clear }
+            if s.calendar_tab || visible_drafts(s) > 0 { return .CloseMail }
+            if s.folder != .Inbox || s.focus != .All || s.unread { return .Back }
+            .None
+        }
+    }
+}
+
+priv fn close_section(mut s: App, action: Action) {
+    if action == .CloseMail {
+        if !s.mail_tab { return }
+        if is_mail(s) && s.page != .Compose {
+            if s.calendar_tab { open_calendar(mut s) }
+            else if !s.tabs.is_empty() { resume_compose(mut s, 0) }
+            else { return }
+        }
+        s.mail_tab = false
+    } else if action == .CloseCalendar {
+        if !s.calendar_tab || s.page == .Edit { return }
+        if s.page == .Calendar {
+            if !s.mail_tab && !s.tabs.is_empty() { resume_compose(mut s, 0) }
+            else { show_page(mut s, .Mail) }
+        }
+        s.calendar_tab = false
+    }
+}
+
+priv fn close_draft_tab(mut s: App, i: u64, confirmed: bool) needs { Platform } {
+    if s.saving || i >= s.tabs.len() { return }
+    if tab_dirty(s, i) && !confirmed {
+        s.pending_action = .CloseDraft(i)
+        s.popup = .Discard
+        return
+    }
+    if s.page == .Compose && i == s.tab {
+        let had_mail = s.mail_tab
+        let covered = s.sheet.open
+        finish_compose(mut s)
+        if covered { return }
+        if !s.tabs.is_empty() {
+            resume_compose(mut s, std.num.min(i, s.tabs.len() - 1))
+            s.mail_tab = had_mail
+        } else if !had_mail && s.calendar_tab {
+            show_page(mut s, .Calendar)
+            s.mail_tab = false
+        }
+        return
+    }
+    // The active editor lives outside the vector. Removing a parked draft
+    // must not replace its form, steal focus or mark its edits clean.
+    agent_editor_done(mut s, i, "discarded", "")
+    if s.sheet.return_draft is .Some(previous) {
+        if i == previous { s.sheet.return_draft = .None; s.sheet.prior_aid = ComposeAid {} }
+        else if i < previous { s.sheet.return_draft = .Some(previous - 1) }
+    }
+    let _ = s.tabs.remove(i) ?? return
+    if s.tab > i { s.tab -= 1 }
+    else if s.tab >= s.tabs.len() { s.tab = if s.tabs.is_empty() { 0 } else { s.tabs.len() - 1 } }
+    if !save_recovery(mut s) && !s.sync.session_only { notice(mut s, "Couldn’t update draft recovery") }
+}
+
+priv fn park_compose(mut s: App) {
+    if s.page != .Compose || s.tab >= s.tabs.len() { return }
+    compose_values(mut s)
+    let tab = s.tab
+    s.tabs[tab].source = std.mem.replace(mut s.edit_source, "")
+    s.tabs[tab].form = std.mem.replace(mut s.form, Form {})
+    s.tabs[tab].draft = std.mem.replace(mut s.draft, Draft {})
+    s.tabs[tab].cc = s.cc_open
+    s.cc_open = false
+    s.aid = ComposeAid {}
+    if s.sheet.open { uncover_workspace(mut s); return }
+    let had_mail = s.mail_tab
+    show_page(mut s, .Mail)
+    s.mail_tab = had_mail
+}
+
+priv fn resume_compose(mut s: App, i: u64) {
+    if i >= s.tabs.len() || s.page == .Compose && i == s.tab { return }
+    park_compose(mut s)
+    show_page(mut s, .Compose)
+    s.tab = i
+    s.aid = ComposeAid {}
+    s.form = std.mem.replace(mut s.tabs[i].form, Form {})
+    s.draft = std.mem.replace(mut s.tabs[i].draft, Draft {})
+    s.edit_source = std.mem.replace(mut s.tabs[i].source, "")
+    s.cc_open = s.tabs[i].cc
+    s.form_return = if s.tabs[i].parent.is_empty() { .Mail } else { .Reader }
+}
+
+priv fn compose_parent(s: App) -> str {
+    if s.page == .Reader && s.current < s.store.mail.len() { return s.store.mail[s.current].id.clone() }
+    ""
+}
+
+priv fn context_id(s: App, draft: Draft) -> str {
+    if draft.in_reply_to.is_empty() || draft.thread.is_empty() { return "" }
+    for m in s.store.mail {
+        if m.message_id == draft.in_reply_to && m.thread == draft.thread && can_read_part(m) {
+            return m.id.clone()
+        }
+    }
+    ""
+}
+
+priv fn active_context(s: App) -> Option<u64> {
+    if s.page != .Compose || s.tab >= s.tabs.len() { return .None }
+    tab_context(s, s.tab, s.draft)
+}
+
+priv fn tab_context(s: App, tab: u64, draft: Draft) -> Option<u64> {
+    let id = s.tabs[tab].context
+    if id.is_empty() { return .None }
+    let i = if s.current < s.store.mail.len() && s.store.mail[s.current].id == id { s.current } else { find_mail(s.store.mail, id)? }
+    let m = s.store.mail[i]
+    if !can_read_part(m) { return .None }
+    if !s.tabs[tab].forwarding && (m.thread != draft.thread || m.message_id != draft.in_reply_to) { return .None }
+    .Some(i)
+}
+
+priv fn reader_visible(s: App) -> bool {
+    s.page == .Reader || s.page == .Compose && s.sheet.open && s.sheet.return_draft.is_none() && sheet_origin(s) == .Reader
+}
+
+// A floating draft can cover a reader or another editor. The original in a
+// docked reply can differ from the last row selected in the inbox.
+priv fn visible_message(s: App) -> Option<u64> {
+    if reader_visible(s) {
+        return if s.current < s.store.mail.len() { .Some(s.current) } else { .None }
+    }
+    if s.page != .Compose || s.w - sidebar(s) < 870 { return .None }
+    if s.sheet.open {
+        let i = s.sheet.return_draft?
+        if i >= s.tabs.len() || s.tabs[i].expanded { return .None }
+        return tab_context(s, i, s.tabs[i].draft)
+    }
+    if s.tab >= s.tabs.len() || s.tabs[s.tab].expanded { return .None }
+    active_context(s)
+}
+
+// Keep the original one-draft envelope readable. Additional editors are
+// serialized only if changed. A restored tab is never queued for sending.
+priv fn write_recovery(mut dst: Snapshot, s: App) {
+    let count: u64 = 0
+    for k in 0..s.tabs.len() {
+        let i = if s.page != .Compose { k } else if k == 0 { s.tab } else if k <= s.tab { k - 1 } else { k }
+        if !tab_dirty(s, i) { continue }
+        if count == 0 { json_part(mut dst, "{\"account\":", s.store.account) }
+        else { punctuation(mut dst, if count == 1 { "{" } else { ",{" }) }
+        let key = if count == 0 { ",\"source\":" } else { "\"source\":" }
+        if s.page == .Compose && s.tab == i {
+            json_part(mut dst, key, s.edit_source)
+            json_part(mut dst, ",\"draft\":", s.draft)
+        } else {
+            json_part(mut dst, key, s.tabs[i].source)
+            json_part(mut dst, ",\"draft\":", s.tabs[i].draft)
+        }
+        punctuation(mut dst, if count == 0 { ",\"more\":[" } else { "}" })
+        count += 1
+    }
+    if count > 0 { punctuation(mut dst, "]}") }
+}
+
+priv fn recovery_record(mut s: App) -> str {
+    if s.page == .Compose { compose_values(mut s) }
+    let dst = Snapshot {}
+    write_recovery(mut dst, s)
+    if !allocate_snapshot(mut dst) { return "" }
+    write_recovery(mut dst, s)
+    finish_snapshot(move dst)
+}
+
+priv fn save_recovery(mut s: App) -> bool needs { Platform } {
+    s.recovery_due = 0
+    if s.sample || s.sync.session_only {
+        let _ = retire_parts(mut s, false)
+        return s.sample || !any_dirty(s)
+    }
+    let data = recovery_record(mut s)
+    if data.is_empty() && any_dirty(s) { return false }
+    if !save_slot(RECOVERY, data) { return false }
+    let _ = retire_parts(mut s, false)
+    true
+}
+
+priv fn restore_editors(mut s: App, move item: Recovery) {
+    if item.account != s.store.account { return }
+    begin_compose(mut s, move item.draft, item.source, 4)
+    s.form.dirty = true
+    focus_field(mut s.form, 4, false)
+    for editor in move item.more {
+        park_compose(mut s)
+        begin_compose(mut s, move editor.draft, editor.source, 4)
+        s.form.dirty = true
+        focus_field(mut s.form, 4, false)
+    }
+    resume_compose(mut s, 0)
+    let n = s.tabs.len()
+    notice(mut s, if n == 1 { "Recovered an unsaved draft" } else { "Recovered $n unsaved drafts" })
+}
+
+priv fn tab_keeps(s: App, id: str) -> bool {
+    for tab in s.tabs {
+        if id == tab.source || id == tab.context || id == tab.parent { return true }
+    }
+    false
+}

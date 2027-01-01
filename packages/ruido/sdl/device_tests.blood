@@ -1,0 +1,15 @@
+namespace ruido_sdl
+
+test "a paused device accepts complete float stereo frames and clears queued data" {
+    provide { Audio } {
+        let device = Device.open(48000)?
+        defer Device.close(move device)
+        let samples: Vec<f32> = Vec.filled(512, 0.0)
+        device.queue(samples)?
+        assert device.queued_frames() == 256
+        assert (try device.queue(samples[0..3])).is_err()
+        device.clear()
+        assert device.queued_frames() == 0
+        device.pause(false)
+    }
+}

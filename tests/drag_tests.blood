@@ -1,0 +1,129 @@
+namespace boltmail
+
+priv fn drag_day() -> App {
+    let day = 20680
+    let s = App { page: .Calendar, period: .Day, day, now: day * DAY + 480, w: 1140, h: 708 }
+    s.shown = [Event { id: "a1", calendar: "c1", title: "Coffee", etag: "v1", guests: "guest@example.test",
+        start: day * DAY + 570, end: day * DAY + 615 }]
+    s.store.events = s.shown.clone()
+    s.store.calendars = [Calendar { id: "c1", name: "Team", writable: true }]
+    move s
+}
+
+test "drag selects in both directions, follows the wheel and ignores small hand movements" {
+    let s = drag_day()
+    let day = s.day * DAY
+    let down = Input { kind: CLICK, x: 410, y: 230 }
+    assert press_grid(mut s, .NewSlot(day), down)
+    assert !follow_grid(mut s, 412, 229)
+    assert follow_grid(mut s, 414, 305)
+    assert s.grid.start == day + 480 && s.grid.end == day + 555
+    assert !follow_grid(mut s, 421, 304)
+    assert follow_grid(mut s, 410, 195)
+    assert s.grid.start == day + 450 && s.grid.end == day + 480
+    s.cal_scroll += 120
+    release_grid(mut s, Input { x: 410, y: 230 })
+    assert s.grid.mode == .Idle && s.page == .Edit && s.original.is_none()
+    assert s.form.fields[2] == "08:00" && s.form.fields[4] == "10:00"
+    assert s.store.events.len() == 1 && s.store.events[0].id == "a1"
+}
+
+test "a press does not edit anything until release and a click still opens event details" {
+    let s = drag_day()
+    let press = Input { kind: CLICK, x: 380, y: 340 }
+    assert press_grid(mut s, .Event(0), press)
+    assert s.page == .Calendar && s.popup == .None
+    release_grid(mut s, Input { x: 382, y: 342 })
+    assert s.popup == .Appointment && s.event == 0
+    dismiss(mut s)
+    assert press_grid(mut s, .NewSlot(s.day * DAY), press)
+    release_grid(mut s, Input { x: 400, y: 60 })
+    assert s.grid.mode == .Idle && s.popup == .None && s.page == .Calendar
+}
+
+test "dropping into another day updates the grid and patches only times with a version guard" {
+    let s = drag_day()
+    s.sample = false
+    s.period = .Week
+    let (a, b) = bounds(s.day, s.period)
+    let col = s.day - a
+    let left = grid_left(s)
+    let w = s.w - left - 12
+    for i in 0..7 {
+        let x = left + i.to_i64() * w / 7
+        assert grid_time(s, x, 171) == .Some((a + i.to_i64()) * DAY + 420)
+    }
+    let from = left + 1 + col * w / 7
+    let to = left + 1 + (if s.day + 1 == b { 0 } else { col + 1 }) * w / 7
+    let target_day = if s.day + 1 == b { a } else { s.day + 1 }
+    assert press_grid(mut s, .Event(0), Input { kind: CLICK, x: from, y: 340 })
+    s.shown.push(Event { id: "other", start: a * DAY })
+    s.shown.sort_by { x, y => x.start.cmp(y.start) }
+    release_grid(mut s, Input { x: to, y: 398 })
+    assert s.page == .Calendar && s.popup == .None && !s.saving && s.form.fields.is_empty()
+    assert s.store.events[0].start == s.day * DAY + 570
+    assert s.shown[0].start == target_day * DAY + 630 && s.shown[0].end == s.shown[0].start + 45
+    assert s.shown[0].guests == "guest@example.test"
+    let job = s.sync.pending[0]
+    assert job.task == .MoveEvent && job.id == "a1" && job.aux == "c1"
+    assert job.request.method == "PATCH" && job.request.etag == "v1"
+    assert job.request.url.ends_with("/c1/events/a1?sendUpdates=none")
+    assert !job.request.body.contains("attendees") && !job.request.body.contains("summary")
+    assert job.request.body.contains("10:30:00") && job.request.body.contains("11:15:00")
+    let failed = job.clone()
+    reject_shift(mut s, failed, 412)
+    assert s.sync.shifted.is_empty() && s.shown[0].start == s.store.events[0].start
+    assert s.time_undo.id.is_empty()
+}
+
+test "resize checks calendar revisions and never changes deliveries or read-only events" {
+    let s = drag_day()
+    let down = Input { kind: CLICK, x: 400, y: 355 }
+    s.shown[0].editable = false
+    assert !press_grid(mut s, .Event(0), down)
+    s.shown[0].editable = true
+    s.shown[0].source_order = "A34"
+    assert !press_grid(mut s, .ResizeEvent(0, false), down)
+    s.shown[0].source_order = ""
+    assert press_grid(mut s, .ResizeEvent(0, false), down)
+    assert follow_grid(mut s, 400, 180)
+    assert s.grid.end - s.grid.start == 15
+    s.shown[0].etag = "v2"
+    release_grid(mut s, Input { x: 400, y: 410 })
+    assert s.page == .Calendar && !s.toast.is_empty() && s.grid.mode == .Idle
+    assert press_grid(mut s, .ResizeEvent(0, true), down)
+    release_grid(mut s, Input { x: 400, y: 229 })
+    assert s.page == .Calendar && s.shown[0].start == s.day * DAY + 480 && s.shown[0].end == s.day * DAY + 615
+    undo_time(mut s)
+    assert s.shown[0].start == s.day * DAY + 570 && s.shown[0].end == s.day * DAY + 615
+}
+
+test "snap to midnight uses a separate end date" {
+    let s = drag_day()
+    s.cal_scroll = 15 * 60 + 15
+    let first = Input { kind: CLICK, x: 370, y: 653 }
+    assert press_grid(mut s, .NewSlot(s.day * DAY), first)
+    release_grid(mut s, Input { x: 371, y: 686 })
+    assert s.editing.end == (s.day + 1) * DAY
+    assert s.form.fields[4] == "00:00" && s.form.fields[3] == iso(s.day + 1)
+}
+
+test "a second move during a PATCH waits for the new version without losing the latest position" {
+    let s = drag_day()
+    s.sample = false
+    let base = s.day * DAY
+    let first = s.shown[0].clone()
+    change_time(mut s, move first, base + 630, base + 675, false)
+    let job = s.sync.pending.remove(0) ?? return assert_failed()
+    let second = s.shown[0].clone()
+    change_time(mut s, move second, base + 690, base + 735, false)
+    assert s.sync.pending.is_empty()
+    let data = "{\"id\":\"a1\",\"etag\":\"v2\",\"summary\":\"Coffee\",\"start\":${endpoint_time(base + 630, false, s.zone)},\"end\":${endpoint_time(base + 675, false, s.zone)}}"
+    provide { Platform } { shift_saved(mut s, job, std.json.Cursor.new(data)) }
+    assert s.shown[0].start == base + 690 && s.store.events[0].start == base + 630
+    assert s.sync.pending.len() == 1 && s.sync.pending[0].request.etag == "v2"
+    assert s.sync.pending[0].first == base + 690
+    undo_time(mut s)
+    assert s.shown[0].start == base + 630 && s.sync.pending.len() == 1
+    assert s.sync.pending[0].first == base + 630
+}

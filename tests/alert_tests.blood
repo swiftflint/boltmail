@@ -1,0 +1,77 @@
+namespace boltmail
+
+priv fn alert_app() -> App {
+    let now = local_stamp("2027-01-05", "10:00") ?? 0
+    let s = App { now, seconds: now * 60, day: day_of(now), sample: false, foreground: false }
+    s.prefs.desktop_alerts = true
+    s.store.calendars = [Calendar { id: "c", name: "Team", reminders: [30, 5] }]
+    s.store.events = [Event { id: "a1", title: "Work", calendar: "c", start: now + 60, end: now + 120 }]
+    move s
+}
+
+test "defaults and overrides retain each Google popup and ignore email reminders" {
+    let calendars = parse_calendars(std.json.Cursor.new(r#"{"items":[{"id":"c","summary":"Calendar","defaultReminders":[{"method":"email","minutes":30},{"method":"popup","minutes":10},{"method":"popup","minutes":20}]}]}"#))
+    assert calendars[0].reminders.len() == 2 && calendars[0].reminders[0] == 10
+    let base = r#"{"id":"evt","start":{"dateTime":"2027-05-01T10:00:00+02:00"},"end":{"dateTime":"2027-05-01T11:00:00+02:00"},"reminders":{"useDefault":false,"overrides":[{"method":"popup","minutes":60},{"method":"email","minutes":5},{"method":"popup","minutes":10}]}}"#
+    let e = parse_event(std.json.Cursor.new(base), calendars[0], 0) ?? return assert_failed()
+    assert e.utc_start == e.start - 120 && e.reminder == 60 && e.additional_alerts[0] == 10
+    let silent = parse_event(std.json.Cursor.new(base.replace("popup","email")), calendars[0], 0) ?? return assert_failed()
+    assert silent.reminder == -2
+    let disabled = Event { title: "Launch", start: e.start, end: e.end, reminder: -2 }
+    let req = save_event(disabled, .None, "Etc/UTC") ?? return assert_failed()
+    assert req.body.contains("\"useDefault\":false,\"overrides\":[]")
+}
+
+test "a calendar alert arms one deadline, stays private, snoozes and survives harmless refreshes" {
+    let s = alert_app()
+    assert !wake_alerts(mut s)
+    assert s.alerts.next == s.seconds + 1800
+    s.seconds += 1800
+    s.now += 30
+    assert wake_alerts(mut s) && s.alerts.ready.len() == 1 && s.alerts.notify
+    s.alerts.notify = false
+    rebuild_calendar(mut s)
+    assert !wake_alerts(mut s) && !s.alerts.notify
+    take_alert(mut s, .DeferAlert)
+    let _ = wake_alerts(mut s)
+    assert s.alerts.next == s.seconds + 300 && s.alerts.ready.is_empty()
+    s.foreground = true
+    s.seconds += 300
+    s.now += 5
+    assert wake_alerts(mut s) && s.alerts.ready.len() == 1 && !s.alerts.notify
+    take_alert(mut s, .DismissAlert)
+    let _ = wake_alerts(mut s)
+    assert s.alerts.next == s.seconds + 1200
+    s.seconds += 1200
+    s.now += 20
+    assert wake_alerts(mut s) && s.alerts.ready.len() == 1
+    s.store.events.clear()
+    rebuild_calendar(mut s)
+    assert wake_alerts(mut s) && s.alerts.ready.is_empty() && s.alerts.next == 0
+}
+
+test "hidden, declined, disabled and unconfirmed appointments never notify" {
+    for i in 0..5 {
+        let s = alert_app()
+        match i {
+            0 => s.store.calendars[0].visible = false,
+            1 => s.store.events[0].declined = true,
+            2 => s.store.events[0].response = "needsAction",
+            3 => s.prefs.event_alerts = false,
+            _ => s.store.events[0].calendar = MAIL_CAL.clone()
+        }
+        assert !wake_alerts(mut s) && s.alerts.next == 0 && !s.alerts.notify
+    }
+}
+
+test "alerts expire without repainting every minute and stale reminders stay quiet" {
+    let s = alert_app()
+    s.store.events[0].reminder = 60
+    assert wake_alerts(mut s)
+    assert s.alerts.next == s.seconds + 90
+    s.seconds += 90
+    assert wake_alerts(mut s) && s.alerts.ready.is_empty() && s.alerts.next == 0
+    s.seconds += 900
+    rebuild_calendar(mut s)
+    assert !wake_alerts(mut s) && s.alerts.ready.is_empty()
+}

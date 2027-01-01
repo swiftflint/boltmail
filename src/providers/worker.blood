@@ -1,0 +1,138 @@
+namespace boltmail
+
+// The worker borrows one native job until this call returns. No UI state,
+// profile directory, token or response buffer is shared between workers.
+priv extern service WireIO {
+    fn open(job: u64, host: [u8], port: i32) -> u64 = "bm_socket_open"
+    fn secure(peer: u64) -> i32 = "bm_socket_secure"
+    fn close(peer: u64) = "bm_socket_close"
+    fn send(peer: u64, data: [u8]) -> i64 = "bm_socket_send"
+    fn receive(peer: u64, mut data: [u8], timeout: i32) -> i64 = "bm_socket_receive"
+    fn write(job: u64, data: [u8]) -> i32 = "bm_wire_write"
+    fn hint(job: u64) -> i32 = "bm_wire_hint"
+    fn retry(job: u64, seconds: i64) = "bm_wire_retry"
+}
+
+priv struct WireError { code: i32 }
+priv const WIRE_LIMIT: u64 = 41943040
+priv struct ProviderCall {
+    job: u64, client: Client, secret: str, address: str, method: str, url: str, path: str, body: str, etag: str
+}
+priv struct WireItem { id: str, full: bool = false }
+priv struct WireResult { code: i32 = 200, data: str = "null" }
+
+priv fn wire_path(url: str) -> str fails { WireError } {
+    for base in [GMAIL, UPLOAD, CALENDAR] {
+        if url.starts_with("$base/") {
+            let at = base.len() + 1
+            return url[at..url.find_from("?", at) ?? url.len()].clone()
+        }
+    }
+    if url.starts_with("https://people.googleapis.com/v1/people/me/connections?") { return "contacts" }
+    if url == MS_TOKEN { return "token" }
+    if url == USERINFO { return "identity" }
+    if url == BATCH { return "batch" }
+    if url == "mailbox:connect" { return "connect" }
+    if url == "mailbox:refresh" { return "refresh" }
+    if url == "mailbox:servers" { return "servers" }
+    if url == "mailbox:idle" { return "idle" }
+    fail WireError { code: 400 }
+}
+
+priv fn wire_decode(value: str) -> str fails { WireError } {
+    let bytes = std.enc.base64_decode_vec(value, .UrlNoPad) ?? fail WireError { code: 400 }
+    std.Vec.into_str(move bytes) ?? fail WireError { code: 400 }
+}
+
+priv fn wire_id(value: str) -> str { std.enc.base64_str(value, .UrlNoPad) }
+
+priv fn parameter(url: str, key: str) -> str {
+    let pair = url.split_once("?") ?? return ""
+    for entry in pair.after.split("&") {
+        let v = entry.split_once("=") ?? continue
+        if key == v.before {
+            let raw = std.enc.percent_decode_bytes(v.after.replace("+", " ")) ?? return ""
+            return std.Vec.into_str(move raw) ?? ""
+        }
+    }
+    ""
+}
+
+priv fn wire_count(url: str) -> u64 {
+    std.num.clamp(std.num.parse_u64(parameter(url, "maxResults")) ?? 50u64, 1u64, 500u64)
+}
+
+priv fn folder_role(url: str) -> str {
+    let query = parameter(url, "q").split_whitespace()
+    if query.is_empty() { return parameter(url, "labelIds") }
+    match query[0] {
+        "in:inbox" => "INBOX", "in:sent" => "SENT", "in:trash" => "TRASH",
+        "in:spam" => "SPAM", "in:drafts" => "DRAFT", _ => ""
+    }
+}
+
+priv fn cleanup_resource(path: str, role: str) -> (str, str) fails { WireError } {
+    let part = path.split_once("/") ?? fail WireError { code: 400 }
+    if !valid_id(part.after) { fail WireError { code: 400 } }
+    if part.before == "drafts" && role.is_empty() { return ("DRAFT", part.after.clone()) }
+    if part.before == "messages" && (role == "TRASH" || role == "SPAM") { return (role.clone(), part.after.clone()) }
+    fail WireError { code: 400 }
+}
+
+priv fn wire_batch(body: str) -> Vec<WireItem> fails { WireError } {
+    let result: Vec<WireItem> = []
+    let prefix = "GET /gmail/v1/users/me/messages/"
+    for line in body.lines() {
+        if !line.starts_with(prefix) { continue }
+        let fields = line[prefix.len()..].split_once("?") ?? fail WireError { code: 400 }
+        if !valid_id(fields.before) || result.len() >= 50 { fail WireError { code: 400 } }
+        result.push(WireItem { id: fields.before.clone(), full: fields.after.starts_with("format=full ") })
+    }
+    if result.is_empty() { fail WireError { code: 400 } }
+    move result
+}
+
+priv fn wire_multipart(rows: Vec<WireResult>) -> str fails { WireError } {
+    let out = ""
+    for row in rows {
+        let status = if row.code < 0 { 503i32 } else { row.code }
+        out.push("--boltmail\r\nContent-Type: application/http\r\n\r\nHTTP/1.1 $status Response\r\nContent-Type: application/json\r\n\r\n")
+        out.push(row.data)
+        out.push("\r\n")
+        if out.len() > 15728640 { fail WireError { code: 413 } }
+    }
+    out.push("--boltmail--\r\n")
+    move out
+}
+
+priv fn wire_single(rows: Vec<WireResult>) -> str fails { WireError } {
+    if rows.len() != 1 { fail WireError { code: 404 } }
+    if rows[0].code != 200 { fail WireError { code: rows[0].code } }
+    rows[0].data.clone()
+}
+
+priv fn run_adapter(r: ProviderCall) -> str needs { WireIO, Platform } fails { WireError } {
+    if r.path == "servers" && r.client.provider == "imap" && r.secret.is_empty() && r.method == "GET" {
+        return discover_servers(r)?
+    }
+    let session = HttpSession {}
+    defer { close_session(mut session) }
+    if r.client.provider == "microsoft" { return graph_call(mut session, r)? }
+    if imap_client(r.client) && !r.secret.is_empty() { return server_call(r)? }
+    fail WireError { code: 401 }
+}
+
+@c_fn("bm_provider")
+pub fn provider_worker(job: u64, verb: [u8], target: [u8], payload: [u8], auth: [u8], tag: [u8]) -> i32 needs { WireIO, Platform } {
+    if job == 0 { return -1 }
+    let root = std.json.Cursor.new(auth)
+    let client = sub(root, "client").decode<Client>() ?? return 400
+    let url = std.text.from_utf8_slice(target) ?? return 400
+    let path = wire_path(url) ?? return 400
+    let call = ProviderCall { job, client, url, path, secret: field(root, "access"), address: field(root, "address"),
+        method: std.text.from_utf8_slice(verb) ?? return 400, body: std.text.from_utf8_slice(payload) ?? return 400,
+        etag: std.text.from_utf8_slice(tag) ?? return 400 }
+    let data = run_adapter(call) catch { WireError { code } => return code }
+    if !data.is_empty() && WireIO.write(job, data) != 1 { return -3 }
+    200
+}

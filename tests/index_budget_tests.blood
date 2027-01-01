@@ -1,0 +1,47 @@
+namespace boltmail
+
+test "indexing shares CPU across background tasks and uses network waits as credit" {
+    let b = IndexBudget {}
+    assert grant_index_work(mut b, 100, 500)
+    assert grant_index_work(mut b, 102, 1100)
+    begin_index_turn(mut b)
+    // 2,200 microseconds of process CPU need 100 ms of wall time.
+    assert !grant_index_work(mut b, 110, 2700) && b.resume == 200
+    begin_index_turn(mut b)
+    assert grant_index_work(mut b, 200, 2700) && b.resume == 0
+    begin_index_turn(mut b)
+    assert grant_index_work(mut b, 600, 9300)
+    begin_index_turn(mut b)
+    assert !grant_index_work(mut b, 610, 70000) && b.resume == 1100
+    begin_index_turn(mut b)
+    assert grant_index_work(mut b, 1100, 90000)
+    begin_index_turn(mut b)
+    assert grant_index_work(mut b, 1101, -1) && b.resume == 0
+    begin_index_turn(mut b)
+    assert grant_index_work(mut b, 50, 0)
+}
+
+test "foreground requests and individual arrivals can bypass a deferred history batch" {
+    provide { Platform } {
+        let s = App { sample: false }
+        s.sync.token = "session"
+        s.sync.expires = 100
+        s.sync.verified = true
+        let now = Platform.millis()
+        s.index_budget.resume = now + 250
+        history_batches(mut s, ["a", "b"], false)
+        assert pick_request(mut s).is_none() && s.sync.background.len() == 1
+        let wait = until_next_action(s)
+        assert wait > 0 && wait <= 250
+        s.sync.pending.push(Job { task: .Message, id: "c", request: message_get("c", true) })
+        let urgent = pick_request(mut s) ?? return assert_failed()
+        assert urgent.id == "c" && s.sync.background.len() == 1
+        s.sync.background[0].ids = ["a"]
+        let single = pick_request(mut s) ?? return assert_failed()
+        assert single.id == "history" && single.ids == ["a"]
+        let first = Job { task: .Batch, request: pending_batch(), id: "initial", background: true, ids: ["a", "b"] }
+        assert !background_index_batch(first, false) && background_index_batch(first, true)
+        begin_index_turn(mut s.index_budget)
+        assert until_next_action(s) > 250
+    }
+}

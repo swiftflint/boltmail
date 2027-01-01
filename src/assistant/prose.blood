@@ -1,0 +1,142 @@
+namespace boltmail
+
+// A small on-device fallback for short dictated notes. Explicit copy and
+// quoted text never enter these transformations.
+priv fn sentence_start(text: str) -> str {
+    if text.is_empty() || !std.text.is_ascii_lower(text.byte(0)) { return text.clone() }
+    "${text[0..1].clone().ascii_upper_str()}${text[1..]}"
+}
+
+priv fn note_clock(words: Vec<str>, i: u64) -> Option<(str, u64)> {
+    let (minutes, end) = if i + 1 < words.len() && (words[i + 1].ascii_lower_str().trim_matches(".").trim_matches(",") is "am" | "pm") {
+        let meridiem = words[i + 1].ascii_lower_str().trim_matches(".").trim_matches(",")
+        (clock_word("${words[i]}$meridiem")?, i + 2)
+    } else { notice_clock(words, i)? }
+    let hour = minutes / 60 % 12
+    let h = if hour == 0 { 12i64 } else { hour }
+    let rest = if minutes % 60 == 0 { "" } else { ":${two(minutes % 60)}" }
+    let suffix = if minutes < 720 { "AM" } else { "PM" }
+    .Some(("$h$rest $suffix", end))
+}
+
+priv fn note_times(text: str) -> Vec<str> {
+    let words = text.replace(",", " ").replace("?", " ").replace("!", " ").split_whitespace()
+    let times: Vec<str> = []
+    let i = 0u64
+    while i < words.len() {
+        if note_clock(words, i) is .Some((clock, next)) { times.push(move clock); i = next }
+        else { i += 1 }
+    }
+    move times
+}
+
+priv fn direct_question(text: str) -> str {
+    let lower = text.ascii_lower_str()
+    if lower.starts_with("to ") { return "Could you please ${text[3..]}" }
+    for prefix in ["if ", "whether "] {
+        if !lower.starts_with(prefix) { continue }
+        let rest = text[prefix.len()..]
+        for actor in ["he ", "she ", "they ", "you ", "we "] {
+            if !lower[prefix.len()..].starts_with(actor) { continue }
+            let who = if actor == "we " { "we" } else { "you" }
+            let tail = rest[actor.len()..].clone()
+            for verb in ["can", "could", "will", "would", "is", "are", "have", "has"] {
+                if !tail.ascii_lower_str().starts_with("$verb ") { continue }
+                let aux = if verb == "is" { "are" } else if verb == "has" { "have" } else { verb.clone() }
+                return "${sentence_start(aux)} $who ${tail[verb.len()+1..]}"
+            }
+        }
+        return "Could you let me know $text"
+    }
+    text.clone()
+}
+
+priv fn note_sentence(text: str, mode: NoteStyle, cue: str) -> str {
+    let value = if mode == .Ask { direct_question(text) } else { text.clone() }
+    let words = value.split_whitespace()
+    let out: Vec<str> = []
+    let i = 0u64
+    while i < words.len() {
+        let w = words[i]
+        if note_clock(words, i) is .Some((clock, next)) {
+            if !out.is_empty() && (out[out.len()-1] is "morning" | "afternoon" | "evening" | "tomorrow" | "today" | "you") {
+                if out.len() >= 3 && out[out.len()-3] == "in" && out[out.len()-2] == "the" &&
+                    (out[out.len()-1] == "morning" && clock.ends_with("AM") ||
+                     (out[out.len()-1] is "afternoon" | "evening") && clock.ends_with("PM")) {
+                    out.truncate(out.len()-3)
+                }
+                out.push("at")
+            }
+            if words[next-1].ends_with(",") { clock.push(",") }
+            else if next < words.len() && words[next-1].ends_with(".") { clock.push(".") }
+            out.push(move clock)
+            i = next
+            continue
+        }
+        let lower = w.ascii_lower_str()
+        let key = lower.trim_matches(",").trim_matches(".").trim_matches("?").trim_matches("!")
+        let word = if lower == "i" { "I" } else if w == "i'll" || w == "i’ll" { "I’ll" }
+            else if w == "i'm" || w == "i’m" { "I’m" } else { w.clone() }
+        if i > 0 && (key is "him" | "her" | "them") &&
+            (words[i-1].ascii_lower_str() is "meet" | "meeting" | "see" | "seeing" | "call" | "calling" | "join" | "joining") &&
+            (cue.is_empty() || cue.contains(" $key ") || cue.contains(" $key,") || mode == .Direct) {
+            word = "you${w[key.len()..]}"
+        }
+        out.push(move word)
+        i += 1
+    }
+    let sentence = sentence_start(std.text.join(out, " "))
+    for verb in ["meet", "call", "join", "see"] {
+        let form = if verb == "see" { "seeing" } else { "${verb}ing" }
+        for start in ["I will be $form you", "I’ll be $form you", "I will $verb you"] {
+            if sentence == start || sentence.starts_with("$start ") || sentence.starts_with("$start.") {
+                sentence = "I’ll $verb you${sentence[start.len()..]}"
+                break
+            }
+        }
+    }
+    if !sentence.is_empty() && !sentence.ends_with(".") && !sentence.ends_with("?") && !sentence.ends_with("!") &&
+        !sentence.ends_with("…") && !sentence.contains("://") {
+        let q = sentence.ascii_lower_str()
+        let question = mode == .Ask || q.starts_with("can ") || q.starts_with("could ") || q.starts_with("would ")
+        sentence.push(if question { "?" } else { "." })
+    }
+    move sentence
+}
+
+priv fn note_subject(text: str) -> str {
+    let title = ""
+    for line in text.split("\n") {
+        let short = clean_line(line)
+        if short.is_empty() { continue }
+        let low = short.ascii_lower_str()
+        if (low.starts_with("hi ") || low.starts_with("hello ") || low.starts_with("dear ") ||
+            low.starts_with("hey ")) && short.ends_with(",") { continue }
+        title = move short
+        break
+    }
+    let words = title.ascii_lower_str().replace(".", " ").replace("?", " ").replace(",", " ").split_whitespace()
+    let kind = if words.contains("meet") || words.contains("meeting") { "Meeting" }
+        else if words.contains("call") || words.contains("calling") { "Call" } else { "" }
+    if !kind.is_empty() {
+        let times = note_times(title)
+        if times.len() == 1 { return "$kind at ${times[0]}" }
+        if words.contains("morning") { return "Morning ${kind.ascii_lower_str()}" }
+    }
+    let low = title.ascii_lower_str()
+    if low.starts_with("can you join ") || low.starts_with("could you join ") || low.starts_with("are you available ") {
+        if words.contains("tomorrow") { return "Availability tomorrow" }
+        if words.contains("today") { return "Availability today" }
+        return "Checking availability"
+    }
+    if low.starts_with("what time ") || low.starts_with("when can ") { return "Finding a time" }
+    if (try title.split_once(". ")) is .Ok(first) { title = first.before.trim() }
+    let parts: Vec<str> = []
+    for word in title.split_whitespace() {
+        if word.contains("@") || word.contains("://") || word.len() > 64 { break }
+        parts.push(word.clone())
+        if parts.len() == 8 { break }
+    }
+    let summary = std.text.join(parts, " ").trim_matches(".").trim_matches(",")
+    if summary.is_empty() { "Quick note" } else { bounded(sentence_start(summary), 72) }
+}

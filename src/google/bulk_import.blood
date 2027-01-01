@@ -1,0 +1,319 @@
+namespace boltmail
+
+// The default first pass reads Gmail's special-use folders. REST
+// remains the source of truth for IDs, missing rows and later changes.
+// MailBook holds only the durable position, never a connection or grant.
+priv const IMAP_RANGE: u64 = 256
+priv const IMAP_HOST: str = "imaps://imap.gmail.com:993"
+
+@derive(Copy, Eq)
+priv enum BulkPhase { Idle, List, Examine, Fetch }
+// Yield to the window between small groups of headers. Staged blocks stay
+// private until the complete range is ready for one manifest checkpoint.
+priv struct BulkWindow {
+    wire: str = "", spans: Vec<ImapSpan> = [], left: u64 = 0,
+    blocks: Vec<MailBlock> = [], chunk: MailBlock = MailBlock {}
+}
+
+priv struct BulkImport {
+    window: BulkWindow = BulkWindow {},
+    phase: BulkPhase = .Idle, session: str = "", folders: Vec<str> = [],
+    width: u64 = IMAP_RANGE, low: u64 = 0, high: u64 = 0, retries: u64 = 0, skipped: bool = false
+}
+
+// This outlives a cancelled import. Never attach a late response to the
+// next sign-in, even when signing back into the same address.
+priv struct BulkWorker { owner: str = "", active: bool = false }
+
+priv fn start_bulk_import(mut s: App) -> bool needs { Platform } {
+    if !s.sync.imap || external_client(s.sync.client) || !s.sync.verified || s.sample || s.library.book.complete ||
+        s.library.book.total <= 90 || s.library.book.bulk_folder >= 3 { return false }
+    let session = random_key() ?? return false
+    s.seed.bulk = BulkImport { phase: .List, session }
+    true
+}
+
+priv fn finish_bulk_import(mut s: App, fallback: bool) needs { Platform } {
+    s.seed.bulk = BulkImport {}
+    s.seed.bulk_fallback = fallback
+    // Preserve the API suffix when upgrading an existing partial index.
+    // resume_listing drops all IDs satisfied by the bulk pass.
+    s.seed.sample_at = s.library.book.index_ms
+    resume_listing(mut s)
+}
+
+priv fn bulk_checkpoint(mut s: App) -> bool needs { Platform } {
+    if flush_headers(mut s) && commit_library(mut s.library) { return true }
+    s.seed.bulk = BulkImport {}
+    import_storage_error(mut s)
+    false
+}
+
+priv fn bulk_folder(mut s: App) needs { Platform } {
+    let n = s.library.book.bulk_folder
+    while n < 3 && s.seed.bulk.folders[n].is_empty() { n += 1 }
+    if n != s.library.book.bulk_folder {
+        s.library.book.bulk_folder = n
+        s.library.book.bulk_validity = 0
+        s.library.book.bulk_next = 0
+    }
+    if n >= 3 {
+        if bulk_checkpoint(mut s) { finish_bulk_import(mut s, false) }
+    } else { s.seed.bulk.phase = .Examine }
+}
+
+priv fn bulk_range(mut s: App) needs { Platform } {
+    let high = s.library.book.bulk_next
+    if high == 0 {
+        s.library.book.bulk_folder += 1
+        s.library.book.bulk_validity = 0
+        bulk_folder(mut s)
+        return
+    }
+    s.seed.sample_at = s.library.book.index_ms
+    s.seed.bulk.low = high - std.num.min(high, s.seed.bulk.width) + 1
+    s.seed.bulk.high = high
+    s.seed.bulk.phase = .Fetch
+}
+
+priv fn advance_bulk_range(mut s: App) {
+    s.library.book.bulk_next = s.seed.bulk.low - 1
+    if s.library.book.bulk_next == 0 {
+        s.library.book.bulk_folder += 1
+        s.library.book.bulk_validity = 0
+    }
+}
+
+priv fn retry_bulk(mut s: App, status: i32) needs { Platform } {
+    // A disconnected socket is re-selected at the last committed range.
+    // On persistent failure leave every missing ID to the ordinary scan.
+    if status == -3 && s.seed.bulk.phase == .Fetch && s.seed.bulk.low > 0 {
+        let span = s.seed.bulk.high - s.seed.bulk.low + 1
+        if span > 1 {
+            s.seed.bulk.width = span / 2
+        } else if !s.seed.bulk.skipped {
+            // Isolate a single oversized literal for the API scan. Don't
+            // abandon the entire mailbox or retry it again on relaunch.
+            advance_bulk_range(mut s)
+            if !bulk_checkpoint(mut s) { return }
+            if s.library.book.bulk_folder >= 3 { finish_bulk_import(mut s, false); return }
+            s.seed.bulk.width = IMAP_RANGE
+            s.seed.bulk.skipped = true
+        } else {
+            finish_bulk_import(mut s, true)
+            return
+        }
+    } else if status == -1 && s.seed.bulk.retries < 1 {
+        s.seed.bulk.retries += 1
+    } else {
+        finish_bulk_import(mut s, true)
+        return
+    }
+    s.seed.bulk.phase = .List
+}
+
+priv fn bulk_slice(mut s: App) needs { Platform } {
+    let batch = std.mem.replace(mut s.seed.bulk.window, BulkWindow {})
+    let stop = batch.left - std.num.min(batch.left, MAIL_PAGE_SIZE)
+    let deadline = Platform.millis() + 4
+    // Gmail returns oldest first. Process from the end without re-reading
+    // any bytes when input, another account or a network job wakes us.
+    while batch.left > stop {
+        batch.left -= 1
+        let span = batch.spans[batch.left]
+        let m = imap_mail(s, batch.wire[span.first..span.last], s.library.book.bulk_folder) ?? continue
+        if s.library.lookup.contains(m.id) { continue }
+        let group = mail_insight(s, m).group
+        observe_envelope(mut s, m, true)
+        if !pack_mail(mut batch.chunk, m, group, "") {
+            s.seed.bulk = BulkImport {}
+            import_storage_error(mut s)
+            return
+        }
+        if batch.chunk.refs.len() == MAIL_PAGE_SIZE {
+            batch.blocks.push(std.mem.replace(mut batch.chunk, MailBlock {}))
+        }
+        if Platform.millis() >= deadline { break }
+    }
+    if batch.left > 0 {
+        s.seed.bulk.window = move batch
+        return
+    }
+    let start = s.library.entries.len()
+    let append_only = s.library.sorted && s.library.fresh.is_empty()
+    if !batch.chunk.refs.is_empty() { batch.blocks.push(move batch.chunk) }
+    for chunk in move batch.blocks {
+        // A foreground request may have added a full message between
+        // slices. Its body and labels must win over the staged header.
+        chunk.refs.retain { v => !s.library.lookup.contains(v.id) }
+        if !publish_block(mut s.library, move chunk) {
+            s.seed.bulk = BulkImport {}
+            import_storage_error(mut s)
+            return
+        }
+    }
+    let scanned = s.seed.bulk.high - s.seed.bulk.low + 1
+    sample_headers(mut s, scanned, true)
+    // A crash before publishing this manifest leaves the old cursor and
+    // records intact. Advancing never marks the mailbox complete.
+    advance_bulk_range(mut s)
+    if !bulk_checkpoint(mut s) { return }
+    if s.library.entries.len() > start {
+        if !s.seed.background {
+            if !open_imported_mail(mut s) { return }
+        } else if !refresh_imported_mail(mut s, start, append_only) { return }
+    }
+    s.seed.bulk.retries = 0
+    s.seed.bulk.skipped = false
+    // Grow back after an outlier. Retain headroom under the transport's
+    // 4 MiB limit when a whole run of messages has unusually long headers.
+    if batch.wire.len() < 1572864 {
+        s.seed.bulk.width = std.num.min(IMAP_RANGE, s.seed.bulk.width * 2)
+    }
+    if s.library.book.bulk_next == 0 { bulk_folder(mut s) }
+    else { bulk_range(mut s) }
+}
+
+priv fn bulk_result(mut s: App, code: i32, move data: str) needs { Platform } {
+    if code != 200 { retry_bulk(mut s, code); return }
+    match s.seed.bulk.phase {
+        .List => {
+            let folders = imap_folders(data) ?? return finish_bulk_import(mut s, true)
+            s.seed.bulk.folders = move folders
+            bulk_folder(mut s)
+        },
+        .Examine => {
+            let (size, validity) = imap_snapshot(data) ?? return finish_bulk_import(mut s, true)
+            let saved = s.library.book.bulk_next
+            s.library.book.bulk_next = if s.library.book.bulk_validity == validity && saved > 0 {
+                std.num.min(size, saved)
+            } else { size }
+            s.library.book.bulk_validity = validity
+            bulk_range(mut s)
+        },
+        .Fetch => {
+            let spans = imap_records(data, 1024) ?? return retry_bulk(mut s, -3)
+            let left = spans.len()
+            s.seed.bulk.window = BulkWindow { wire: move data, spans: move spans, left }
+            bulk_slice(mut s)
+        },
+        .Idle => {}
+    }
+}
+
+priv fn open_imap(s: App, method: str, session: str) -> bool needs { Network } {
+    if !email_address(s.bound) || !s.bound.eq_ignore_ascii_case(s.sync.email) ||
+        s.sync.token.is_empty() || !safe_header(s.sync.token) { return false }
+    if external_client(s.sync.client) {
+        return method == "IDLE" && imap_client(s.sync.client) && Network.submit(12, "IDLE", "mailbox:idle", "",
+            provider_auth(s.sync.client, s.sync.token, s.bound), "") == 1
+    }
+    let auth = std.enc.base64_str("user=${s.bound}\u{1}auth=Bearer ${s.sync.token}\u{1}\u{1}", .Standard)
+    Network.submit(11, method, IMAP_HOST, "", auth, session) == 1
+}
+
+priv fn submit_bulk(s: App) -> bool needs { Network } {
+    let scan = s.seed.bulk
+    match scan.phase {
+        .List => open_imap(s, "LIST", scan.session),
+        .Examine => Network.submit(11, "EXAMINE", IMAP_HOST, scan.folders[s.library.book.bulk_folder], "", scan.session) == 1,
+        .Fetch => Network.submit(11, "FETCH", IMAP_HOST, "${scan.low}:${scan.high}", "", scan.session) == 1,
+        .Idle => false
+    }
+}
+
+// An old 8-bit Subject must not invalidate 255 other messages. Keep the
+// IMAP literal lengths intact, marking just the damaged records for REST.
+priv fn bulk_text(move bytes: Vec<u8>) -> Option<str> {
+    if (try std.text.from_utf8_slice(bytes)) is .Err(_) {
+        let at = 0u64
+        while at < bytes.len() {
+            let b = bytes[at]
+            if b < 128 { at += 1; continue }
+            let n = if b < 224 { 2u64 } else if b < 240 { 3u64 } else { 4u64 }
+            if at + n <= bytes.len() && (try std.text.from_utf8_slice(bytes[at..at+n])) is .Ok(_) {
+                at += n
+            } else {
+                bytes[at] = 0
+                at += 1
+            }
+        }
+    }
+    .Some(std.Vec.into_str(move bytes) ?? return .None)
+}
+
+priv fn bulk_collect(status: i32) -> Option<str> needs { Network } {
+    let size = Network.imap_size()
+    let empty: Vec<u8> = []
+    if status != 200 || size == 0 || size > 4194304 {
+        let _ = Network.imap_collect(mut empty)
+        return .None
+    }
+    let bytes = Vec.with_capacity_u8(size)
+    let at = 0u64
+    while at < size {
+        let end = std.num.min(size, at + 65536)
+        bytes.resize_u8(end, 0)
+        if Network.imap_collect(mut bytes.slice_mut(at, end)) != end - at {
+            let _ = Network.imap_collect(mut empty)
+            return .None
+        }
+        at = end
+    }
+    bulk_text(move bytes)
+}
+
+priv fn bulk_step(mut s: App) -> bool needs { Network, Platform } {
+    if s.sync.listener.active { return false }
+    if !s.sync.stream.active && s.sync.stream.owner.is_empty() && s.seed.bulk.phase == .Idle { return false }
+    let changed = false
+    if s.seed.bulk.phase != .Idle {
+        if !importing(s) || s.sample || !s.seed.issue.is_empty() || s.library.broken {
+            s.seed.bulk = BulkImport {}
+        } else if !s.sync.imap || !s.sync.verified || s.sync.paused {
+            let fallback = s.sync.imap
+            finish_bulk_import(mut s, fallback)
+            changed = true
+        } else if s.seed.bulk.window.left > 0 {
+            if s.seed.background && !index_ready(mut s.index_budget) { return false }
+            bulk_slice(mut s)
+            changed = true
+        }
+    }
+    if s.sync.stream.active {
+        let owner = s.sync.stream.owner
+        let current = !owner.is_empty() && owner == s.seed.bulk.session
+        let status = Network.imap_status()
+        if status == 0 {
+            if !current && !owner.is_empty() { Network.imap_cancel() }
+            return changed
+        }
+        if current && status == 200 && s.seed.background && s.seed.bulk.phase == .Fetch &&
+            !index_ready(mut s.index_budget) { return changed }
+        s.sync.stream.active = false
+        if current {
+            let data = bulk_collect(status) ?? ""
+            if !data.is_empty() { bulk_result(mut s, status, move data) }
+            else { retry_bulk(mut s, if status == 200 { -3 } else { status }) }
+            changed = true
+        } else {
+            let empty: Vec<u8> = []
+            let _ = Network.imap_collect(mut empty)
+        }
+    }
+    if s.seed.bulk.window.left > 0 { return false }
+    if s.seed.bulk.phase != .Idle {
+        if submit_bulk(s) {
+            s.sync.stream.owner = s.seed.bulk.session.clone()
+            s.sync.stream.active = true
+            return changed
+        }
+        finish_bulk_import(mut s, true)
+        changed = true
+    }
+    if !s.sync.stream.owner.is_empty() {
+        let owner = std.mem.replace(mut s.sync.stream.owner, "")
+        s.sync.stream.active = Network.submit(11, "DISCONNECT", IMAP_HOST, "", "", owner) == 1
+    }
+    changed
+}

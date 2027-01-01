@@ -1,0 +1,59 @@
+namespace boltmail
+
+// The groups already live in the local index, so a tab only filters rows.
+priv const SPLITS: [Focus; 6] = [.All, .Reply, .Priority, .Updates, .Orders, .Lists]
+priv const SPLIT_HEIGHT: i64 = 40
+
+priv fn split_bar(s: App) -> bool { s.prefs.split_inbox && s.folder == .Inbox && !s.searching }
+
+priv fn split_unread(s: App, focus: Focus) -> u64 {
+    let n: u64 = 0
+    if focus == .All { return s.counts.inbox }
+    for i in 0..FOCUS.len() { if focus_match(FOCUS[i], focus) { n += s.counts.groups[i].to_u64() } }
+    n
+}
+
+priv fn next_split(mut s: App, back: bool) {
+    if s.page != .Mail || s.folder != .Inbox { return }
+    let count = SPLITS.len()
+    let at = 0u64
+    for i in 0..count { if SPLITS[i] == s.focus { at = i } }
+    let focus = SPLITS[if back { (at + count - 1) % count } else { (at + 1) % count }]
+    set_folder(mut s, .Inbox)
+    s.focus = focus
+    filter_mail(mut s)
+}
+
+priv fn draw_splits(s: App, mut f: Frame, top: i64) needs { Window } {
+    let p = f.p
+    let x = f.side + 25
+    let end = f.w - 33
+    let cy = top + 19
+    line(x, top + SPLIT_HEIGHT - 2, end - x, p.line)
+    let at = x
+    let shown = false
+    for focus in SPLITS {
+        let active = s.focus == focus
+        let name = if focus == .All { "All" } else { focus_name(focus) }
+        let unread = split_unread(s, focus)
+        let count = if unread > 999 { "999+" } else { "$unread" }
+        let width = Window.measure(name, 13, 560)
+        let extra = if unread > 0 { Window.measure(count, 11, 540) + 7 } else { 0i64 }
+        if at + width + extra > end - 92 { break }
+        let action = Action.Focus(focus)
+        let ink = if active { p.accent } else { hover_color(p.secondary, p.ink, warmth(f, action)) }
+        label(name, at, cy, width + 2, 13, if active { 560 } else { 480 }, ink)
+        if unread > 0 { label(count, at + width + 7, cy, extra, 11, 540, if active { p.accent } else { p.muted }) }
+        if active { box(at, top + SPLIT_HEIGHT - 4, width + extra, 3, 2, p.accent); shown = true }
+        hit(mut f, rect(at - 9, top + 3, width + extra + 18, 32), action)
+        at += width + extra + 24
+    }
+    let other = s.focus != .All && !shown
+    let name = if other { focus_name(s.focus) } else { "More" }
+    let width = std.num.min(Window.measure(name, 12, 500), 76)
+    let r = rect(end - width - 24, cy - 13, width + 26, 26)
+    if f.hover == .Filters { fill(r, 7, p.shade) }
+    label(name, r.x + 6, cy, width + 1, 12, 490, if other { p.accent } else { p.muted })
+    glyph("chevron-down", r.x + r.w - 9, cy, 10, p.icon)
+    hit(mut f, r, .Filters)
+}

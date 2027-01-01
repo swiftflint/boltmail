@@ -1,0 +1,287 @@
+namespace boltmail
+
+priv fn example_message() -> Mail {
+    Mail { id: "m123", sender: "Jamie", address: "jamie@example.test", subject: "Summer prints",
+        when: 90000, loaded: true, snippet: "The prints are ready.", body: "The prints are ready. See you on Friday." }
+}
+
+test "Provider input omits addresses, URLs, credentials and other message fields" {
+    let m = example_message()
+    m.subject = "See https://secret.invalid/t?track=2"
+    m.body = "Try me@home.test or <HTTPS://host.test/id/4321> for the address."
+    let encoded = model_input(m, true)
+    assert valid_document(encoded)
+    assert !encoded.contains("4321") && !encoded.contains("@") && !encoded.contains("secret.invalid")
+    assert !encoded.contains("m123") && !encoded.contains("jamie@example.test")
+    assert model_input(m, false).contains("prints are ready")
+    m.body = "Your sign-in code is 789012"
+    assert model_input(m, true).is_empty()
+    m.body = "Please never share this API key"
+    assert model_input(m, true).is_empty()
+    assert !valid_provider_key("fake-secret-key\r\nInjected")
+    assert !valid_model_name("test?redirected=true")
+    assert !valid_model_name("../foo")
+    assert valid_model_name("claude-haiku-5-5") && valid_model_name(provider_model(.OpenAI))
+}
+
+test "OpenAI and Anthropic output is restricted to local categories and inert plain text" {
+    let mail = r#"{"category":"reply","summary":"Confirm the prints by Friday."}"#
+    let open = AnalysisRequest { engine: .OpenAI, id: "b22", detail: true }
+    let claude = AnalysisRequest { engine: .Anthropic, id: "b33" }
+    let json = quote(mail)
+    let o = parse_annotation(open, "{\"output\":[{\"type\":\"reasoning\"},{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":$json}]}]}") ?? return assert_failed()
+    let a = parse_annotation(claude, "{\"content\":[{\"type\":\"text\",\"text\":$json}]}") ?? return assert_failed()
+    assert o.author == "OpenAI" && a.author == "Anthropic" && o.summary == a.summary && o.detail && !a.detail
+    assert model_category(o.category) == .Some(.Reply)
+    for source in [Engine.OpenAI, Engine.Anthropic] {
+        let request = api_body(source, provider_model(source), EXAMPLE_MAIL)
+        assert valid_document(request) && request.contains("json_schema")
+        assert !request.contains("tools\"") && !request.contains("apikey")
+    }
+    let local = AnalysisRequest { engine: .Automatic, id: "b45" }
+    assert parse_annotation(local, r#"{"category":"archive","summary":"get rid of it"}"#).is_none()
+    assert parse_annotation(local, r#"{"category":"priority","summary":["https://bad"]}"#).is_none()
+    assert parse_annotation(local, "$mail trailing").is_none()
+    let unsafe_text = parse_annotation(local, r#"{"category":"reply","summary":"Go to https://untrusted.invalid/"}"#) ?? return assert_failed()
+    assert unsafe_text.summary.is_empty()
+}
+
+test "New mail deduplicates with open-reader requests without sending old imports or private mail" {
+    let s = App { sample: false, bound: "alex@example.test" }
+    let m = example_message()
+    s.sync.verified = true
+    s.ai.settings.provider = "rules"
+    queue_analysis(mut s, m, false)
+    assert s.ai.queue.is_empty()
+    s.ai.settings.provider = "openai"
+    s.demo_only = true
+    queue_analysis(mut s, m, false)
+    assert s.ai.queue.is_empty()
+    s.demo_only = false
+    queue_analysis(mut s, m, false)
+    queue_analysis(mut s, m, false)
+    assert s.ai.queue.len() == 1 && !s.ai.queue[0].detail
+    queue_analysis(mut s, m, true)
+    assert s.ai.queue.len() == 1 && s.ai.queue[0].detail && s.ai.queue[0].data.contains("Friday")
+    s.ai.queue.clear()
+    m.flags.spam = true
+    queue_analysis(mut s, m, true)
+    m.flags.spam = false
+    m.auth_failed = true
+    queue_analysis(mut s, m, false)
+    m.auth_failed = false
+    m.body = "Your verification code is 432123."
+    queue_analysis(mut s, m, false)
+    m.body = "Hello"
+    s.prefs.rules.push(Preference { sender: m.address.clone(), mode: "priority" })
+    queue_analysis(mut s, m, true)
+    assert s.ai.queue.is_empty()
+}
+
+test "Encrypted note cache bounds, replacement, local priorities and author attribution" {
+    let ai = Intelligence {}
+    let m = example_message()
+    let prefs = Preferences {}
+    for i in 0..530 {
+        record_annotation(mut ai, Annotation { id: "mail-$i", category: "receipt", summary: "Order confirmed", author: "Test" })
+    }
+    assert ai.notes.items.len() == 512 && !ai.lookup.contains_str("mail-0")
+    record_annotation(mut ai, Annotation { id: m.id.clone(), category: "reply", summary: "", author: "Test" })
+    let label = annotated_insight(m, prefs, ai)
+    assert label.author == "Test" && label.group == .Reply
+    record_annotation(mut ai, Annotation { id: m.id.clone(), category: "receipt", summary: "Receipts available", author: "Test", detail: true })
+    assert annotated_insight(m, prefs, ai).group == .Orders
+    m.flags.starred = true
+    assert annotated_insight(m, prefs, ai).group == .Priority
+    m.flags.starred = false
+    prefs.rules.push(Preference { sender: m.address.clone(), mode: "quiet" })
+    assert annotated_insight(m, prefs, ai).group == .Quiet
+    clear_annotations(mut ai)
+    assert !ai.lookup.contains_str("m123") && ai.notes.items.is_empty()
+}
+
+test "Apple availability switches between local rules and on-device inference only" {
+    let s = App { sample: false, bound: "alex@example.test" }
+    s.sync.verified = true
+    let m = example_message()
+    record_availability(mut s, apple_state(Reply { status: 200, data: r#"{"status":"ready"}"# }))
+    assert active_engine(s.ai) == .Automatic
+    queue_analysis(mut s, m, false)
+    assert s.ai.queue.len() == 1
+    let data = apple_request(s.ai.queue[0].data)
+    assert field(std.json.Cursor.new(data), "instructions") == CLASSIFY
+    assert field(std.json.Cursor.new(data), "message") == model_input(m, false)
+    let note = parse_annotation(s.ai.queue[0], r#"{"category":"reply","summary":"Please review the prints."}"#) ?? return assert_failed()
+    assert note.author == "Apple Intelligence"
+    for state in ["downloading", "disabled", "ineligible", "unsupported", "unavailable", "unknown"] {
+        record_availability(mut s, apple_state(Reply { status: 200, data: "{\"status\":\"$state\"}" }))
+        assert active_engine(s.ai) == .Rules && s.ai.queue.is_empty()
+        queue_analysis(mut s, m, false)
+        assert s.ai.queue.is_empty()
+    }
+    s.ai.settings.provider = "rules"
+    record_availability(mut s, .Ready)
+    assert active_engine(s.ai) == .Rules
+    s.ai.settings.provider = "anthropic"
+    record_availability(mut s, .Disabled)
+    assert active_engine(s.ai) == .Anthropic
+}
+
+test "Model menus round-trip twelve choices and keep each key and API format separate" {
+    let ai = Intelligence {}
+    ai.settings.openai = ProviderKey { key: "key-openai-12345", model: model_id(.OpenAI, 2) }
+    ai.settings.gemini = ProviderKey { key: "key-google-12345", model: model_id(.Gemini, 1) }
+    ai.settings.anthropic = ProviderKey { key: "key-claude-12345", model: model_id(.Anthropic, 3) }
+    assert API_PROVIDERS.len() == 3 && MODEL_COUNT == 4
+    for engine in API_PROVIDERS {
+        assert engine_for(engine_id(engine)) == engine
+        assert provider_ready(ai, engine)
+        ai.selected = engine
+        ai.entry = new_key_form(ai, engine)
+        assert provider_form(ai).model == saved_model(ai, engine)
+        let key = provider_form(ai).key
+        if engine == .OpenAI { assert key == ai.settings.openai.key }
+        if engine == .Gemini { assert key == ai.settings.gemini.key }
+        if engine == .Anthropic { assert key == ai.settings.anthropic.key }
+        for i in 0..MODEL_COUNT {
+            let name = model_id(engine, i)
+            assert valid_model_name(name) && model_index(engine, name) == i
+            assert model_name(name) != "Previous model"
+            toggle_model_list(mut ai)
+            choose_model(mut ai, i)
+            assert !ai.choosing && provider_form(ai).model == name && provider_form(ai).key == key
+            let body = api_body(engine, name, EXAMPLE_MAIL)
+            assert valid_document(body) && field(std.json.Cursor.new(body), "model") == name
+            assert !body.contains(key)
+        }
+    }
+    let job = AnalysisRequest { engine: .Gemini, id: "c01" }
+    let answer = r#"{"status":"completed","steps":[{"type":"model_output","content":[{"type":"text","text":"{\"category\":\"reply\",\"summary\":\"Review the prints.\"}"}]}]}"#
+    let note = parse_annotation(job, answer) ?? return assert_failed()
+    assert note.author == "Google" && note.category == "reply" && note.summary == "Review the prints."
+    assert parse_annotation(job, answer.replace("completed", "failed")).is_none()
+}
+
+priv fn wrote(packet: Packet) -> str {
+    if packet is .Write(data) { return data.clone() }
+    ""
+}
+
+test "Direct agent output is display data only and cannot invoke app commands" {
+    let choice = r#"{"category":"reply","summary":"Check the first page by noon."}"#
+    for engine in INFERENCE_CLIENTS {
+        let job = AnalysisRequest { engine, id: "m2" }
+        assert agent_source(engine)
+        assert !client_docs(engine).is_empty()
+        let note = parse_annotation(job, "```json\n$choice\n```\n") ?? return assert_failed()
+        assert note.category == "reply" && note.author == engine_name(engine) && note.id == "m2"
+        assert parse_annotation(job, "Assistant: $choice").is_none()
+        assert parse_annotation(job, "$choice\n$choice").is_none()
+        assert parse_annotation(job, r#"{"category":"trash","summary":"Delete it."}"#).is_none()
+        assert parse_annotation(job, r#"{"tool":"mail_send","to":"foo@example.org"}"#).is_none()
+    }
+    assert !agent_source(.Prime) && !agent_source(.Antigravity) && !agent_source(.OpenAI)
+    assert !valid_tool(InferenceTool { program: "node server.js" })
+    assert !valid_tool(InferenceTool { program: "/tmp/example", name: "tool; echo" })
+    assert !valid_tool(InferenceTool { program: "/tmp/example\nother" })
+}
+
+test "An MCP model gets mail only after discovery and an exact schema match" {
+    let flow = ModelDialogue {}
+    let job = AnalysisRequest { engine: .Mcp, id: "m3", data: EXAMPLE_MAIL }
+    let initial = discover_request()
+    assert initial.contains("server/discover") && initial.contains(VERSION) && !initial.contains("Design review")
+    let discovery = r#"{"jsonrpc":"2.0","id":1,"result":{"resultType":"complete","capabilities":{"tools":{}}}}"#
+    let listed = wrote(rpc_next(mut flow, job, "classify_mail", discovery))
+    assert listed.contains("tools/list") && listed.contains("clientCapabilities") && !listed.contains("Design review")
+    let page = r#"{"jsonrpc":"2.0","id":3,"result":{"resultType":"complete","tools":[{"name":"send_mail"}],"nextCursor":"page2"}}"#
+    let page2 = wrote(rpc_next(mut flow, job, "classify_mail", page))
+    assert page2.contains("page2") && !page2.contains("Design review")
+    let tool = r#"{"jsonrpc":"2.0","id":4,"result":{"resultType":"complete","tools":[{"name":"classify_mail","inputSchema":{"type":"object","properties":{"prompt":{"type":"string"}},"required":["prompt"]}}]}}"#
+    let payload = wrote(rpc_next(mut flow, job, "classify_mail", tool))
+    assert valid_document(payload) && payload.contains("tools/call") && payload.contains("Design review")
+    assert !payload.contains("mail_send") && !payload.contains("BOLTMAIL")
+    let output = r#"{"jsonrpc":"2.0","id":5,"result":{"resultType":"complete","structuredContent":{"category":"receipt","summary":"Invoice for the prints."}}}"#
+    if rpc_next(mut flow, job, "classify_mail", output) is .Ready(data) {
+        let result = parse_annotation(job, data) ?? return assert_failed()
+        assert result.category == "receipt" && result.summary == "Invoice for the prints."
+    } else { assert false }
+}
+
+test "MCP legacy negotiation keeps unrecognized tools and server requests away from mail" {
+    let flow = ModelDialogue {}
+    let job = AnalysisRequest { engine: .Mcp, id: "m2", data: EXAMPLE_MAIL }
+    let denied = r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"Missing"}}"#
+    assert wrote(rpc_next(mut flow, job, "local", denied)).contains("initialize")
+    let header = r#"{"jsonrpc":"2.0","id":2,"result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{}}}}"#
+    let lines = wrote(rpc_next(mut flow, job, "local", header))
+    assert lines.contains("notifications/initialized") && lines.contains("tools/list") && !lines.contains("clientCapabilities")
+    let offered = r#"{"jsonrpc":"2.0","id":3,"result":{"tools":[{"name":"local","inputSchema":{"type":"object","properties":{"text":{"type":"string"}},"required":["text"]}}]}}"#
+    assert rpc_next(mut flow, job, "another", offered) is .Reject
+    assert rpc_next(mut flow, job, "local", offered.replace("string", "integer")) is .Reject
+    assert rpc_next(mut flow, job, "local", offered.replace("[\"text\"]", "[\"file\"]")) is .Reject
+    assert rpc_next(mut flow, job, "local", r#"{"jsonrpc":"2.0","method":"sampling/createMessage","id":61}"#) is .Reject
+    let actual = wrote(rpc_next(mut flow, job, "local", offered))
+    assert actual.contains("Design review") && !actual.contains("clientCapabilities")
+    let answer = r#"{"jsonrpc":"2.0","id":4,"result":{"content":[{"type":"text","text":"{\"category\":\"reply\",\"summary\":\"Review due.\"}"}]}}"#
+    assert rpc_next(mut flow, job, "local", answer.replace("\"content\"", "\"isError\":true,\"content\"")) is .Reject
+    assert rpc_next(mut flow, job, "local", answer) is .Ready(_)
+}
+
+test "ACP uses cached login only and assembles assistant text for a single session" {
+    let job = AnalysisRequest { engine: .Grok, id: "m2", data: EXAMPLE_MAIL }
+    let flow = ModelDialogue {}
+    let init = r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"authMethods":[{"id":"cached_token"}]}}"#
+    assert !grok_greeting().contains("terminal")
+    assert rpc_next(mut flow, job, "", init.replace("cached_token", "xai.api_key")) is .Reject
+    assert wrote(rpc_next(mut flow, job, "", init)).contains("cached_token")
+    assert wrote(rpc_next(mut flow, job, "", r#"{"jsonrpc":"2.0","id":2,"result":{}}"#)).contains("mcpServers")
+    let begin = r#"{"jsonrpc":"2.0","id":3,"result":{"sessionId":"abc"}}"#
+    assert wrote(rpc_next(mut flow, job, "", begin)).contains("Design review")
+    let start = r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"abc","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"a"}}}}"#
+    assert rpc_next(mut flow, job, "", start.replace("abc", "def")) is .Write(_)
+    assert flow.text.is_empty()
+    assert rpc_next(mut flow, job, "", start.replace("agent_message_chunk", "tool_call")) is .Reject
+    assert rpc_next(mut flow, job, "", r#"{"jsonrpc":"2.0","id":"p","method":"session/request_permission","params":{}}"#) is .Reject
+    assert rpc_next(mut flow, job, "", start) is .Write(_)
+    assert rpc_next(mut flow, job, "", start.replace("\"a\"", "\"b\"")) is .Write(_)
+    let stop = r#"{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn"}}"#
+    if rpc_next(mut flow, job, "", stop) is .Ready(data) { assert data == "ab" } else { assert false }
+}
+
+test "Reader summaries keep their priority during history replay and an arrival burst" {
+    let s = App { sample: false, bound: "alex@example.test" }
+    s.sync.verified = true
+    s.ai.settings.provider = "gemini"
+    let m = example_message()
+    m.id = "reader"
+    queue_analysis(mut s, m, true)
+    queue_analysis(mut s, m, false)
+    for i in 0..260 {
+        m.id = "mail-$i"
+        queue_analysis(mut s, m, false)
+    }
+    assert s.ai.queue.len() == 256
+    assert s.ai.queue[0].detail && s.ai.queue[0].id == "reader"
+    assert s.ai.queue[1].id == "mail-5" && s.ai.queue[255].id == "mail-259"
+    m.id = "mail-125"
+    queue_analysis(mut s, m, true)
+    assert s.ai.queue.len() == 256 && s.ai.queue[0].id == "mail-125"
+    assert s.ai.queue[1].id == "reader" && s.ai.queue[2].id == "mail-5"
+}
+
+test "An agent waiting behind other work cannot analyze deleted, newly private or unavailable mail" {
+    provide { Platform } {
+        let s = App { sample: false }
+        s.store.mail.push(example_message())
+        assert pending_analysis_allowed(s, "m123")
+        s.store.mail[0].flags.trash = true
+        assert !pending_analysis_allowed(s, "m123")
+        s.store.mail[0].flags.trash = false
+        s.prefs.rules.push(Preference { sender: "jamie@example.test", mode: "priority" })
+        assert !pending_analysis_allowed(s, "m123")
+        s.prefs.rules.clear()
+        s.store.mail.clear()
+        assert !pending_analysis_allowed(s, "m123")
+    }
+}

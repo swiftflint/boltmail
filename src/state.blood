@@ -1,0 +1,385 @@
+namespace boltmail
+
+@derive(Copy, Eq)
+priv enum Page { Mail, Reader, Calendar, Compose, Edit, Deliveries, Lists, Settings, Review, Help }
+
+@derive(Copy, Eq)
+priv enum Popup {
+    None, ReadAll, Shortcut, Fonts, Find, Provider, HistoryConsent, MeetLink, Preview, Pages, SyncDetails, SelectSet, SelectTags, BulkConfirm, Actions, Move, TabList, TimeChoices, Account, Focus, View, CalendarViews, Calendars, Order, Appointment,
+    RecoveryFailed, RemoveEvent, Cleanup, ConfirmLists, ConfirmLink, ConfirmImages, Schedule, Picker, SignOut, RemoveLocal, Reindex, Discard, Connect, GoogleClient, Labels,
+    ManageTags, LabelEditor, DeleteLabel, RepeatOptions, ReminderOptions, CalendarOptions, ConfirmGuests, ConfirmCarrier, Later, EnableAgent, AllowText, AllowFolders, AllowPhotos, AllowLogos, ApproveMail, ResetLearning, AllowEvents, AllowSpam, Signature, Snippets, SnippetEditor, Remind
+}
+
+@derive(std.Json)
+priv struct Preferences {
+    shortcuts: Vec<KeyOverride> = [], ui_font: str = "", mail_font: str = "",
+    appearance: str = "system", accent: u64 = 0, design: u64 = 0, collapsed: bool = false, detailed: bool = false, calendar_collapsed: bool = false,
+    opaque: bool = false, reduce_motion: bool = false, rules: Vec<Preference> = [], mcp: bool = false, agent_key: str = "", clients: Vec<ClientAccess> = [],
+    agent_auto_approve: bool = false, share_text: bool = false, share_folders: bool = false,
+    choices: Vec<MailChoice> = [], signature: str = "", remote_images: bool = true,
+    hidden: Vec<str> = [], connected: bool = false, keep_cache: bool = true,
+    contact_photos: bool = true, public_photos: bool = false, company_icons: bool = false,
+    mail_alerts: bool = true, mail_previews: bool = true, mail_position: u64 = 2,
+    event_alerts: bool = true, desktop_alerts: bool = false, auto_events: bool = true, copy_events: bool = false, auto_orders: bool = true, separate_spam: bool = false, auto_spam: bool = false, lessons: Vec<Lesson> = [], later: Vec<Snoozed> = [],
+    promises_done: Vec<str> = [], waiting_days: i64 = 5, waiting_done: Vec<str> = [], replies: Vec<ReadyReply> = [],
+    split_inbox: bool = true, snippets: Vec<Snippet> = [], reminders: Vec<Reminder> = []
+}
+
+@derive(std.Json)
+priv struct Label { id: str, name: str, tone: u64 = 0 }
+
+@derive(std.Json)
+priv struct Store {
+    account: str = "", mail: Vec<Mail> = [], events: Vec<Event> = [],
+    invitations: Vec<MailEvent> = [], calendars: Vec<Calendar> = [], orders: Vec<Order> = [], order_mail: Vec<Order> = [], labels: Vec<Label> = [],
+    history: str = ""
+}
+
+@derive(std.Json)
+priv struct Queued {
+    id: str, when: i64, draft: Draft, signal: str = "", relay: str = "", held: bool = false, fraction: i64 = 0, immediate: bool = false
+}
+
+@derive(Copy, Eq)
+priv enum Action {
+    CheckUpdates, DownloadUpdate, UpdateLater, RestartUpdate,
+    ChooseFont(FontTarget), SelectFont(u64), FontSearch, ClearFontSearch,
+    FocusControls, ShortcutSearch, ShortcutClear, ShortcutFilter, RecordKey(u64), ClearKey(u64), RestoreKey(u64), ReplaceKey, ResetKeys, ConfirmKeys,
+    None, Background, Resume(u64), ShowTabs, Close, Minimize, Zoom, Drag, Collapse, Account, New, NewEvent, NewSlot(i64),
+    DraftAssist, StopDraft,
+    ToggleChat, ChatClose, ChatFocus, ChatText(u64), ChatResize, ChatSend, ChatStop, ChatClear, ChatSettings, ChatSuggestion(u64),
+    ChatPerson(u64, u64), ChatCancel(u64), ChatApprove(u64), ChatReject(u64), ChatEdit(u64), ChatUndo(u64), ChatMore(u64), ChatSource(u64, u64), ChatCopy(u64), ChatRetry(u64), ChatBottom,
+    CloseTab, CloseMail, CloseCalendar, CloseDraft(u64),
+    MarkAll, ConfirmAll, IncludeArchive, FindServers, ChooseMailbox(u64), ClientSetup, UnlockClient, AddWithClient, ClientHelp, ClientBack, ClientCancel, ClientFile, ClientReveal, ClientSubmit, ClientDetails, ClientOnce, ClientForget, ConfirmForgetClient, GooglePage(SetupLink), CopyScopes,
+    SignIn, Permissions, PrivacyPolicy, TermsOfService, OpenBrowser, SyncDetails, SyncCompact, SyncRetry, RetryContacts, Reindex, ConfirmReindex,
+    Folder(Folder), Inbox, Calendar, Lists, Deliveries, Settings, Review, Help, Back,
+    Recipient(u64), RecipientPage(u64), WriteBody, ContinueThread(u64), ExpandComposer, SlotPicker, InsertTime(i64), SendPreset(i64), RemoveRecipient(u64, u64), Open(u64), OpenThread(u64), More(u64), Conversation, PeekPart(u64), IndexPage(bool), SelectPart(u64), FoldPart(u64), Part(u64), RevealParts(u64), ReplyPart(u64), PartStatus(u64), PartHistory(u64), PartDetails(u64), Change(Change), QuickStar(u64), Reply, Forward, Move, Label(u64),
+    BrowseLabels, PickLabel(u64), Tags, ToggleTag(u64), CreateTag, Tone(u64), NewLabel, RenameLabel, DeleteLabel, RemoveLabel, SaveLabel,
+    PickMail(u64), ChooseMail(SelectSet), SelectSet, SelectTags, GroupLabel(u64), Bulk(Change), ConfirmBulk,
+    QuickFind, SetFind(FindKind), MakeTime(i64), SearchAll, ResultReply, ResultRead, ResultArchive, Search, Clear, ToggleUnread, Filters, Focus(Focus), Refresh, Density, Theme, View, Pages, GoPage, MailPage(u64), PreviousMailPage, NextMailPage,
+    ShowHighlights, CopyHighlights, CopyBlock(u64), FoldBlock(u64), ShowFiles, ShowDetails, ShowHistory, Quote(u64), Link(u64), ShowImages, LoadImages, ToggleLayout, External, Download(u64), PreviewFile(u64), Attach, Detach(u64), EditDraft, SaveDraft, Send,
+    ReplyAll, Invitation, WebMail, ConfirmSend, CancelSend, Recovery, DraftDelete, DeleteDraft(u64), EmptyFolder, ConfirmCleanup, RestoreTheme,
+    Schedule, SetSchedule, Unqueue(u64), Field(u64), EditText(u64, u64), GuestFields, BlindCopy,
+    PickWhen(u64), ChooseWhen(i64), MoveMonth(i64), Previous, Today, Next, Period(Period), CalendarViews, MiniMonth(i64), MiniDay(i64), Jump(i64), Calendars, AddCalendar, ToggleCal(u64),
+    EventGuests, EventNotes, EventReplies, OpenEventFile(u64), InvitationFile(u64), EventLocation, CloseAppointment, EventHint(u64),
+    Event(u64), ResizeEvent(u64, bool), Order(u64), AwaitingOrders, ShowItems, Track, Live, Original, OrderLink, ConfirmLive, CheckCarrier, CopyTracking, DeliveryDay, MarkDelivered, Join, EventWeb, Rsvp(u64),
+    EditEvent, DeleteEvent, ConfirmDelete, SaveEvent, AllDay, Repeat, Reminder, SelectCalendar,
+    SetRepeat(u64), SetReminder(u64), SetCalendar(u64), ToggleMeet, OpenMeet, CopyMeet, EnterMeet, UseMeet, ClearMeet, RemoveGuest(u64), NotifyGuests, FromMail,
+    PlanView(bool), SubscriptionPage(bool), ViewPlan(u64), ManagePlan(u64), SelectList(u64), AllLists, ListLink(u64), Unsubscribe, ConfirmUnsubscribe,
+    LeaveList(u64), LeaveSelected, MuteList(u64), MuteSelected,
+    Mute, Prioritize, ResetRule(u64), Connect, SwitchAccount, UseAccount(u64), AccountSearch, ClearAccountSearch, Logout, ConfirmLogout, RemoveLocal, ConfirmRemoveLocal, CancelLogin, Privacy,
+    MailAlerts, MailPreviews, MailPosition(u64), PreviewArrival, OpenArrival(i64), DismissArrival,
+    EventAlerts, DesktopAlerts, ViewAlert, DeferAlert, DismissAlert, AutoEvents, CopyEvents, AllowEvents, SourceMail, HideMailEvent, RestoreMailEvent, SaveMailEvent,
+    ReviewTab(ReviewTab), Snooze, SnoozeUntil(u64), Wake(u64), Trust(u64), Report(u64),
+    Answer(u64), LocateEvent(u64), LocateOrder(u64), ViewLater(u64), CopyOtp(u64), FinishPromise(u64),
+    WaitDays(u64), OpenWaiting(u64), FollowUp(u64), DismissWaiting(u64), DraftReplies, StopReplies, OpenReply(u64), DropReply(u64),
+    Snippets, UseSnippet(u64), KeepSnippet, NewSnippet, EditSnippet(u64), SaveSnippet, DropSnippet(u64),
+    Remind, RemindIn(u64), OpenReminder(u64), Nudge(u64), DropReminder(u64), SplitInbox, NextSplit(bool),
+    ContactPhotos, PublicPhotos, AllowPhotos, CompanyIcons, AllowLogos, Preference(SettingsTab), Appearance(u64), Design(u64), Accent(u64), Transparency, InteractionSounds, ReduceMotion, Haptics, Cache, AutoOrders, RemoteImages, JunkFilter, SpamRouting, AllowSpam, ResetLearning,
+    ToggleTracking,
+    SentStatus, OpenStatus(u64),
+    LabelHistory, ApproveHistory, UseModel(Engine), ChooseProgram, ChooseModel, SelectModel(u64), RevealKey, GetKey, TestModel, ForgetModel, ConfirmRemoveKey, ConfirmReset, EditSignature, SaveSignature, ClearHistory, StopTracking, CleanText, Register(Engine), ClientGuide(Engine), ToggleMcp, EnableAgent, ToggleAgentActions, ShareText, AllowText, ShareFolders, AllowFolders, CopyAgentKey, AcceptProposal, SaveSettings, Approve(u64), Reject(u64), Discard, ConfirmDiscard, Undo, Dismiss
+}
+
+@derive(Copy, Eq)
+priv struct Rect { x: i64, y: i64, w: i64, h: i64 }
+
+priv fn rect(x: i64, y: i64, w: i64, h: i64) -> Rect { Rect { x, y, w, h } }
+
+priv fn contains(r: Rect, x: i64, y: i64) -> bool {
+    x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h
+}
+
+@derive(Copy)
+priv struct Hit { area: Rect, action: Action }
+
+priv struct Form {
+    fields: Vec<str> = [], focus: u64 = 0, pos: u64 = 0, anchor: u64 = 0,
+    top: i64 = 0, multiline: u64 = 999, paragraph_weight: i64 = 400, dirty: bool = false,
+    lines: Vec<TextLine> = [], width: i64 = 0, follow: bool = true,
+    edits: Vec<Edit> = [], step: u64 = 0, memory: u64 = 0
+}
+
+@derive(Copy)
+priv struct MailCounts {
+    inbox: u64 = 0, drafts: u64 = 0, scheduled: u64 = 0, spam: u64 = 0, groups: [u32; 9] = [0, 0, 0, 0, 0, 0, 0, 0, 0]
+}
+
+priv struct App {
+    updates: Updates = Updates {}, snippet_at: u64 = 0, nudge: str = "",
+    interaction_sounds: bool = false, sound_event: i32 = 0,
+    index_budget: IndexBudget = IndexBudget {},
+    scan: InboxScan = InboxScan {}, reading: ReadPlan = ReadPlan {},
+    cleanup: Cleanup = Cleanup {},
+    oauth: GoogleSetup = GoogleSetup {},
+    accounts: Accounts = Accounts {}, account_menu: AccountPicker = AccountPicker {},
+    prefs: Preferences = Preferences {}, store: Store = Store {}, queue: Vec<Queued> = [], staged: Vec<str> = [],
+    ai: Intelligence = Intelligence {}, chat: Chat = Chat {}, writer: ReplyWriter = ReplyWriter {}, waiting: WaitingList = WaitingList {}, replies: ReplyBatch = ReplyBatch {}, agents: AgentState = AgentState {}, revoked: Vec<ClientAccess> = [], agent_cleanup: bool = false, conversation: Conversation = Conversation {}, reader: Reader = Reader {},
+    files: Previews = Previews {}, receipts: Receipts = Receipts {},
+    media: ReaderMedia = ReaderMedia {}, photos: Portraits = Portraits {}, sync: Sync = Sync {}, demo_only: bool = false, saving: bool = false,
+    bound: str = "", recovering: bool = false, pager: MailPager = MailPager {}, library: Library = Library {}, seed: InitialSync = InitialSync {},
+    tags: TagPicker = TagPicker {}, label_view: str = "", label_title: str = "", label_edit: str = "", label_form: Form = Form {},
+    welcome: Welcome = .Off, saved_indexes: bool = false, welcome_focus: Action = .None,
+    sample: bool = true, system_dark: bool = false, running: bool = true, foreground: bool = true,
+    tip_at: i64 = 0, tip_warm_until: i64 = 0, tip_display: bool = false,
+    copied_id: str = "", copied_until: i64 = 0, clear_copy: i64 = 0, code_due: i64 = 0,
+    now: i64 = 0, seconds: i64 = 0, fraction: i64 = 0, offset: i64 = 0, zone: str = "Etc/UTC",
+    page: Page = .Mail, previous: Page = .Mail, popup: Popup = .None,
+    mail_tab: bool = true, calendar_tab: bool = true,
+    folder: Folder = .Inbox, focus: Focus = .All, unread: bool = false,
+    picks: Selection = Selection {}, finder: Finder = Finder {}, query: str = "", searching: bool = false, search: Form = Form {}, rows: Vec<u64> = [], insights: Vec<Insight> = [],
+    headings: Vec<i64> = [], thread_rows: Vec<ThreadRow> = [], counts: MailCounts = MailCounts {},
+    selected: u64 = 0, current: u64 = 0, list_scroll: i64 = 0, scroll: i64 = 0,
+    menu_x: i64 = 0, menu_y: i64 = 0, menu_choice: i64 = -1, menu_scroll: i64 = 0, url: str = "",
+    time_undo: TimeUndo = TimeUndo {},
+    toast: str = "", toast_end: i64 = 0, toast_serial: i64 = 0, undo_id: str = "", undo_flags: Flags = Flags {},
+    undo_add_label: bool = false, undo_filter: bool = false, undo_change: Change = .Read, undo_send: str = "", undo_label: str = "", pending_action: Action = .None,
+    mini: MiniCalendar = MiniCalendar {}, view_cache: ScheduleView = ScheduleView {},
+    arrivals: Arrivals = Arrivals {}, alert_serial: i64 = 0,
+    alerts: AlertState = AlertState {}, day: i64 = 0, period: Period = .Week, cal_scroll: i64 = 420, reveal_day: Option<i64> = .None, grid: GridDrag = GridDrag {}, has_mail_events: bool = false, calendar_days: Vec<CalendarDay> = [], shown: Vec<Event> = [],
+    awaiting_open: bool = false,
+    appointment: AppointmentCard = AppointmentCard {},
+    event: u64 = 0, order: u64 = 0, expanded: bool = false, track_detail: bool = false, item_scroll: i64 = 0, tracking_consent: str = "",
+    editing: Event = Event {}, preview_start: Option<i64> = .None, meet_request: str = "", meet_form: Form = Form {}, original: Option<Event> = .None, lists: Vec<Subscription> = [], plans: Vec<Plan> = [], paid: bool = true, list_scan: ListScan = ListScan {},
+    sub_pages: SubscriptionPages = SubscriptionPages {},
+    typefaces: FontPicker = FontPicker {},
+    keys: ShortcutEditor = ShortcutEditor {}, scroll_limit: i64 = 0,
+    settings_tab: SettingsTab = .General, settings_origin: Page = .Mail,
+    review_tab: ReviewTab = .Now, review_rows: Vec<ReviewRow> = [],
+    aid: ComposeAid = ComposeAid {}, tabs: Vec<ComposeTab> = [], tab: u64 = 0, form: Form = Form {}, draft: Draft = Draft {}, cc_open: bool = false,
+    writing_sidebar: bool = false, sheet: ComposeSheet = ComposeSheet {},
+    edit_source: str = "", recovery_due: i64 = 0, transient: str = "", revision: u64 = 0,
+    form_return: Page = .Mail, reader_return: Page = .Mail, list_return_scroll: i64 = 0, selecting: bool = false,
+    queue_version: u64 = 0, queue_saved: u64 = 0,
+    picker: WhenPicker = WhenPicker {}, schedule: Form = Form {}, error: str = "", busy: str = "",
+    window_w: i64 = 0, w: i64 = 1120, h: i64 = 708, header_y: i64 = 25, control_right: i64 = 88
+}
+
+priv fn is_dark(s: App) -> bool {
+    s.prefs.appearance == "dark" || (s.prefs.appearance == "system" && s.system_dark)
+}
+
+priv fn mail_section(s: App) -> Page {
+    if s.page != .Reader { return s.page }
+    if s.reader_return is .Lists | .Deliveries | .Review { s.reader_return } else { .Mail }
+}
+
+priv fn is_mail(s: App) -> bool { s.page is .Mail | .Reader | .Compose | .Lists | .Deliveries | .Review }
+
+priv fn rail(s: App) -> bool { s.prefs.collapsed || s.w < 850 }
+
+priv fn sidebar(s: App) -> i64 {
+    if s.page == .Calendar || side_editor(s) { return calendar_side(s) }
+    if !is_mail(s) { return 8 }
+    if s.page == .Compose && !s.writing_sidebar { return 8 }
+    if rail(s) { return 58 }
+    if s.w < 970 { return 210 }
+    234
+}
+
+priv fn compact_rows(s: App) -> bool { !s.prefs.detailed && s.w - sidebar(s) >= 620 }
+
+priv fn mail_group(s: App, m: Mail) -> str {
+    if s.folder == .Inbox && m.flags.starred && (!s.searching || s.query.is_empty()) { return "Pinned" }
+    let today = day_of(s.now)
+    let date = day_of(m.when)
+    if date == today { return "Today" }
+    if date == today - 1 { return "Yesterday" }
+    if date > today { return day_title(date, today) }
+    if date >= week_start(today) { return "This week" }
+    if date >= week_start(today) - 7 { return "Last week" }
+    month_title(date)
+}
+
+priv fn group_start(s: App, i: u64) -> bool {
+    i == 0 || s.headings[i] != s.headings[i - 1]
+}
+
+// Prefix heights make keyboard navigation constant-time. Row density is
+// independent, so a resize across the compact breakpoint needs no rebuild.
+priv fn row_position(s: App, index: u64, height: i64) -> i64 {
+    5 + s.headings[index] + index.to_i64() * height
+}
+
+// Find the first row with its top edge below y, including section gaps.
+priv fn row_after(s: App, height: i64, y: i64) -> u64 {
+    let a: u64 = 0
+    let b = s.rows.len()
+    while a < b {
+        let middle = a + (b - a) / 2
+        if row_position(s, middle, height) <= y { a = middle + 1 }
+        else { b = middle }
+    }
+    a
+}
+
+priv fn first_visible(s: App, height: i64) -> u64 {
+    row_after(s, height, s.list_scroll - height)
+}
+
+priv fn index_sections(mut s: App) {
+    let previous = ""
+    let height: i64 = 0
+    s.headings.clear()
+    s.thread_rows.clear()
+    for i in s.rows {
+        if threaded_folder(active_folder(s)) { s.thread_rows.push(thread_row(s, i)) }
+        let group = mail_group(s, s.store.mail[i])
+        if group != previous {
+            height += if height == 0 { 38 } else { 46 }
+            previous = move group
+        }
+        s.headings.push(height)
+    }
+    refresh_conversation(mut s)
+}
+
+priv fn rebuild_mail(mut s: App) {
+    s.library.sorted = false
+    s.insights.clear()
+    for m in s.store.mail { s.insights.push(mail_insight(s, m)) }
+    if !s.store.invitations.is_empty() { refresh_invitation_flags(mut s) }
+    count_and_filter(mut s)
+}
+
+priv fn resident_counts(s: App) -> MailCounts {
+    let counts = MailCounts {}
+    for i in 0..s.store.mail.len() {
+        let m = s.store.mail[i]
+        let insight = s.insights[i]
+        if in_folder(m, .Inbox) && m.flags.unread && !is_snoozed(s.prefs.later, m.id, s.seconds) { counts.groups[focus_code(insight.group)] += 1 }
+        if in_folder(m, .Inbox) && m.flags.unread && insight.group != .Quiet &&
+            !routed_to_review(s.prefs, insight, m.id) && !is_snoozed(s.prefs.later, m.id, s.seconds) { counts.inbox += 1 }
+        else if in_folder(m, .Drafts) { counts.drafts += 1 }
+        else if in_folder(m, .Scheduled) { counts.scheduled += 1 }
+        else if in_folder(m, .Spam) { counts.spam += 1 }
+    }
+    counts
+}
+
+priv fn count_and_filter(mut s: App) {
+    sync_working_set(mut s)
+    sync_delivery_sources(mut s)
+    s.counts = if local_mail(s) { catalog_counts(s) } else { resident_counts(s) }
+    if s.sync.calendar_changed { refresh_calendar_view(mut s) }
+    next_code_change(mut s)
+    filter_mail(mut s)
+}
+
+priv fn filter_mail(mut s: App) {
+    if local_mail(s) { prepare_threads(mut s.library) }
+    else { s.library.threads = resident_threads(s) }
+    if indexed_folder(s) { s.rows = select_local_page(mut s) }
+    else { filter_resident(mut s) }
+    index_sections(mut s)
+    if s.page == .Review { prepare_review(mut s) }
+    if s.selected >= s.rows.len() { s.selected = 0 }
+    reconcile_picks(mut s)
+    if s.popup == .Find { find_local(mut s, true) }
+}
+
+priv fn filter_resident(mut s: App) {
+    let folder = active_folder(s)
+    let rows = page_rows(s.store.mail, folder, s.query, s.unread, s.pager)
+    if folder == .Labelled { rows.retain { i => s.store.mail[i].labels.contains(s.label_view) } }
+    if folder == .Inbox {
+        rows.retain { i => focus_match(s.insights[i].group, s.focus) &&
+            (s.focus != .All || !routed_to_review(s.prefs, s.insights[i], s.store.mail[i].id)) &&
+            !is_snoozed(s.prefs.later, s.store.mail[i].id, s.seconds) }
+    }
+    if threaded_folder(folder) { fold_threads(mut s.library.threads, mut rows) }
+    if s.pager.tokens.is_empty() {
+        let old = s.pager.current.index
+        local_mail_page(mut s.pager, mut rows)
+        if old != s.pager.current.index { s.list_scroll = 0; s.selected = 0 }
+    }
+    s.rows = move rows
+}
+
+priv fn rebuild_calendar(mut s: App) {
+    s.appointment.ready = false
+    s.sync.calendar_changed = false
+    if s.mini.owner != s.day { s.mini.offset = 0 }
+    project_invitations(mut s)
+    s.alerts.refresh = true
+    s.shown = appointments(s.store.events, s.store.orders, s.store.calendars, s.day, s.period)
+    overlay_moves(mut s)
+    if s.prefs.hidden.contains("local_deliveries") { s.shown.retain { e => e.source_order.is_empty() } }
+    s.calendar_days = index_calendar(s.shown, s.day, s.period)
+    if s.view_cache.day != s.day || s.view_cache.period != s.period { s.view_cache.scroll = 0 }
+    s.view_cache.day = s.day
+    s.view_cache.period = s.period
+    s.view_cache.ready = true
+    if s.reveal_day.is_some() { reveal_day_events(mut s) }
+    if s.page == .Review { prepare_review(mut s) }
+    if s.popup == .Find && !mail_kind(s.finder.kind) { find_local(mut s, true) }
+}
+
+priv fn notice(mut s: App, message: str) {
+    s.toast_serial += 1
+    s.toast = message.clone()
+    s.toast_end = s.seconds + 4
+    s.picks.undo.clear()
+    s.time_undo = TimeUndo {}
+    s.undo_id = ""
+    s.undo_send = ""
+    s.undo_label = ""
+    s.undo_add_label = false
+    s.undo_filter = false
+}
+
+priv fn dismiss(mut s: App) {
+    if s.popup == .Cleanup && s.cleanup.step != .Deleting { clear_cleanup(mut s) }
+    if s.popup == .ReadAll { s.scan = InboxScan {} }
+    if s.popup == .Appointment { s.appointment = AppointmentCard {} }
+    if s.popup == .Account { s.account_menu = AccountPicker {} }
+    if s.popup == .Fonts { close_font_picker(mut s.typefaces) }
+    if s.popup == .Find { s.finder = Finder {} }
+    if s.popup == .GoogleClient { s.oauth = GoogleSetup {} }
+    if s.popup == .Provider { s.ai.entry = Form {}; s.ai.testing = false; s.ai.reveal_until = 0; s.ai.removing = false; s.ai.choosing = false }
+    if s.popup == .MeetLink { s.meet_form = Form {} }
+    if s.popup == .Pages { s.pager.jump = Form {} }
+    s.popup = .None
+    s.menu_choice = -1
+    s.menu_scroll = 0
+    s.error = ""
+}
+
+priv fn show_page(mut s: App, page: Page) {
+    dismiss(mut s)
+    if s.page == .Reader && page != .Reader {
+        s.ai.inspected = ""
+        s.reader = Reader {}
+        s.conversation.pending = ""
+        s.conversation.flow = ThreadFlow {}
+        s.sync.pending.retain { j => j.task != .ThreadBody }
+        s.conversation.revision += 1
+    }
+    if s.page == .Calendar && s.period == .Agenda { s.view_cache.scroll = s.scroll }
+    if s.page == .Lists && page == .Reader { s.list_return_scroll = s.scroll }
+    if s.page == .Lists && page != .Lists { s.list_scan = ListScan {} }
+    if page != .Mail { clear_picks(mut s) }
+    s.previous = s.page
+    s.page = page
+    if page != .Calendar { s.reveal_day = .None }
+    if page is .Calendar | .Edit { s.calendar_tab = true }
+    if is_mail(s) && page != .Compose { s.mail_tab = true }
+    s.scroll = if page == .Lists && s.previous == .Reader && s.reader_return == .Lists { s.list_return_scroll } else { 0i64 }
+    if page == .Calendar && s.period == .Agenda { s.scroll = s.view_cache.scroll }
+    if page == .Review { prepare_review(mut s) }
+}
+
+priv fn set_folder(mut s: App, folder: Folder) {
+    show_page(mut s, .Mail)
+    reset_pages(mut s)
+    s.folder = folder
+    s.focus = .All
+    s.unread = false
+    s.searching = false
+    s.query = ""
+    s.label_view = ""
+    s.label_title = ""
+    s.search = Form {}
+    if s.insights.len() != s.store.mail.len() { rebuild_mail(mut s) }
+    else { filter_mail(mut s) }
+}

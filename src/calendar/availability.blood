@@ -1,0 +1,57 @@
+namespace boltmail
+
+// The editor and MCP use the same test for availability. An absent calendar
+// response is never interpreted as an empty day.
+priv fn open_times(s: App, day: i64, length: i64, limit: u64) -> Vec<i64> {
+    let times: Vec<i64> = []
+    if !covered_day(s, day) || length < 1 || length > DAY || limit == 0 { return times }
+    let events = appointments(s.store.events, s.store.orders, s.store.calendars, day, .Day)
+    let start = std.num.max(day * DAY + 540, (s.now + 14) / 15 * 15)
+    while start + length <= day * DAY + 1020 {
+        let free = true
+        for e in events {
+            if !e.free && !e.declined && overlaps(e, start, start + length) { free = false; break }
+        }
+        if free {
+            times.push(start)
+            if times.len() >= limit { break }
+        }
+        start += if free { (length + 14) / 15 * 15 } else { 15 }
+    }
+    move times
+}
+
+priv fn pick_availability(mut s: App, input: Input) {
+    if s.page != .Compose { return }
+    let times: Vec<i64> = []
+    let today = day_of(s.now)
+    for n in 0..7 {
+        let day = today + n.to_i64()
+        let slots = open_times(s, day, 30, 18)
+        if slots.is_empty() { continue }
+        times.push(slots[0])
+        if slots.len() > 2 { times.push(slots[slots.len() / 2]) }
+        if slots.len() > 1 { times.push(slots[slots.len() - 1]) }
+        if times.len() >= 7 { break }
+    }
+    times.truncate(8)
+    s.aid.slots = move times
+    s.menu_x = input.x
+    s.menu_y = input.y - 36 - 30 * (s.aid.slots.len().to_i64() + 1)
+    s.menu_choice = -1
+    s.menu_scroll = 0
+    s.popup = .TimeChoices
+}
+
+priv fn insert_availability(mut s: App, start: i64) {
+    if s.page != .Compose || !s.aid.slots.contains(start) || s.form.fields.len() != 5 { return }
+    let dates = open_times(s, day_of(start), 30, 18)
+    if !dates.contains(start) { s.error = "Availability changed. Check the calendar again."; return }
+    let day = day_of(start)
+    let choice = "${weekday(day)}, ${date_short(day)} from ${clock_text(start)} to ${clock_text(start + 30)} (${s.zone})"
+    if s.form.focus != 4 { focus_field(mut s.form, 4, false) }
+    replace_selection(mut s.form, choice)
+    s.error = ""
+    s.aid.selecting = false
+    s.recovery_due = s.seconds + 2
+}

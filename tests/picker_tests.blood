@@ -1,0 +1,79 @@
+namespace boltmail
+
+test "a picker can visit another month and return to the same calendar view" {
+    let feb = date_key("2028-02-29") ?? return assert_failed()
+    let s = App { page: .Calendar, day: feb - 28, now: feb * DAY, period: .Week }
+    open_when_picker(mut s, 0)
+    assert s.popup == .Picker && s.picker.cursor == feb - 28
+    let _ = when_key(mut s, END)
+    assert s.picker.cursor == feb
+    let _ = when_key(mut s, RIGHT)
+    assert s.day == feb - 28 && s.picker.cursor == feb + 1
+    close_when_picker(mut s)
+    assert s.popup == .None && s.day == feb - 28
+    open_when_picker(mut s, 0)
+    let _ = when_key(mut s, PAGE_DOWN)
+    let _ = when_key(mut s, DOWN)
+    assert when_key(mut s, 13) == .ChooseWhen(feb + 8)
+    apply_when_picker(mut s, feb + 8)
+    assert s.day == feb + 8 && s.period == .Week && s.popup == .None
+}
+
+test "moving a start keeps the duration across midnight and undoes both endpoints at once" {
+    let day = date_key("2028-02-29") ?? return assert_failed()
+    let s = App { page: .Calendar, day }
+    let value = day * DAY + 625
+    start_edit(mut s, Event { title: "Flight", start: value, end: value + 75 }, true)
+    open_when_picker(mut s, 2)
+    assert s.picker.time
+    assert when_key(mut s, 13) == .ChooseWhen(625)
+    let _ = when_key(mut s, UP)
+    assert s.picker.cursor == 615
+    let _ = when_key(mut s, DOWN)
+    assert s.picker.cursor == 625
+    let _ = when_key(mut s, END)
+    assert s.picker.cursor == 1425 && s.picker.top == 89
+    apply_when_picker(mut s, 1425)
+    assert s.form.fields[2] == "23:45" && s.form.fields[3] == "2028-03-01" && s.form.fields[4] == "01:00"
+    assert s.form.focus == 2 && s.form.dirty
+    edit_history(mut s.form, false)
+    let old = parse_edit(s) ?? return assert_failed()
+    assert old.start == value && old.end == value + 75
+    edit_history(mut s.form, true)
+    let after = parse_edit(s) ?? return assert_failed()
+    assert after.start == day * DAY + 1425 && after.end == after.start + 75
+    focus_field(mut s.form, 2, true)
+    assert adjust_date(mut s, 1)
+    assert s.form.fields[1] == "2028-03-01" && s.form.fields[2] == "00:00"
+    assert s.form.fields[3] == "2028-03-01" && s.form.fields[4] == "01:15"
+}
+
+test "all-day start choices preserve inclusive dates while an end choice changes duration" {
+    let day = date_key("2028-03-01") ?? return assert_failed()
+    let s = App { page: .Calendar, day }
+    start_edit(mut s, Event { title: "Away", start: day * DAY, end: (day + 3) * DAY, all_day: true }, true)
+    open_when_picker(mut s, 2)
+    assert s.popup == .None
+    open_when_picker(mut s, 1)
+    apply_when_picker(mut s, day + 12)
+    assert s.form.fields[1] == "2028-03-13" && s.form.fields[3] == "2028-03-15"
+    open_when_picker(mut s, 3)
+    apply_when_picker(mut s, day + 16)
+    let result = parse_edit(s) ?? return assert_failed()
+    assert result.start == (day + 12) * DAY && result.end == (day + 17) * DAY
+}
+
+test "schedule popovers only update the chosen field and keep the draft intact" {
+    let s = App { page: .Compose, popup: .Schedule, form: Form { fields: ["Body"] },
+        schedule: Form { fields: ["2028-03-10", "15:30"] } }
+    open_when_picker(mut s, 1)
+    assert s.popup == .Picker && s.picker.cursor == 930
+    scroll_picker(mut s.picker, -100)
+    assert s.picker.top == 0
+    close_when_picker(mut s)
+    assert s.popup == .Schedule && s.schedule.fields[1] == "15:30"
+    open_when_picker(mut s, 1)
+    apply_when_picker(mut s, 675)
+    assert s.popup == .Schedule && s.schedule.fields[1] == "11:15"
+    assert s.schedule.fields[0] == "2028-03-10" && s.form.fields[0] == "Body" && s.queue.is_empty()
+}

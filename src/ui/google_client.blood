@@ -1,0 +1,157 @@
+namespace boltmail
+
+priv fn client_sheet(f: Frame) -> Rect {
+    let w = std.num.min(464i64, f.w - 24)
+    let h = std.num.min(450i64, f.h - 24)
+    rect((f.w - w) / 2, (f.h - h) / 2 + f.motion.rise, w, h)
+}
+
+priv fn google_button(mut f: Frame, r: Rect, name: str, icon: str, action: Action, primary: bool) needs { Window } {
+    let p = f.p
+    let heat = warmth(f, action)
+    let press = pressure(f, action)
+    let color = if primary { 0xffffffu32 } else { hover_color(p.secondary, p.ink, heat) }
+    if primary { finished_face(f, r, 12, f.p.button, heat, press) }
+    else { tint(r, 12, p.ink, tween(if f.dark { 15 } else { 10 }, if f.dark { 27 } else { 19 }, heat)) }
+    let cy = r.y + r.h / 2 + tween(0, 1, press)
+    let label_width = Window.measure(name, 14, 540)
+    let with_icon = !icon.is_empty() && label_width + 40 < r.w
+    if with_icon { glyph(icon, r.x + (r.w - label_width) / 2 - 5, cy, 16, color) }
+    let shift = if with_icon { 22i64 } else { 0i64 }
+    center(name, r.x + shift, cy, r.w - shift, 14, 540, color)
+    hit(mut f, r, action)
+}
+
+priv fn google_contact_choice(s: App, mut f: Frame, x: i64, cy: i64, w: i64) needs { Window } {
+    let p = f.p
+    let heat = warmth(f, .ContactPhotos)
+    glyph("users", x + 12, cy, 16, hover_color(p.icon, p.ink, heat))
+    label("Include Google Contacts", x + 35, cy, w - 85, 13, 490, p.ink)
+    small_toggle(mut f, x + w - SWITCH_WIDTH, cy, s.photos.ask_contacts, .ContactPhotos)
+    hit(mut f, rect(x, cy - 17, w, 34), .ContactPhotos)
+}
+
+priv fn client_setup_header(s: App, mut f: Frame, r: Rect) needs { Window } {
+    let guide = s.oauth.page == .Guide
+    let compact = r.h < (if guide { 486 } else { 436 })
+    let cx = r.x + r.w / 2
+    let p = f.p
+    let back = if guide { !s.oauth.guided } else { true }
+    let back_action = if guide { Action.ClientBack } else { Action.ClientHelp }
+    let title = if guide { "Set up Google" } else if s.oauth.imported { "Review your client" }
+        else if !s.sample && !s.accounts.adding.active { "Google sign-in" }
+        else { "Your OAuth client" }
+    let caption = if guide && !s.error.is_empty() { s.error.clone() }
+        else if s.oauth.dropping { "Drop your desktop JSON file to import it." }
+        else if guide { "Follow these steps in one Google Cloud project." }
+        else if !s.sample && !s.accounts.adding.active { short_login(s.bound, 44) }
+        else if s.oauth.imported { "We filled in the details from your JSON file." }
+        else if s.sync.once { "Saved for this session only." }
+        else if s.sync.saved_client { "Manage the Google client saved on this device." }
+        else { "Enter the credentials from your Desktop app." }
+    let detail = if guide && !s.error.is_empty() { p.red } else { p.secondary }
+    let cy = r.y + (if compact { 32 } else { 28 })
+    if back {
+        tool(mut f, r.x + 29, cy, "chevron-left", if guide { "Client details" } else { "Setup guide" }, back_action, p.secondary)
+    }
+    tool(mut f, r.x + r.w - 29, cy, "x", "Close", .CancelLogin, p.icon)
+    if compact {
+        center(title, r.x + 47, r.y + 24, r.w - 94, 18, 600, p.ink)
+        center(caption, r.x + 46, r.y + 47, r.w - 92, 12, 430, detail)
+    } else {
+        let y = r.y + 47
+        glyph("emblem", cx - 3, y, 52, p.ink)
+        circle(cx + 16, y + 14, 27, p.raised)
+        circle(cx + 16, y + 14, 23, 0xffffff)
+        glyph("brand-google", cx + 16, y + 14, 18, p.ink)
+        center(title, r.x + 28, r.y + 96, r.w - 56, 22, 610, p.ink)
+        center(caption, r.x + 22, r.y + 120, r.w - 44, 13, 430, detail)
+    }
+}
+
+priv fn client_credentials(s: App, mut f: Frame, r: Rect) needs { Window } {
+    let x = r.x + 28
+    let w = r.w - 56
+    let form = s.oauth.entry
+    if form.fields.len() != 2 { return }
+    let heading = r.y + r.h - 296
+    label("Client ID", x + 1, heading, w / 2, 13, 530, f.p.ink)
+    sheet_link(mut f, x + w - 1, heading, if s.oauth.imported { "Replace JSON" } else { "Import JSON" }, .ClientFile)
+    let id = rect(x, heading + 15, w, 40)
+    model_input_frame(f, id, form.focus == 1 && f.control == .None)
+    hit(mut f, id, .Field(1))
+    entry(mut f, form, 1, rect(x + 12, id.y, w - 24, id.h), "Paste your Google client ID", 14, 440, f.control == .None)
+    let y = heading + 80
+    label("Client secret", x + 1, y, w - 110, 13, 530, f.p.ink)
+    if !s.oauth.imported && !reuse_secret(s) { right("If required", x + w - 108, y, 108, 12, 430, f.p.secondary) }
+    let placeholder = if reuse_secret(s) { "Saved on this device" } else { "Paste client secret" }
+    secret_field(mut f, rect(x, y + 15, w, 40), form, placeholder, .ClientReveal,
+        s.oauth.reveal_until > s.seconds && s.foreground, false)
+    if reuse_secret(s) && form.fields[0].is_empty() { glyph("lock", x + w - 20, y + 35, 14, f.p.icon) }
+    google_contact_choice(s, mut f, x, r.y + r.h - 128, w)
+    let info_y = r.y + r.h - 94
+    if !s.error.is_empty() { center(s.error, x - 5, info_y, w + 10, 12, 490, f.p.red) }
+    else {
+        let note = if !s.sample { "Only this account will use these credentials." }
+            else if std.os.macos() { "Saved in Keychain, even after sign-out." }
+            else { "Saved securely on this device, even after sign-out." }
+        let length = Window.measure(note, 12, 430)
+        let at = x + std.num.max(0, (w - length - 18) / 2)
+        glyph("lock", at + 5, info_y, 12, f.p.icon)
+        label(note, at + 18, info_y, x + w - at - 15, 12, 430, f.p.secondary)
+    }
+    let row = rect(x, r.y + r.h - 66, (w - 10) * 4 / 10, 40)
+    if s.sample && s.oauth.save_failed {
+        google_button(mut f, row, "For this session", "", .ClientOnce, false)
+    } else if show_forget_client(s) {
+        google_button(mut f, row, "Forget client", "", .ClientForget, false)
+    } else {
+        google_button(mut f, row, "Cancel", "", .ClientCancel, false)
+    }
+    let title = if !s.sample { "Continue with Google" } else if s.oauth.save_failed { "Try again" } else { "Save client" }
+    google_button(mut f, rect(x + row.w + 10, row.y, w - row.w - 10, 40), title, "", .ClientSubmit, true)
+}
+
+priv fn draw_google_client(s: App, mut f: Frame) needs { Window } {
+    if provider_page(s.oauth.page) { provider_sheet(s, mut f); return }
+    if s.oauth.page == .Forget {
+        confirm_panel(mut f, "lock", "Forget Google client?", "Remove the client ID and secret from this device.",
+            if s.error.is_empty() { "Your saved mail will stay on this device." } else { s.error.clone() },
+            "Forget client", .ConfirmForgetClient, true)
+        return
+    }
+    let r = if s.oauth.page == .Guide { setup_guide_sheet(f) } else { client_sheet(f) }
+    overlay(mut f, r)
+    tint(rect(0, 0, f.w, f.h), 14, 0x000000, if f.dark { 136 } else { 63 })
+    if s.oauth.dropping { fill(rect(r.x - 3, r.y - 3, r.w + 6, r.h + 6), 27, f.p.button) }
+    let native = floating(mut f, r, 24, true)
+    if s.oauth.drop_id != 0 { Window.drop_zone(r.x, r.y, r.w, r.h, s.oauth.drop_id) }
+    client_setup_header(s, mut f, r)
+    if s.oauth.page == .Guide { client_guide_steps(s, mut f, r) }
+    else { client_credentials(s, mut f, r) }
+    finish_glass(native)
+}
+
+// Keep the two editable fields in reading order, then reach every action
+// without asking a keyboard user to move the pointer into the sheet.
+priv fn client_tab(mut s: App, mut f: Frame, reverse: bool) {
+    let order: Vec<Action> = [.Field(1), .Field(0)]
+    if s.oauth.entry.fields.len() == 2 && !s.oauth.entry.fields[0].is_empty() { order.push(.ClientReveal) }
+    for action in [Action.ContactPhotos, .ClientSubmit, .ClientFile, .ClientHelp] { order.push(action) }
+    if s.sample && s.oauth.save_failed { order.push(.ClientOnce) }
+    else if show_forget_client(s) { order.push(.ClientForget) }
+    else { order.push(.ClientCancel) }
+    order.push(.CancelLogin)
+    let current = if f.control == .None { Action.Field(s.oauth.entry.focus) } else { f.control }
+    let index = 0u64
+    for i in 0..order.len() { if order[i] == current { index = i; break } }
+    let next = if reverse { (index + order.len() - 1) % order.len() } else { (index + 1) % order.len() }
+    s.oauth.reveal_until = 0
+    if order[next] is .Field(field) {
+        f.control = .None
+        focus_field(mut s.oauth.entry, field, true)
+    } else {
+        f.control = order[next]
+        f.control_at = f.motion.clock.now
+    }
+}

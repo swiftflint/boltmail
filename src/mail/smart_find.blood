@@ -1,0 +1,210 @@
+namespace boltmail
+
+// Quick Find interprets a small vocabulary on this device. Quoted terms and
+// Gmail operators remain usable and private questions never become API calls.
+@derive(Copy, Eq)
+priv enum FindKind { Mail, Replies, Files, Receipts, Events, Orders, Free }
+
+priv const FIND_MODES: [FindKind; 6] = [.Replies, .Files, .Receipts, .Events, .Orders, .Free]
+
+priv fn mode_name(mode: FindKind) -> str {
+    match mode {
+        .Mail => "Mail", .Replies => "Needs reply", .Files => "Files", .Receipts => "Receipts",
+        .Events => "Meetings", .Orders => "Deliveries", .Free => "Free time"
+    }
+}
+
+priv fn mode_query(mode: FindKind) -> str {
+    match mode {
+        .Mail => "", .Replies => "needs:reply", .Files => "has:attachment", .Receipts => "is:receipt",
+        .Events => "meetings", .Orders => "deliveries", .Free => "free time"
+    }
+}
+
+priv fn mail_kind(kind: FindKind) -> bool { kind is .Mail | .Replies | .Files | .Receipts }
+
+priv struct FindPlan {
+    kind: FindKind = .Mail, terms: Vec<str> = [], local: bool = false,
+    first: i64 = 0, last: i64 = 0, upcoming: bool = false, unread: bool = false,
+    labels: Vec<str> = [], exclude: Vec<str> = []
+}
+
+priv fn find_range(mut plan: FindPlan, today: i64, word: str, next: str) -> u64 {
+    let day = today
+    if next == "week" && (word == "this" || word == "next" || word == "last") {
+        let start = week_start(day)
+        plan.first = start + (if word == "last" { -7 } else if word == "next" { 7 } else { 0 })
+        plan.last = plan.first + 7
+        return 2
+    }
+    if word == "tomorrow" { day += 1 }
+    else if word == "yesterday" { day -= 1 }
+    else if word != "today" { return 0 }
+    plan.first = day
+    plan.last = day + 1
+    1
+}
+
+priv fn find_plan(query: str, labels: Vec<Label>, today: i64) -> FindPlan {
+    let plan = FindPlan {}
+    let literal = query.starts_with("\"")
+    let words = search_terms(query)
+    if words.is_empty() { return plan }
+    let n = words.len()
+    let skip: u64 = 0
+    if !literal {
+        let lower = query.lower().trim_matches("?")
+        if lower == "what needs a reply" || lower == "who needs a reply" || lower == "what should i reply to" {
+            return FindPlan { kind: .Replies, local: true }
+        }
+        let phrase = ""
+        for prefix in ["when am i free", "what’s on my calendar", "what's on my calendar", "what is on my calendar",
+            "what’s arriving", "what's arriving", "what is arriving", "where are my packages"] {
+            if lower == prefix || lower.starts_with("$prefix ") { phrase = prefix; break }
+        }
+        if !phrase.is_empty() {
+            plan.kind = if phrase.contains("free") { .Free } else if phrase.contains("calendar") { .Events } else { .Orders }
+            plan.upcoming = plan.kind == .Orders
+            skip = phrase.split_whitespace().len()
+        }
+        if words[0] == "unread" { plan.unread = true; skip = 1 }
+    }
+    for i in 0..n {
+        if i < skip { continue }
+        let word = if literal { words[i].clone() } else { words[i].trim_matches("?") }
+        let next = if i + 1 < n { words[i + 1].clone() } else { "" }
+        if !literal && plan.kind == .Mail {
+            let mode: FindKind = match word {
+                "needs:reply" => FindKind.Replies, "has:attachment" => .Files, "is:receipt" => .Receipts,
+                "needs" if next == "reply" && i == skip => .Replies,
+                "files" | "attachments" if i == skip => .Files,
+                "receipts" if i == skip => .Receipts,
+                "meetings" | "events" | "calendar" if i == skip => .Events,
+                "deliveries" | "orders" | "packages" if i == skip => .Orders,
+                "free" if i == skip && next == "time" => .Free,
+                _ => .Mail
+            }
+            if mode != .Mail {
+                plan.kind = mode
+                if word == "free" || word == "needs" { skip = i + 2 }
+                if word != "has:attachment" { plan.local = true }
+                continue
+            }
+        }
+        if !literal && plan.kind != .Mail {
+            let width = find_range(mut plan, today, word, next)
+            if width > 0 { skip = i + width; plan.local = true; continue }
+            if (word == "from" || word == "with") && !next.is_empty() {
+                if mail_kind(plan.kind) { plan.terms.push("from:$next"); skip = i + 2 }
+                plan.local = true
+                continue
+            }
+            if word == "arriving" && plan.kind == .Orders { plan.upcoming = true; continue }
+            if word == "upcoming" || word == "next" && n == i + 1 { plan.upcoming = true; continue }
+        }
+        if mail_kind(plan.kind) && (word.starts_with("label:") || word.starts_with("-label:")) {
+            let negative = word.starts_with("-")
+            let key = word[(if negative { 7u64 } else { 6u64 })..word.len()]
+            let id = ""
+            for item in labels {
+                if item.name.eq_ignore_ascii_case(key) || item.name.lower() == key { id = item.id.clone(); break }
+            }
+            if negative { plan.exclude.push(move id) } else { plan.labels.push(move id) }
+            continue
+        }
+        if !word.is_empty() { plan.terms.push(move word) }
+    }
+    plan.local = plan.local || plan.unread || !mail_kind(plan.kind)
+    move plan
+}
+
+priv fn within_dates(plan: FindPlan, first: i64, last: i64) -> bool {
+    plan.last <= plan.first || first < plan.last * DAY && last > plan.first * DAY
+}
+
+priv fn find_mail_rows(s: App, plan: FindPlan) -> Vec<u64> {
+    let hidden = !plan.terms.contains("in:anywhere") && !plan.terms.contains("in:spam") && !plan.terms.contains("in:trash")
+    let rows: Vec<u64> = []
+    let latest: Map<str, i64> = []
+    if plan.kind == .Replies {
+        for m in s.store.mail {
+            if m.thread.is_empty() || m.flags.draft || m.flags.scheduled || m.flags.spam || m.flags.trash { continue }
+            let previous = latest.get_str(m.thread) ?? std.i64.MIN
+            if previous < m.when { latest.put(m.thread.clone(), m.when) }
+        }
+    }
+    for i in 0..s.store.mail.len() {
+        let m = s.store.mail[i]
+        if hidden && (m.flags.spam || m.flags.trash) || plan.unread && !m.flags.unread ||
+            !within_dates(plan, m.when, m.when + 1) { continue }
+        if plan.kind == .Replies {
+            if i >= s.insights.len() || !in_folder(m, .Inbox) || m.flags.sent ||
+                is_snoozed(s.prefs.later, m.id, s.seconds) || !reply_wanted(m, s.insights[i]) ||
+                (latest.get_str(m.thread) ?? m.when) > m.when { continue }
+        } else if plan.kind == .Files && m.attachments.is_empty() { continue }
+        else if plan.kind == .Receipts && (i >= s.insights.len() || s.insights[i].group != .Orders) { continue }
+        let include = true
+        for id in plan.labels { if id.is_empty() || !m.labels.contains(id) { include = false; break } }
+        for id in plan.exclude { if m.labels.contains(id) { include = false; break } }
+        if include && matches_query(m, plan.terms) { rows.push(i) }
+    }
+    rows.sort_by { a, b => s.store.mail[b].when.cmp(s.store.mail[a].when) }
+    move rows
+}
+
+priv fn event_terms(e: Event, terms: Vec<str>) -> bool {
+    for word in terms {
+        if !text_match(e.title, word) && !text_match(e.location, word) && !text_match(e.guests, word) &&
+            !text_match(e.organizer, word) && !text_match(e.notes, word) { return false }
+    }
+    true
+}
+
+priv fn parcel_terms(o: Order, terms: Vec<str>) -> bool {
+    for word in terms {
+        if text_match(o.vendor, word) || text_match(o.carrier, word) || text_match(o.number, word) ||
+            text_match(o.tracking, word) || (o.marked_at == 0 && text_match(o.note, word)) || text_match(delivery_badge(o), word) { continue }
+        let found = false
+        for item in o.items { if text_match(item.name, word) { found = true; break } }
+        if !found { return false }
+    }
+    true
+}
+
+priv fn special_rows(s: App, plan: FindPlan) -> Vec<u64> {
+    let rows: Vec<u64> = []
+    let today = day_of(s.now)
+    if plan.kind == .Free {
+        if !plan.terms.is_empty() { return rows }
+        let day = if plan.last > plan.first { plan.first } else { today }
+        let until = if plan.last > plan.first { plan.last } else { today + 2 }
+        while day < until {
+            for at in open_times(s, day, 30, 16) { if at >= 0 { rows.push(at.to_u64()) } }
+            day += 1
+        }
+    } else if plan.kind == .Events {
+        for i in 0..s.store.events.len() {
+            let e = s.store.events[i]
+            if e.declined || s.prefs.hidden.contains(e.calendar) || !calendar_visible(s.store.calendars, e.calendar) ||
+                !within_dates(plan, e.start, e.end) || (plan.upcoming || plan.last <= plan.first && plan.terms.is_empty()) && e.end <= s.now { continue }
+            if event_terms(e, plan.terms) { rows.push(i) }
+        }
+        rows.sort_by { a, b => s.store.events[a].start.cmp(s.store.events[b].start) }
+    } else {
+        for i in 0..s.store.orders.len() {
+            let o = s.store.orders[i]
+            if plan.upcoming && delivery_section(o, s.now) != .Upcoming { continue }
+            if within_dates(plan, o.start, std.num.max(o.start + 1, o.end)) && parcel_terms(o, plan.terms) { rows.push(i) }
+        }
+        rows.sort_by { a, b =>
+            let x = s.store.orders[a]
+            let y = s.store.orders[b]
+            let done_x = delivery_section(x, s.now) != .Upcoming
+            let done_y = delivery_section(y, s.now) != .Upcoming
+            if done_x != done_y { if done_x { .Greater } else { .Less } }
+            else if done_x || x.start == y.start { y.updated.cmp(x.updated) }
+            else if x.start == 0 { .Greater } else if y.start == 0 { .Less } else { x.start.cmp(y.start) }
+        }
+    }
+    move rows
+}

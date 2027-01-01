@@ -1,0 +1,188 @@
+namespace ruido
+
+priv fn scale(x: Stereo, amount: f64) -> Stereo {
+    Stereo { left: x.left * amount, right: x.right * amount }
+}
+
+priv fn add(mut x: Stereo, y: Stereo) {
+    x.left += y.left
+    x.right += y.right
+}
+
+@derive(Copy)
+priv struct Pan { left: f64, right: f64, cross_l: f64, cross_r: f64 }
+
+priv fn panner(position: f64) -> Pan {
+    let p = finite(position, 0.0).clamp(-1.0, 1.0)
+    let (s, c) = (p.abs() * std.f64.HALF_PI).sin_cos()
+    if p < 0.0 { Pan { left: 1.0, right: c, cross_l: s, cross_r: 0.0 } }
+    else { Pan { left: c, right: 1.0, cross_l: 0.0, cross_r: s } }
+}
+
+priv fn pan(x: Stereo, p: Pan) -> Stereo {
+    Stereo { left: x.left * p.left + x.right * p.cross_l, right: x.right * p.right + x.left * p.cross_r }
+}
+
+priv struct Stage {
+    mix: f64
+    send: Option<std.SlotMap.Key<Send>> = .None
+    process: Option<fn(mut Vec<f64>, Stereo, f64) -> Stereo> = .None
+    state: Vec<f64> = []
+    drive: f64 = 1.0, trim: f64 = 1.0, last: Stereo = Stereo {}
+    filter: StereoFilter = StereoFilter { coeff: Biquad {} }
+}
+
+priv struct Send {
+    fx: Effect
+    input: Vec<Stereo> = Vec.filled(BLOCK, Stereo {})
+    idle: f64 = 0.0
+    filter: StereoFilter = StereoFilter { coeff: Biquad {} }
+    reverb: Vec<Convolution> = []
+    delay: Vec<Stereo> = [], cursor: u64 = 0, feedback: f64 = 0.0, spread: bool = true
+    process: Option<fn(mut Vec<f64>, Stereo, f64) -> Stereo> = .None
+    state: Vec<f64> = []
+}
+
+// Blood values have no object identity. Share equivalent send configurations
+// within one engine. The mix belongs to a tap, so different levels can share.
+priv fn same_send(a: Effect, b: Effect) -> bool {
+    match a.processor {
+        .Reverb(r) => {
+            let .Reverb(other) = b.processor else { return false }
+            r.decay == other.decay && r.predelay == other.predelay && r.damping == other.damping &&
+                r.width == other.width && r.tone == other.tone && r.seed == other.seed
+        }
+        .Echo(e) => {
+            let .Echo(other) = b.processor else { return false }
+            e.time == other.time && e.feedback == other.feedback && e.spread == other.spread && e.tone == other.tone
+        }
+        .Custom(c) => b.processor is .Custom(other) && c.key == other.key && a.tail == b.tail
+        .Saturate(_) => false
+    }
+}
+
+priv fn acquire(mut sends: std.SlotMap<Send>, fx: Effect, rate: f64) -> std.SlotMap.Key<Send> {
+    for i in 0..sends.len() {
+        if same_send(sends.values_view()[i].fx, fx) { return sends.keys_view()[i] }
+    }
+    let send = Send { fx: fx.clone() }
+    match fx.processor {
+        .Reverb(r) => {
+            send.filter.coeff = biquad(.Lowpass, r.tone, 0.5, rate)
+            send.reverb.push(convolution(r, rate))
+        }
+        .Echo(e) => {
+            send.filter.coeff = biquad(.Lowpass, e.tone, 1.0, rate)
+            send.delay = Vec.filled((e.time * rate).round().max(1.0).to_u64(), Stereo {})
+            send.feedback = e.feedback
+            send.spread = e.spread
+        }
+        .Custom(c) => {
+            send.process = .Some(c.process)
+            send.state = c.state.clone()
+        }
+        .Saturate(_) => {}
+    }
+    sends.insert(move send)
+}
+
+priv fn stage(fx: Effect, mut sends: std.SlotMap<Send>, rate: f64) -> Stage {
+    let s = Stage { mix: unit(fx.mix) }
+    if fx.mode == .Send {
+        s.send = .Some(acquire(mut sends, fx, rate))
+    } else if fx.processor is .Saturate(sat) {
+        s.drive = sat.drive.max(0.01)
+        s.trim = 1.0 / (s.drive.tanh() * s.drive.max(1.0).sqrt())
+        s.filter.coeff = biquad(.Lowpass, sat.tone, 1.0, rate)
+    } else if fx.processor is .Custom(c) {
+        s.process = .Some(c.process)
+        s.state = c.state.clone()
+    }
+    move s
+}
+
+priv fn chain(effects: [Effect], mut sends: std.SlotMap<Send>, rate: f64) -> Vec<Stage> {
+    let result: Vec<Stage> = []
+    for fx in effects {
+        if fx.mix > 0.0 { result.push(stage(fx, mut sends, rate)) }
+    }
+    move result
+}
+
+priv fn drive(x: f64, drive: f64) -> f64 { (x.clamp(-1.0, 1.0) * drive).tanh() }
+
+priv fn insert_sample(mut s: Stage, x: Stereo, rate: f64) -> Stereo {
+    let wet = Stereo {}
+    if s.process is .Some(process) {
+        wet = process(mut s.state, x, rate)
+    } else {
+        // Evaluate at twice the input rate and low-pass the result before trim.
+        let mid = Stereo { left: (s.last.left + x.left) * 0.5, right: (s.last.right + x.right) * 0.5 }
+        s.last = x
+        let shaped = Stereo {
+            left: (drive(mid.left, s.drive) + drive(x.left, s.drive)) * 0.5
+            right: (drive(mid.right, s.drive) + drive(x.right, s.drive)) * 0.5
+        }
+        wet = scale(filter_stereo(mut s.filter, shaped), s.trim)
+    }
+    let out = scale(x, 1.0 - s.mix)
+    add(mut out, scale(wet, s.mix))
+    out
+}
+
+// Layer sends bypass the cue master, so apply its gain and fade at the tap.
+// On the cue chain the master is already in the signal.
+priv fn route(mut stages: Vec<Stage>, mut block: Vec<Stereo>, mut sends: std.SlotMap<Send>,
+    rate: f64, position: Pan, levels: [f64]) {
+    for s in mut stages {
+        if s.send is .Some(key) {
+            let .Some(index) = sends.index_of(key) else { continue }
+            let buses = sends.values_mut()
+            buses[index].idle = 0.0
+            for i in 0..BLOCK {
+                let gain = if levels.is_empty() { s.mix } else { s.mix * levels[i] }
+                add(mut buses[index].input[i], scale(pan(block[i], position), gain))
+            }
+        } else {
+            for x in mut block { x = insert_sample(mut s, x, rate) }
+        }
+    }
+}
+
+priv fn echo_step(mut bus: Send, x: Stereo) -> Stereo {
+    let delayed = bus.delay[bus.cursor]
+    let mono = (x.left + x.right) * 0.5
+    let next = if bus.spread {
+        Stereo { left: mono + delayed.right * bus.feedback, right: delayed.left * bus.feedback }
+    } else {
+        let y = mono + delayed.left * bus.feedback
+        Stereo { left: y, right: y }
+    }
+    bus.delay[bus.cursor] = next
+    bus.cursor = (bus.cursor + 1) % bus.delay.len()
+    delayed
+}
+
+priv fn mix_send(mut bus: Send, mut output: Vec<Stereo>, rate: f64) {
+    bus.idle += BLOCK.to_f64() / rate
+    for sample in mut bus.input { sample = filter_stereo(mut bus.filter, sample) }
+    if !bus.reverb.is_empty() {
+        convolve(mut bus.reverb[0], bus.input, mut output)
+    } else if bus.process is .Some(process) {
+        for i in 0..BLOCK { add(mut output[i], process(mut bus.state, bus.input[i], rate)) }
+    } else if !bus.delay.is_empty() {
+        for i in 0..BLOCK {
+            let input = bus.input[i]
+            add(mut output[i], echo_step(mut bus, input))
+        }
+    }
+    for sample in mut bus.input { sample = Stereo {} }
+}
+
+priv fn mix_sends(mut sends: std.SlotMap<Send>, mut output: Vec<Stereo>, rate: f64) {
+    let buses = sends.values_mut()
+    for bus in mut buses {
+        mix_send(mut bus, mut output, rate)
+    }
+    sends.retain { bus => bus.idle <= bus.fx.tail + 0.5 }
+}

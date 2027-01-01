@@ -1,0 +1,221 @@
+namespace boltmail
+
+// Reads can be abandoned at a mailbox boundary. A write that has left the
+// UI must settle under its original credentials, even when it needs refresh.
+priv fn finish_before_switch(job: Job) -> bool {
+    (job.task == .CleanupList && (job.id == "verify" || job.agent_write)) ||
+        (job.task is .Refresh | .SaveLabel | .DeleteLabel | .Bulk | .MarkRead | .CleanupDelete | .Modify | .Label | .SaveDraft | .Send |
+            .SaveEvent | .MoveEvent | .DeleteEvent | .Respond | .ImportEvent | .ReviseEvent | .RemoveCopy | .Unsubscribe)
+}
+
+priv fn account_writing(s: App) -> bool {
+    if s.sync.active is .Some(job) { if finish_before_switch(job) { return true } }
+    for job in s.sync.pending { if finish_before_switch(job) { return true } }
+    for job in s.sync.background { if finish_before_switch(job) { return true } }
+    false
+}
+
+priv fn choose_account(mut s: App, index: u64) {
+    if s.sample || s.sync.validating || s.accounts.adding.active || index >= account_total(s) { return }
+    dismiss(mut s)
+    if index == s.accounts.book.current { s.accounts.target = .None; return }
+    s.accounts.background.open = 0
+    s.accounts.target = .Some(index)
+}
+
+priv fn stop_account_workers(mut s: App) needs { Platform, Network } {
+    cancel_push(mut s)
+    cancel_photos(mut s)
+    clear_media(mut s)
+    stop_preview(mut s, false)
+    halt_model(mut s.ai)
+    if s.sync.stream.active { Network.imap_cancel() }
+    if s.receipts.check.is_some() { Network.receipt_cancel(); s.receipts.cancelled = true }
+    if s.sync.active is .Some(job) {
+        if !s.sync.detached || !finish_before_switch(job) {
+            Network.cancel()
+            s.sync.cancelled = true
+            s.sync.active = .None
+        }
+    }
+    let _ = Platform.agent_enable(0)
+    let _ = Platform.portrait_put(-1, "")
+}
+
+priv fn device_preferences(p: Preferences) -> Preferences {
+    Preferences { appearance: p.appearance.clone(), accent: p.accent, design: p.design, ui_font: p.ui_font.clone(),
+        mail_font: p.mail_font.clone(), detailed: p.detailed, collapsed: p.collapsed,
+        reduce_motion: p.reduce_motion, opaque: p.opaque }
+}
+
+// Never transfer a reader, composer, search, agent session or provider job
+// between accounts. Carry only the device and the flags needed to discard
+// late completions from the old native workers before reusing their slots.
+priv fn fresh_session(mut s: App) -> App needs { Platform } {
+    let fresh = App { welcome: .Main, prefs: device_preferences(s.prefs),
+        day: day_of(s.now), cal_scroll: std.num.clamp(time_of(s.now) - 180, 0, 900) }
+    inherit_device(mut s, mut fresh)
+    fresh.sync.lane = s.sync.lane
+    fresh.sync.cancelled = !s.sync.detached && s.sync.cancelled
+    move fresh
+}
+
+priv fn inherit_device(mut s: App, mut fresh: App) needs { Platform } {
+    fresh.w = window_width(s)
+    fresh.window_w = s.window_w
+    fresh.h = s.h
+    fresh.system_dark = s.system_dark
+    fresh.interaction_sounds = s.interaction_sounds
+    fresh.updates = std.mem.replace(mut s.updates, Updates {})
+    fresh.control_right = s.control_right
+    fresh.header_y = s.header_y
+    fresh.seconds = s.seconds
+    fresh.fraction = s.fraction
+    fresh.offset = s.offset
+    fresh.now = s.now
+    fresh.zone = s.zone.clone()
+    fresh.saved_indexes = has_saved_indexes()
+    fresh.foreground = s.foreground
+    fresh.alert_serial = s.alert_serial
+    fresh.arrivals.blocked = s.arrivals.blocked
+    // Font discovery is a device operation. Keep its one native job alive
+    // but do not carry the search field or selection across accounts.
+    fresh.typefaces.loading = s.typefaces.loading
+    fresh.typefaces.refresh_at = s.typefaces.refresh_at
+    fresh.typefaces.families = std.mem.replace(mut s.typefaces.families, [])
+    fresh.photos.cancelled = s.photos.cancelled
+    fresh.ai.cancelled = s.ai.cancelled
+    fresh.receipts.cancelled = s.receipts.cancelled
+    fresh.media = ReaderMedia { busy: s.media.busy, discard: s.media.busy }
+    fresh.files = Previews { busy: s.files.busy, discard: s.files.busy, reading_text: s.files.reading_text }
+    // Keep the old session key only until bulk_step drains/disconnects
+    // the foreground socket. Its replies never match a new bulk session.
+    fresh.sync.stream = std.mem.replace(mut s.sync.stream, BulkWorker {})
+    fresh.photos.logo_key = std.mem.replace(mut s.photos.logo_key, "")
+    fresh.sync.push.config = std.mem.replace(mut s.sync.push.config, PushConfig {})
+    fresh.sync.push.work = s.sync.push.work
+    fresh.sync.shippo = s.sync.shippo.clone()
+    fresh.agent_cleanup = s.agent_cleanup
+    fresh.revoked = std.mem.replace(mut s.revoked, [])
+    fresh.accounts.serial = s.accounts.serial + 1
+    fresh.accounts.background = std.mem.replace(mut s.accounts.background, Standby {})
+}
+
+priv fn resume_selection(mut s: App) needs { Platform } {
+    let item = s.accounts.book.items[s.accounts.book.current]
+    if !select_profile(item) { locked_account(mut s); return }
+    s.sync.subject = item.subject.clone()
+    let login = item.login.clone()
+    hydrate_account(mut s, move login)
+    let inbox = take_inbox(mut s)
+    take_standby(mut s)
+    install_inbox(mut s, move inbox)
+    rebuild_calendar(mut s)
+    if local_mail(s) && !read_local_page(mut s) { import_storage_error(mut s) }
+}
+
+priv fn fail_switch(mut s: App, message: str) needs { Network } {
+    s.accounts.target = .None
+    s.accounts.background.open = 0
+    if s.accounts.adding.active {
+        s.sync.reauthorizing = true
+        end_login(mut s, message)
+    } else { notice(mut s, message) }
+}
+
+priv fn switch_step(mut s: App, mut work: AccountWrites) -> bool needs { Platform, Network, Window } {
+    let index = s.accounts.target ?? return false
+    // Registration and a replacement Google grant are device-level
+    // transactions. An ordinary switch never waits on Gmail.
+    if s.agents.setup.is_some() { return false }
+    let incoming = pending_owner(work, s.accounts.book, index)
+    if s.accounts.adding.active && (incoming.is_some() || standby_writing(s.accounts, index)) { return false }
+    let writing = account_writing(s)
+    // A provider can take seconds to acknowledge cancellation. Give the
+    // new profile a free lane while the old read drains. Bound the number
+    // of outstanding cancellations during repeated rapid swipes.
+    let draining = (s.sync.active.is_some() || s.sync.cancelled) && work.draining.len() < 2
+    let lane = switch_lane(work, s.sync.lane, writing || draining, incoming)
+    if lane != s.sync.lane {
+        if Network.mail_lane(lane) != 1 {
+            fail_switch(mut s, "Couldn’t open another mailbox. Try again.")
+            return true
+        }
+        let _ = Network.mail_lane(s.sync.lane)
+    }
+    if s.sync.session_only || !save_recovery(mut s) || !store_queue(s) || !checkpoint_account(mut s) {
+        fail_switch(mut s, "Couldn’t save this mailbox. Check available storage.")
+        return true
+    }
+    let joined = index == account_total(s)
+    let previous = s.accounts.book.current
+    let book = switch_book(s, index)
+    if book is .Some(next) {
+        if !commit_selection(mut s, move next) {
+            fail_switch(mut s, "Couldn’t save the account. Unlock your keyring.")
+            return true
+        }
+    } else {
+        fail_switch(mut s, "Couldn’t unlock saved mail. Check your keyring.")
+        return true
+    }
+    Window.expire_copy()
+    stop_standby_read(mut s.accounts, index)
+    s.sync.detached = writing
+    park_mailbox(mut s, previous)
+    stop_account_workers(mut s)
+    if !writing {
+        if s.sync.cancelled && lane != s.sync.lane {
+            work.draining.push(s.sync.lane)
+            s.sync.cancelled = false
+        }
+        park_index(mut s, previous)
+    }
+    let fresh = if incoming is .Some(slot) {
+        let saved = work.sessions.remove(slot) ?? return false
+        let restored = move saved.state
+        inherit_device(mut s, mut restored)
+        move restored
+    } else { fresh_session(mut s) }
+    fresh.sync.lane = lane
+    fresh.accounts.key = std.mem.replace(mut s.accounts.key, "")
+    fresh.accounts.book = std.mem.replace(mut s.accounts.book, AccountBook {})
+    fresh.accounts.indexes = std.mem.replace(mut s.accounts.indexes, [])
+    let appearance = device_preferences(s.prefs)
+    let added = std.mem.replace(mut s.accounts.adding, AddingAccount {})
+    let grant = std.mem.replace(mut s.sync.grant, .None)
+    s.sync.candidate = .None
+    if writing {
+        let directory = fresh.accounts.book.items[previous].directory.clone()
+        detach_writes(mut s)
+        let state = std.mem.replace(mut s, move fresh)
+        work.sessions.push(PendingMailbox { directory, state })
+    } else { s = move fresh }
+    let _ = Network.mail_lane(lane)
+    if incoming.is_some() {
+        rejoin_writes(mut s)
+        return true
+    }
+    resume_selection(mut s)
+    if s.sample { return true }
+    if joined {
+        s.prefs = move appearance
+        s.prefs.contact_photos = s.photos.scopes & (FACE_CONTACTS | FACE_OTHERS) != 0
+        s.photos.ask_contacts = s.prefs.contact_photos
+        s.photos.book.name = added.name.clone()
+        s.photos.changed = !added.name.is_empty()
+        if s.saved_indexes && s.library.book.subject == s.sync.subject {
+            s.library.book.history_allowed = false
+            s.library.book.history_paused = false
+            let _ = release_saved_index(mut s)
+        }
+        note_change(mut s)
+    }
+    if added.active && grant is .Some(login) {
+        s.sync.pending.retain { j => !(j.task == .Profile && j.id == "resume") }
+        s.sync.token = move login.token
+        s.sync.expires = login.expires
+        accept_profile(mut s, std.json.Cursor.new(added.profile), "resume")
+    }
+    true
+}

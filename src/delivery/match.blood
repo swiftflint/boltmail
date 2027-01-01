@@ -1,0 +1,136 @@
+namespace boltmail
+
+// A message reference remains valid even when another sender becomes the
+// primary source or an ambiguous product match is later split apart.
+priv fn order_index(orders: Vec<Order>, key: str) -> Option<u64> {
+    if key.is_empty() { return .None }
+    for i in 0..orders.len() { if orders[i].key == key { return .Some(i) } }
+    for i in 0..orders.len() { if orders[i].aliases.contains(key) { return .Some(i) } }
+    .None
+}
+
+priv fn order_alias(mut o: Order, key: str) {
+    if !key.is_empty() && key != o.key && !o.aliases.contains(key) { o.aliases.push(key.clone()) }
+}
+
+priv fn courier_domain(domain: str) -> bool {
+    match domain {
+        "shiprocket.in" | "shiprocket.com" | "delhivery.com" | "ekartlogistics.com" |
+        "fedex.com" | "ups.com" | "usps.com" | "dhl.com" | "postnl.nl" | "royalmail.com" => true,
+        _ => false
+    }
+}
+
+priv fn same_merchant(seller: Order, notice: Order) -> bool {
+    if notice.merchant.is_empty() { return false }
+    if notice.merchant == product_key(seller.vendor) { return true }
+    let brand = seller.domain.split_once(".") ?? return false
+    notice.merchant == brand.before
+}
+
+priv fn conflicting_parcels(a: Order, b: Order) -> bool {
+    if a.verified != b.verified { return true }
+    if a.tracking.is_empty() || b.tracking.is_empty() { return false }
+    !a.tracking.eq_ignore_ascii_case(b.tracking) ||
+        (!a.carrier.is_empty() && !b.carrier.is_empty() && a.carrier != b.carrier)
+}
+
+// Tracking references are shared across companies. Store order numbers
+// are scoped to a merchant, and short sequential IDs are not global IDs.
+priv fn same_parcel(a: Order, b: Order) -> bool {
+    if conflicting_parcels(a, b) { return false }
+    let same_store = a.domain == b.domain
+    let tracked = !a.tracking.is_empty() && a.tracking.eq_ignore_ascii_case(b.tracking)
+    let numbered = !a.number.is_empty() && a.number.eq_ignore_ascii_case(b.number)
+    if a.digital || b.digital {
+        return same_store && (a.key == b.key || numbered) && a.tracking.is_empty() && b.tracking.is_empty()
+    }
+    if same_store && (a.key == b.key || tracked || numbered) { return true }
+    if !a.verified || a.updated > b.updated + 120 * DAY || b.updated > a.updated + 120 * DAY { return false }
+    if tracked && a.tracking.len() >= 6 { return true }
+    // Some merchants use the waybill as their order number.
+    if a.number.len() >= 8 && a.number.eq_ignore_ascii_case(b.tracking) ||
+        b.number.len() >= 8 && b.number.eq_ignore_ascii_case(a.tracking) { return true }
+    if numbered && a.number.len() >= 7 {
+        return courier_domain(a.domain) != courier_domain(b.domain) || same_merchant(a, b) || same_merchant(b, a)
+    }
+    false
+}
+
+priv fn merge_notice(mut a: Order, move b: Order) {
+    let newer = b.updated >= a.updated
+    let closed = closed_shipment(b)
+    let finished = closed_shipment(a) && !(closed && newer) ||
+        a.stage == DELIVERED && b.stage != DELIVERED && !(closed && newer)
+    if !finished && !a.digital && !b.digital { merge_schedule(mut a, b) }
+    let prefer_shop = courier_domain(a.domain) && !courier_domain(b.domain)
+    order_alias(mut a, b.key)
+    for alias in b.aliases { order_alias(mut a, alias) }
+    if prefer_shop {
+        a.vendor = move b.vendor
+        a.domain = move b.domain
+    }
+    if !b.items.is_empty() && (a.items.is_empty() || prefer_shop || b.items.len() > a.items.len() ||
+        b.digital && (!a.digital || a.items[0].name == "Digital gift card") ||
+        a.items[0].name.ends_with("...") || a.items[0].name.ends_with("…")) { a.items = move b.items }
+    if !b.total.is_empty() && (newer || a.total.is_empty()) { a.total = move b.total }
+    if a.digital || b.digital {
+        a.digital = true
+        a.link = ""
+        a.start = 0
+        a.end = 0
+        a.estimate_at = 0
+        a.rescheduled_at = 0
+        if b.expires != 0 && (newer || a.expires == 0) { a.expires = b.expires }
+        if !b.face_value.is_empty() && (newer || a.face_value.is_empty()) { a.face_value = move b.face_value }
+    } else if !b.link.is_empty() && (newer || a.link.is_empty()) { a.link = move b.link }
+    if !b.tracking.is_empty() { a.tracking = move b.tracking }
+    if !b.number.is_empty() && (a.number.is_empty() || a.number.eq_ignore_ascii_case(a.tracking) ||
+        prefer_shop && !b.number.eq_ignore_ascii_case(a.tracking)) { a.number = move b.number }
+    if !b.carrier.is_empty() && (newer || a.carrier.is_empty()) { a.carrier = move b.carrier }
+    if a.placed == 0 { a.placed = b.placed }
+    if a.merchant.is_empty() { a.merchant = move b.merchant }
+    // A follow-up label or dispatch notice cannot reactivate a finished
+    // order, or change its completion date. Keep the references above.
+    if finished { return }
+    if b.stage > a.stage || newer && b.stage == a.stage || newer && closed ||
+        newer && (b.start != 0 || b.rescheduled_at != 0) && a.stage != DELIVERED && !closed_shipment(a) ||
+        newer && b.note == "Delayed" && a.stage != DELIVERED {
+        a.note = move b.note
+        a.source = move b.source
+    }
+    a.marked_at = std.num.max(a.marked_at, b.marked_at)
+    a.updated = std.num.max(a.updated, b.updated)
+    a.stage = std.num.max(a.stage, b.stage)
+    if a.note == "Delivery attempted" && a.end <= (day_of(a.updated) + 1) * DAY && a.estimate_at < a.updated {
+        a.start = 0
+        a.end = 0
+        a.estimate_at = a.updated
+    }
+}
+
+priv fn merge_order(mut orders: Vec<Order>, move next: Order) -> str {
+    // A notice with both IDs can bridge two previous partial records.
+    let i = 0u64
+    let found = orders.len()
+    while i < orders.len() {
+        if !same_parcel(orders[i], next) { i += 1; continue }
+        if found == orders.len() { found = i; i += 1; continue }
+        if conflicting_parcels(orders[found], orders[i]) { i += 1; continue }
+        let other = orders.remove(i) ?? break
+        merge_notice(mut orders[found], move other)
+    }
+    if found < orders.len() {
+        merge_notice(mut orders[found], move next)
+        return orders[found].key.clone()
+    }
+    if order_index(orders, next.key).is_some() {
+        next.key = "${next.key}:${next.tracking}:${next.source}"
+        if order_index(orders, next.key).is_some() { return next.key.clone() }
+    }
+    let key = next.key.clone()
+    // The source window already bounds this list. Evicting a purchase
+    // mid-replay would orphan a later waybill or product match.
+    orders.push(move next)
+    key
+}

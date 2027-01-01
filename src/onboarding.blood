@@ -1,0 +1,154 @@
+namespace boltmail
+
+// This gate is independent of the current mailbox tab. Closing a sheet or
+// invoking a shortcut from the native menu must never expose an empty account.
+@derive(Copy, Eq)
+priv enum Welcome { Off, Main, Access, Browser, Checking, Syncing, Locked }
+
+// Boltmail has no published website yet. Set its address here, without a
+// trailing slash, and the privacy, terms and setup links start working.
+priv const SITE: str = ""
+
+priv fn open_site(mut s: App, path: str) needs { Window } {
+    if SITE.is_empty() { notice(mut s, "This page isn’t published yet."); return }
+    if Window.link("$SITE/$path") != 1 { notice(mut s, "Couldn’t open your default browser.") }
+}
+
+priv fn onboarding(s: App) -> bool { !s.demo_only && (s.welcome == .Syncing || s.welcome != .Off && s.sample) }
+
+priv fn welcome_screen(s: App) -> Welcome {
+    if !onboarding(s) { return .Off }
+    if s.bound == "locked" { return .Locked }
+    if s.sync.validating { return if s.sync.login.is_some() { .Browser } else { .Checking } }
+    s.welcome
+}
+
+priv fn go_welcome(mut s: App, view: Welcome) {
+    dismiss(mut s)
+    s.welcome_focus = .None
+    s.welcome = view
+}
+
+// Only the controls drawn for the current stage participate in traversal.
+// Native window controls and the draggable area are not form controls.
+priv fn welcome_tab(mut s: App, f: Frame, reverse: bool) {
+    let first: Action = .None
+    let previous: Action = .None
+    let after = false
+    for target in f.hits {
+        let a = target.action
+        if a is .None | .Background | .Drag | .Minimize | .Zoom | .Close | .Dismiss { continue }
+        if previous == a { continue }
+        if first == .None { first = a }
+        if after { s.welcome_focus = a; return }
+        if a == s.welcome_focus {
+            if reverse && previous != .None { s.welcome_focus = previous; return }
+            after = !reverse
+        }
+        previous = a
+    }
+    s.welcome_focus = if reverse { previous } else { first }
+}
+
+priv fn welcome_login(s: App) -> Action {
+    if client_ready(s) { return .SignIn }
+    if s.sync.saved_client { return .UnlockClient }
+    .ClientSetup
+}
+
+priv fn welcome_key(s: App, input: Input) -> Action {
+    let key = input.key
+    let view = welcome_screen(s)
+    let close = input.mods & CTRL != 0 && key == 119
+    if close && input.mods & SHIFT != 0 { return .Close }
+    if s.popup is .SignOut | .RemoveLocal {
+        return if key == 27 || key == 13 || close { .Dismiss } else { .None }
+    }
+    if key == 27 || close {
+        if view is .Browser | .Checking { return .CancelLogin }
+        if view == .Access { return .Back }
+        if close { return .Close }
+        if !s.error.is_empty() { return .Dismiss }
+        return .None
+    }
+    if input.mods & (CTRL | ALT) != 0 || (key != 13 && key != 32) { return .None }
+    if s.welcome_focus != .None { return s.welcome_focus }
+    match view {
+        .Main | .Access => welcome_login(s),
+        .Browser => .OpenBrowser,
+        .Locked => .Connect,
+        .Syncing if !s.seed.issue.is_empty() => .Refresh,
+        _ => .None
+    }
+}
+
+priv fn retry_sync(mut s: App) needs { Platform, Window, Network } {
+    if !importing(s) || s.seed.issue.is_empty() || s.sync.validating { return }
+    if s.popup == .SyncDetails { dismiss(mut s) }
+    if s.seed.reconnect { begin_login(mut s); return }
+    s.seed.issue = ""
+    s.sync.paused = false
+    if fetching(s.sync, .Profile, "resume") { return }
+    let job = Job { task: .Profile, request: Request { url: "$GMAIL/profile" }, id: "resume", background: s.seed.background }
+    s.sync.pending.insert(0, move job) ?? return
+}
+
+priv fn welcome_action(mut s: App, action: Action) -> bool needs { Platform, Window, Network } {
+    let view = welcome_screen(s)
+    if action is .Close | .Drag | .Minimize | .Zoom { return false }
+    if s.popup is .SignOut | .RemoveLocal {
+        if view == .Main && s.popup == .RemoveLocal && action == .ConfirmRemoveLocal {
+            erase_saved_indexes(mut s)
+            return true
+        }
+        if (action is .ConfirmLogout | .RemoveLocal | .ConfirmRemoveLocal) && (view is .Locked | .Syncing) { return false }
+        if action == .Dismiss { dismiss(mut s) }
+        return true
+    }
+    if action is .ChooseMailbox(i) { if view == .Main { choose_mail(mut s, i) }; return true }
+    if action is .Theme | .RestoreTheme { return false }
+    if (action is .ClientSetup | .ClientHelp) && ((view is .Main | .Access) || view == .Syncing && s.seed.reconnect) {
+        open_client_setup(mut s)
+        if action == .ClientHelp && s.popup == .GoogleClient { s.oauth.page = .Guide }
+        return true
+    }
+    if view == .Syncing {
+        if account_total(s) > 1 && (action is .Account | .UseAccount(_) | .AccountSearch | .ClearAccountSearch | .Dismiss) { return false }
+        if action == .Logout { s.popup = .SignOut }
+        if action == .Refresh { retry_sync(mut s) }
+        return true
+    }
+    if view == .Locked { return !(action is .Connect | .Logout | .Dismiss) || action == .Logout && s.accounts.locked }
+    if view is .Browser | .Checking {
+        if action == .CancelLogin {
+            cancel_login(mut s)
+            if !importing(s) { go_welcome(mut s, .Main) }
+        } else if action == .OpenBrowser {
+            if s.sync.login is .Some(login) {
+                if Window.link(authorize_url(login_client(s), login)) == 0 { s.error = "Couldn’t open your default browser." }
+                else { s.error = "" }
+            }
+        }
+        return true
+    }
+    match action {
+        .SignIn => {
+            if view == .Access { go_welcome(mut s, .Main) }
+            begin_login(mut s)
+        },
+        .UnlockClient => {
+            if s.sync.saved_client && !client_ready(s) { load_device_client(mut s) }
+        },
+        .Permissions => go_welcome(mut s, .Access),
+        .RemoveLocal => { if view == .Main && s.saved_indexes { s.popup = .RemoveLocal } },
+        .PrivacyPolicy | .TermsOfService => {
+            if view != .Access { return true }
+            open_site(mut s, if action == .PrivacyPolicy { "privacy" } else { "terms" })
+        },
+        .Back => go_welcome(mut s, .Main),
+        .Dismiss => dismiss(mut s),
+        .ContactPhotos => s.photos.ask_contacts = !s.photos.ask_contacts,
+        _ => {}
+    }
+    true
+}

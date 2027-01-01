@@ -1,0 +1,127 @@
+namespace boltmail
+
+// Separate a purchase by the account owner from merchant settlement email.
+// A customer paying the owner is not evidence the owner has a paid plan.
+priv fn merchant_credit(text: str) -> bool {
+    bill_text(text, ["a payment came in", "you received a payment", "you've received a payment",
+        "you’ve received a payment", "payment from ", "your payout", "paid you ", "customer paid",
+        "a new subscriber", "new subscription sale", "your customer", "subscription from a customer",
+        "customer email", "your earnings", "your sales report", "a sale was made"])
+}
+
+priv fn billing_cycle(text: str) -> str {
+    if bill_text(text, ["every 6 months", "semiannual", "semi-annual", "half yearly", "half-yearly"]) { return "6 months" }
+    if bill_text(text, ["quarterly", "per quarter", "/quarter", "every 3 months", "every three months"]) { return "Quarterly" }
+    if bill_text(text, ["yearly", "annual", "/year", "per year", "a year", "/yr", "every year", "12 months", "per annum"]) { return "Yearly" }
+    if bill_text(text, ["monthly", "/month", "per month", "each month", "every month", "a month", "/mo ", "/mo.", "1 month"]) ||
+        text.ends_with("/mo") { return "Monthly" }
+    if bill_text(text, ["weekly", "/week", "per week", "every week"]) { return "Weekly" }
+    ""
+}
+
+priv fn recurring_language(text: str) -> bool {
+    bill_text(text, ["subscription", "membership", "renews ", "renewing ", "will renew", "renewal",
+        "auto-renew", "automatically renew", "your plan", "monthly plan", "trial", "next billing",
+        "next charge", "next payment date", "recurring charge", "recurring payment", "automatic payment", "autopay"])
+}
+
+priv fn payment_evidence(text: str) -> bool {
+    bill_text(text, ["receipt", "your invoice", "invoice from", "invoice for", "invoice #", "invoice number",
+        "tax invoice", "invoice is ready", "invoice is paid", "invoice paid", "billing statement", "order confirmation",
+        "payment received", "payment to ", "you paid ", "payment of ", "payment was successful", "payment successful", "payment succeeded", "payment confirmation",
+        "payment processed", "payment went through", "we received your payment", "thanks for your payment",
+        "thank you for your payment", "has renewed", "successfully renewed", "subscription renewed", "was renewed",
+        "you were charged", "you have been charged", "you’ve been charged", "has been debited", "was debited",
+        "your purchase", "subscription confirmation", "subscription is active", "subscription has started",
+        "subscription activated", "subscription is now active", "membership is active", "plan is now active", "your membership has started", "you've subscribed",
+        "you’ve subscribed", "you have subscribed", "thanks for subscribing", "thank you for subscribing"])
+}
+
+// A receipt may include tax, a subtotal and a final debit. Surface a
+// single explicit charge only if that amount is itself unambiguous.
+priv fn plan_price(raw: str) -> str {
+    let price = plan_amount(raw)
+    if !price.is_empty() { return price }
+    let amount = ""
+    for line in raw.split("\n") {
+        let title = line.trim().ascii_lower_str()
+        for label in ["amount paid", "total charged", "total paid", "amount charged", "subscription price"] {
+            if !title.starts_with(label) { continue }
+            let explicit = plan_amount(line)
+            if explicit.is_empty() { continue }
+            if !amount.is_empty() && amount != explicit { return "" }
+            amount = move explicit
+        }
+    }
+    move amount
+}
+
+priv fn billing_event(text: str, payment: bool) -> Option<BillingEvent> {
+    if cancelled_plan(text) { return .Some(.Cancellation) }
+    if bill_text(text, ["has expired", "has ended", "subscription expired", "membership expired",
+        "subscription ended", "membership ended"]) { return .Some(.Expiry) }
+    if bill_text(text, ["payment failed", "payment declined", "payment was declined", "payment unsuccessful",
+        "payment has failed", "couldn't renew", "couldn’t renew", "unable to renew", "renewal failed",
+        "could not process your payment", "couldn't process your payment", "couldn’t process your payment"]) { return .Some(.Declined) }
+    if bill_text(text, ["trial ends", "trial has started", "trial will end", "trial is ending", "trial expires"]) { return .Some(.Trial) }
+    if bill_text(text, ["renews ", "renews:", "will renew", "renewal reminder", "renewal on ", "renewal date",
+        "renewing on ", "automatically renew ", "next billing", "next payment date", "next payment on ", "next renewal",
+        "next charge", "upcoming payment", "upcoming renewal", "will be billed", "will be charged", "auto-renew on "]) {
+        return .Some(.Renewal)
+    }
+    if payment { .Some(.Receipt) } else { .None }
+}
+
+priv fn billing_offer(text: str) -> bool {
+    bill_text(text, ["try for free", "limited time offer", "start your free trial", "get a free trial",
+        "try it free", "subscribe now", "start a free trial", "get started for free",
+        "save up to ", "upgrade now", "claim your offer", "one-time purchase", "one time purchase",
+        "single purchase", "one-time payment", "gift card", "gift voucher"])
+}
+
+// Keep a product label only when the authenticated biller states it.
+// Never turn a customer, invoice number, mail address or URL into a brand.
+priv fn product_label(value: str) -> str {
+    let line = bounded(value.trim(), 120)
+    let lower = line.ascii_lower_str()
+    let end = line.len()
+    for stop in ["\n", "\r", "\t", "  ", " · ", " | ", " #", " (", ". ", " - monthly", " - annual",
+        " - yearly", " subscription", " membership", " renew", " monthly", " annually", " yearly",
+        " quarterly", " will ", " has ", " is ", " was ", " on ", " for ", " at ", " next ", " amount",
+        " billing", " paid ", " total", " price", " payment", " usd ", " inr ", " eur ", " ₹", " $$", " €", " £"] {
+        if line.len() > 0 && (try lower.find(stop)) is .Ok(at) { end = std.num.min(end, at) }
+    }
+    let name = clean_line(line[0..end]).trim_matches(":").trim_matches(".").trim()
+    let key = name.ascii_lower_str()
+    if key.starts_with("an ") || key.starts_with("a ") || name.len() < 2 || name.len() > 54 || name.split_whitespace().len() > 7 || !clean_preview(name, false) ||
+        bill_text(key, ["@", "http", "www.", "/", ":", "<", ">", "#", "invoice", "receipt", "transaction", "expires",
+            "renewal", "successfully", "please", "order id", "your ", "credit card", "amount", "customer", "autopay"]) { return "" }
+    for generic in ["plan", "monthly", "annual", "yearly", "weekly", "trial", "subscription", "membership", "billing",
+        "payment", "active", "cancelled", "canceled", "details", "total", "dodo payments", "stripe", "paypal",
+        "paddle", "razorpay", "apple", "google", "google play", "google payment", "the app store"] {
+        if key == generic { return "" }
+    }
+    let digits = 0u64
+    for cp in name.chars() { if cp >= 48 && cp <= 57 { digits += 1 } }
+    if digits > 4 || digits == name.len() { return "" }
+    name
+}
+
+priv fn stated_product(raw: str, subject: str) -> str {
+    let text = raw.ascii_lower_str()
+    for marker in ["product name:", "product:", "product\n", "service:", "app name:", "plan name:",
+        "subscription to ", "membership to ", "subscription for ", "subscription with ", "sold by ",
+        "merchant:", "receipt from ", "invoice from ", "plan:", "subscription:", "receipt for "] {
+        let start = text.find(marker) ?? continue
+        let label = product_label(raw[start+marker.len()..raw.len()])
+        if !label.is_empty() { return label }
+    }
+    let lower = subject.ascii_lower_str()
+    for suffix in [" subscription", " membership"] {
+        let end = lower.find(suffix) ?? continue
+        if !lower.starts_with("your ") || end <= 5 { continue }
+        let label = product_label(subject[5..end])
+        if !label.is_empty() { return label }
+    }
+    ""
+}

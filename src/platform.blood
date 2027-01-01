@@ -1,0 +1,120 @@
+namespace boltmail
+
+priv extern service Platform {
+    fn update_boot(version: [u8]) -> i32 = "bm_update_boot"
+    fn update_start(command: i32) -> i32 = "bm_update_start"
+    fn update_status(mut version: [u8]) -> i32 = "bm_update_status"
+    fn update_bytes() -> i64 = "bm_update_bytes"
+    fn update_total() -> i64 = "bm_update_total"
+    fn update_finish() = "bm_update_finish"
+    fn agent_enable(enabled: i32) -> i32 = "bm_agent_enable"
+    fn agent_origin(program: [u8], pi_grant: i32) -> i32 = "bm_agent_origin"
+    fn agent_size() -> u64 = "bm_agent_size"
+    fn agent_take(mut output: [u8]) -> u64 = "bm_agent_take"
+    fn agent_answer(text: [u8]) = "bm_agent_answer"
+    fn agent_call(input: [u8], mut output: [u8]) -> u64 = "bm_agent_call"
+    fn rpc_read(mut output: [u8]) -> i64 = "bm_rpc_read"
+    fn write_line(input: [u8]) -> i32 = "bm_rpc_write"
+    fn decode_charset(charset: [u8], input: [u8], mut output: [u8]) -> i64 = "bm_decode_charset"
+    fn now() -> i64 = "bm_now"
+    fn wall_ms() -> i64 = "bm_wall_ms"
+    fn millis() -> i64 = "bm_millis"
+    fn cpu_micros() -> i64 = "bm_cpu_micros"
+    fn offset(seconds: i64) -> i64 = "bm_offset"
+    fn zone_time(name: [u8], wall: i64) -> i64 = "bm_zone_time"
+    fn zone(mut output: [u8]) -> u64 = "bm_zone"
+    fn random(mut output: [u8]) -> i32 = "bm_random"
+    fn receipt_mac(secret: [u8], data: [u8], mut output: [u8]) -> i32 = "bm_receipt_mac"
+    fn sha256(input: [u8], mut output: [u8]) -> i32 = "bm_sha256"
+    fn read(slot: i32, mut output: [u8]) -> i64 = "bm_read"
+    fn save(slot: i32, input: [u8]) -> i32 = "bm_save"
+    fn read_client_json(path: [u8], mut output: [u8]) -> i64 = "bm_read_client_json"
+    fn stage_file(path: [u8], id: [u8]) -> i64 = "bm_stage_file"
+    fn stage_temporary(path: [u8], id: [u8]) -> i64 = "bm_stage_temporary"
+    fn stage_bytes(data: [u8], id: [u8], temporary: i32) -> i64 = "bm_stage_bytes"
+    fn keep_files() -> i32 = "bm_keep_files"
+    fn remove_file(id: [u8]) -> i32 = "bm_retire_file"
+    fn unlock(secret: [u8]) -> i32 = "bm_unlock"
+    fn restore_profile(name: [u8]) -> i32 = "bm_restore_profile"
+    fn profile(name: [u8]) -> i32 = "bm_profile"
+    fn mailbox(name: [u8]) -> i32 = "bm_mailbox"
+    fn clear_mail() -> i32 = "bm_clear_mail"
+    fn clear_contacts(source: i32, first: i32) -> i32 = "bm_clear_contacts"
+    fn read_private(slot: i32, mut output: [u8]) -> i64 = "bm_private_read"
+    fn save_private(slot: i32, input: [u8]) -> i32 = "bm_private_save"
+    fn portrait_put(slot: i32, pixels: [u8]) -> i32 = "bm_portrait_put"
+    fn vault(operation: i32, input: [u8], mut output: [u8]) -> i64 = "bm_vault"
+}
+
+priv const SETTINGS: i32 = 0
+priv const CACHE: i32 = 2
+priv const OUTBOX: i32 = 3
+priv const RECOVERY: i32 = 6
+priv const ACTIVITY: i32 = 7
+priv const SESSION: i32 = 8
+priv const EVENTS: i32 = 9
+priv const PORTRAITS: i32 = 10
+priv const MODEL_CONFIG: i32 = 2048
+priv const MODEL_NOTES: i32 = 2049
+priv const SENT_EVIDENCE: i32 = 2050
+priv const RECEIPT_CONFIG: i32 = 2051
+priv const RENEWAL: i32 = 2052
+priv const INDEXES: i32 = 2053
+priv const ACCOUNTS: i32 = 2054
+priv const CLIENT_MARKER: i32 = 2055
+// Presence of the device-wide opt-out keeps the signed-out screen still.
+priv const INTERACTION_SOUNDS: i32 = 2057
+// These pages live with the profile. A signed-out, reusable mail index
+// must never carry summaries across logins.
+priv const BRIEF_PAGES: i32 = 4096
+priv const BRIEF_PAGE_COUNT: u64 = 512
+
+priv fn encrypted_slot(slot: i32) -> bool {
+    if slot >= CALENDAR_PAGES && slot < CALENDAR_PAGES + CALENDAR_COUNT.to_i32() { return true }
+    if slot >= CONTACT_PAGES && slot < 65536 { return true }
+    if slot >= BRIEF_PAGES && slot < BRIEF_PAGES + BRIEF_PAGE_COUNT.to_i32() { return true }
+    slot == MODEL_CONFIG || slot == MODEL_NOTES || slot == SENT_EVIDENCE || slot == RECEIPT_CONFIG || slot == RENEWAL || slot == INDEXES || slot == ACCOUNTS || slot == SETTINGS || slot == CACHE || slot == OUTBOX || slot == RECOVERY || slot == ACTIVITY || slot == EVENTS || slot == PORTRAITS || slot >= 65536
+}
+
+priv fn open_storage(key: str) -> bool needs { Platform } {
+    let data = std.enc.base64_decode_vec(key, .UrlNoPad) ?? return false
+    data.len() == 32 && Platform.unlock(data) == 1
+}
+
+priv fn read_slot(slot: i32) -> str needs { Platform } {
+    let empty: Vec<u8> = []
+    let n = Platform.read(slot, mut empty)
+    if n <= 0 || n > 16777216 { return "" }
+    let bytes: Vec<u8> = Vec.filled(n.to_u64(), 0)
+    if encrypted_slot(slot) {
+        let count = Platform.read_private(slot, mut bytes)
+        if count <= 0 || count > n { return "" }
+        bytes.truncate(count.to_u64())
+    } else if Platform.read(slot, mut bytes) != n { return "" }
+    std.Vec.into_str(move bytes) ?? ""
+}
+
+priv fn save_slot(slot: i32, text: str) -> bool needs { Platform } {
+    if encrypted_slot(slot) { return Platform.save_private(slot, text) == 1 }
+    Platform.save(slot, text) == 1
+}
+
+priv fn device_zone() -> str needs { Platform } {
+    let bytes: Vec<u8> = Vec.filled(256, 0)
+    let n = Platform.zone(mut bytes)
+    bytes.truncate(n)
+    std.Vec.into_str(move bytes) ?? "Etc/UTC"
+}
+
+priv fn read_vault(operation: i32) -> str needs { Platform } {
+    let bytes: Vec<u8> = Vec.filled(8192, 0)
+    let n = Platform.vault(operation, "", mut bytes)
+    if n <= 0 { return "" }
+    bytes.truncate(n.to_u64())
+    std.Vec.into_str(move bytes) ?? ""
+}
+
+priv fn save_credential(data: str) -> bool needs { Platform } {
+    let empty: Vec<u8> = []
+    Platform.vault(if data.is_empty() { 2 } else { 1 }, data, mut empty) == 1
+}

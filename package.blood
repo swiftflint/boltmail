@@ -1,0 +1,30 @@
+Package {
+    name: "boltmail"
+    version: "1.0.0"
+    entry: "boltmail.main"
+    toolchain: "0.0.30"
+    deps: [Dep { name: "html", source: .Blood }, Dep { name: "xml", source: .Blood }]
+    ffi: Ffi {
+        symbols: ["bm_*"]
+        common: Link { include_dirs: ["native"] }
+        linux: Link {
+            c_sources: ["native/fonts.c", "native/families.c", "native/system.c", "native/agents.c", "native/private.c", "native/attachments.c", "native/sound.c", "native/update.c", "native/download.c", "native/vault.c", "native/network.c", "native/socket.c", "native/https.c", "native/photo.c", "native/linux.c", "native/linux_draw.c"]
+            c_flags: ["-DBM_BLOOD_PROVIDER", "-std=c23", "-D_GNU_SOURCE", "-I/usr/include/freetype2", "-I/usr/include/harfbuzz", "-Wall", "-Wextra"]
+            libs: ["ssl", "crypto", "dl", "sodium", "mbedcrypto", "X11", "Xrender", "Xext", "freetype", "m"]
+            ld_flags: ["-pthread"]
+        }
+        macos: Link {
+            c_sources: ["native/fonts.c", "native/families.c", "native/system.c", "native/agents.c", "native/private.c", "native/attachments.c", "native/sound.c", "native/update.c", "native/download.c", "native/vault.c", "native/network.c", "native/socket.c", "native/https.c", "native/photo.c", "native/apple_photo.m", "native/mac.m", "native/mac_draw.m"]
+            c_flags: ["-DBM_BLOOD_PROVIDER", "-std=c23", "-fobjc-arc", "-I/opt/homebrew/include", "-Wall", "-Wextra"]
+            ld_flags: ["-L/opt/homebrew/lib"]
+            frameworks: ["AppKit", "AudioToolbox", "Foundation", "Security", "CoreGraphics", "QuartzCore", "CoreText", "UniformTypeIdentifiers", "ImageIO", "UserNotifications"]
+            libs: ["iconv", "curl", "sodium", "z"]
+        }
+        windows: Link {
+            c_sources: ["native/fonts.c", "native/families.c", "native/system.c", "native/agents.c", "native/private.c", "native/attachments.c", "native/sound.c", "native/update.c", "native/download.c", "native/vault.c", "native/network.c", "native/socket.c", "native/https.c", "native/photo.c", "native/windows.c", "native/windows_draw.c"]
+            ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"]
+            c_flags: ["-DBM_BLOOD_PROVIDER", "-std=c23", "-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX", "-DUNICODE", "-D_UNICODE", "-DCOBJMACROS"]
+            libs: ["dbghelp", "userenv", "ntdll", "ncrypt", "iphlpapi", "user32", "winmm", "gdi32", "shell32", "dwmapi", "comdlg32", "advapi32", "crypt32", "bcrypt", "winhttp", "ws2_32", "secur32", "ole32", "uuid", "windowscodecs"]
+        }
+    }
+}

@@ -1,0 +1,240 @@
+namespace boltmail
+
+// Opt-in only. The subscription belongs to the account owner. A notification
+// can ask for a Gmail history check but cannot change a local message, grant
+// a permission, advance a cursor or name another URL.
+priv const PUBSUB_SCOPE: str = "https://www.googleapis.com/auth/pubsub"
+priv const PUBSUB: str = "https://pubsub.googleapis.com/v1"
+@derive(Copy, Eq)
+priv enum PushWork { Idle, Pull, Acknowledge, Cancel }
+
+priv struct PushConfig {
+    topic: str = "", subscription: str = "", invalid: bool = false
+}
+
+priv struct Push {
+    config: PushConfig = PushConfig {}, granted: bool = false,
+    work: PushWork = .Idle, stop_token: str = "", renew: i64 = 0, expires: i64 = 0, poll: i64 = 0,
+    changed: bool = false, healthy: bool = false, failures: u64 = 0, started: i64 = 0
+}
+
+priv fn push_config(topic: str, subscription: str) -> PushConfig {
+    if topic.is_empty() && subscription.is_empty() { return PushConfig {} }
+    let bad = PushConfig { invalid: true }
+    if topic.len() > 350 || subscription.len() > 350 { return bad }
+    let t = topic.split("/")
+    let p = subscription.split("/")
+    if t.len() != 4 || p.len() != 4 || t[0] != "projects" || p[0] != "projects" || t[1] != p[1] ||
+        !valid_id(t[1]) || t[1].len() > 63 || t[2] != "topics" || p[2] != "subscriptions" { return bad }
+    for id in [t[3].clone(), p[3].clone()] {
+        if id.len() < 3 || id.len() > 255 || !valid_id(id) || id.ascii_lower_str().starts_with("goog") ||
+            !std.text.is_ascii_alpha(id.byte(0)) { return bad }
+    }
+    PushConfig { topic: topic.clone(), subscription: subscription.clone() }
+}
+
+priv fn push_ready(s: App) -> bool {
+    !s.sample && s.welcome != .Syncing && s.sync.verified && !s.sync.paused && !s.sync.validating && s.sync.push.granted &&
+        !s.sync.push.config.topic.is_empty() && !s.sync.token.is_empty()
+}
+
+priv fn live_inbox(s: App) -> bool {
+    s.sync.listener.live && listen_allowed(s) || push_ready(s) && s.sync.push.healthy && s.sync.push.expires > s.seconds
+}
+
+priv fn connection_label(s: App) -> str {
+    if s.sample { return "Sample account" }
+    if external_client(s.sync.client) {
+        let name = if imap_client(s.sync.client) { "IMAP" } else { "Outlook" }
+        if s.sync.paused { return "$name · Offline" }
+        if s.sync.listener.live { return "$name · Live" }
+        if s.sync.clock.failures != 0 { return "$name · Sync delayed" }
+        return "$name · Automatic sync"
+    }
+    if s.sync.paused { return "Gmail · Offline" }
+    if s.sync.push.config.invalid { return "Gmail · Check push setup" }
+    if live_inbox(s) { return "Gmail · Live" }
+    if !s.sync.push.config.topic.is_empty() {
+        if !s.sync.push.granted { return "Gmail · Reconnect for live" }
+        if s.sync.push.failures == 0 { return "Gmail · Connecting" }
+    }
+    if s.sync.clock.failures != 0 { "Gmail · Sync delayed" } else { "Gmail · Automatic sync" }
+}
+
+priv fn watch_request(c: PushConfig) -> Request {
+    Request { method: "POST", url: "$GMAIL/watch", body: "{\"topicName\":${quote(c.topic)}}" }
+}
+
+priv fn push_failed(mut s: App, status: i32, watch: bool) {
+    let n = std.num.min(5u64, s.sync.push.failures + 1)
+    let delays = [10i64, 30i64, 60i64, 120i64, 300i64]
+    let wait = if status == 403 || status == 400 || status == 404 { 900i64 }
+        else if status == 429 { std.num.max(120, delays[n - 1]) } else { delays[n - 1] }
+    s.sync.push.failures = n
+    s.sync.push.healthy = false
+    s.sync.push.poll = s.seconds + wait
+    if watch { s.sync.push.renew = s.seconds + wait; s.sync.push.expires = 0 }
+    // A denied Pub/Sub grant must not interrupt normal Gmail access.
+    if s.sync.next_sync > s.seconds + 8 { next_history(mut s) }
+}
+
+priv fn valid_cursor(id: str) -> bool {
+    if id.is_empty() || id.len() > 20 { return false }
+    for i in 0..id.len() { if !std.text.is_ascii_digit(id.byte(i)) { return false } }
+    true
+}
+
+priv fn notice_cursor(mut s: App, cursor: str) {
+    if !valid_cursor(cursor) || s.store.history.is_empty() || cursor == s.store.history || cursor == s.sync.history_id { return }
+    // Old deliveries and retries are common and do not require a rescan.
+    if cursor.len() < s.store.history.len() || cursor.len() == s.store.history.len() && cursor < s.store.history { return }
+    s.sync.push.changed = true
+}
+
+priv fn watched(mut s: App, root: std.json.Cursor) {
+    let expiry = (std.num.parse_i64(number_or_text(root, "expiration")) ?? 0) / 1000
+    let cursor = number_or_text(root, "historyId")
+    if !valid_cursor(cursor) || expiry < s.seconds + 120 { push_failed(mut s, -1, true); return }
+    s.sync.push.expires = expiry
+    s.sync.push.renew = std.num.min(s.seconds + 86400, expiry - 60)
+    s.sync.push.poll = s.seconds
+    notice_cursor(mut s, cursor)
+}
+
+priv fn push_notices(mut s: App, root: std.json.Cursor) -> Vec<str> {
+    let messages = sub(root, "receivedMessages")
+    let ids: Vec<str> = []
+    let count: u64 = 0
+    while (messages.next_elem() ?? .None) is .Some(entry) {
+        count += 1
+        if count > 8 { break }
+        let ack = field(entry, "ackId")
+        if ack.is_empty() || ack.len() > 4096 || !safe_header(ack) || ids.contains(ack) { continue }
+        let data = field(sub(entry, "message"), "data")
+        if data.is_empty() || data.len() > 2048 { continue }
+        // Pub/Sub uses standard base64. Gmail examples also use base64url.
+        let raw = unbase64(data.replace("+", "-").replace("/", "_")) ?? continue
+        let text = std.Vec.into_str(move raw) ?? continue
+        let msg = std.json.Cursor.new(text)
+        if !field(msg, "emailAddress").eq_ignore_ascii_case(s.store.account) { continue }
+        let cursor = number_or_text(msg, "historyId")
+        if !valid_cursor(cursor) { continue }
+        notice_cursor(mut s, cursor)
+        ids.push(move ack)
+    }
+    if count > 0 && ids.is_empty() { push_failed(mut s, -1, false) }
+    ids
+}
+
+// Sign-out always erases the persistent credential immediately. If a
+// foreground transfer is draining, keep only the short-lived access token
+// until the next network slot and make one best-effort users.stop call.
+priv fn stop_watch(mut s: App) needs { Network } {
+    if s.sync.active.is_some() || s.sync.cancelled || s.sync.push.stop_token.is_empty() { return }
+    let token = std.mem.replace(mut s.sync.push.stop_token, "")
+    s.sync.cancelled = Network.submit(0, "POST", "$GMAIL/stop", "", token, "") == 1
+}
+
+priv fn can_nudge(s: App) -> bool {
+    !s.store.history.is_empty() && s.sync.history_work == 0 &&
+        !fetching(s.sync, .History, "") && !fetching(s.sync, .Refresh, "")
+}
+
+priv fn push_deadline(s: App, wake: i64) -> i64 {
+    if !push_ready(s) { return wake }
+    let due = wake
+    if !fetching(s.sync, .Watch, "") {
+        due = std.num.min(due, s.sync.push.renew)
+        if s.sync.push.expires > s.seconds && s.sync.push.work == .Idle && s.sync.expires > s.seconds + 20 {
+            due = std.num.min(due, s.sync.push.poll)
+        }
+    }
+    if can_nudge(s) {
+        let at = if s.sync.push.changed { s.seconds }
+            else if !s.sync.refresh.is_empty() { s.sync.expires - 20 } else { wake }
+        due = std.num.min(due, std.num.max(at, s.sync.clock.blocked_until))
+    }
+    due
+}
+
+priv fn send_push(mut s: App, kind: PushWork, body: str) needs { Network } {
+    let path = if kind == .Pull { "pull" } else { "acknowledge" }
+    let url = "$PUBSUB/${s.sync.push.config.subscription}:$path"
+    let transport = if kind == .Pull { 8i32 } else { 9i32 }
+    if Network.submit(transport, "POST", url, body, s.sync.token, "") == 0 {
+        push_failed(mut s, -1, false)
+        return
+    }
+    s.sync.push.work = kind
+    s.sync.push.started = s.seconds
+}
+
+priv fn push_result(mut s: App, work: PushWork, status: i32, data: str) needs { Network } {
+    if status < 200 || status >= 300 {
+        push_failed(mut s, status, false)
+        return
+    }
+    if work == .Acknowledge {
+        s.sync.push.healthy = true
+        s.sync.push.failures = 0
+        s.sync.push.poll = s.seconds
+        return
+    }
+    let root = std.json.Cursor.new(data)
+    if (root.kind() ?? .Null) != .Object { push_failed(mut s, -1, false); return }
+    let failures = s.sync.push.failures
+    let ids = push_notices(mut s, root)
+    if !ids.is_empty() {
+        // Acknowledge receipt, never the mailbox checkpoint. A later
+        // history reconciliation recovers crashes between these two steps.
+        send_push(mut s, .Acknowledge, "{\"ackIds\":${std.json.encode(ids)}}")
+    } else if s.sync.push.failures == failures && s.sync.push.poll <= s.seconds {
+        s.sync.push.healthy = true
+        s.sync.push.failures = 0
+        // Prevent a fast sequence of empty responses from spinning.
+        s.sync.push.poll = std.num.max(s.seconds, s.sync.push.started + 2)
+    }
+}
+
+priv fn cancel_push(mut s: App) needs { Network } {
+    if s.sync.push.work != .Idle {
+        Network.push_cancel()
+        s.sync.push.work = .Cancel
+    }
+    s.sync.push.healthy = false
+}
+
+priv fn push_step(mut s: App) -> bool needs { Network } {
+    stop_watch(mut s)
+    let live = live_inbox(s)
+    if s.sync.push.work != .Idle {
+        let status = Network.push_status()
+        if status != 0 {
+            let work = s.sync.push.work
+            s.sync.push.work = .Idle
+            let length = if status == 200 && work == .Pull && push_ready(s) { Network.push_size() } else { 0u64 }
+            let bytes: Vec<u8> = Vec.filled(std.num.min(length, 65536u64), 0)
+            let n = Network.push_collect(mut bytes)
+            if work != .Cancel && push_ready(s) {
+                bytes.truncate(n)
+                push_result(mut s, work, status, std.Vec.into_str(move bytes) ?? "")
+            }
+        }
+    }
+    if !push_ready(s) { return false }
+    let expiring = !s.sync.refresh.is_empty() && s.sync.expires <= s.seconds + 20
+    if (s.sync.push.changed || expiring) && can_nudge(s) && s.sync.clock.blocked_until <= s.seconds {
+        s.sync.push.changed = false
+        request_history(mut s, "")
+    }
+    if s.sync.push.renew <= s.seconds {
+        if !fetching(s.sync, .Watch, "") {
+            enqueue(mut s, Job { task: .Watch, request: watch_request(s.sync.push.config), background: true })
+        }
+    } else if s.sync.push.work == .Idle && s.sync.push.poll <= s.seconds &&
+        s.sync.push.expires > s.seconds && s.sync.expires > s.seconds + 20 {
+        send_push(mut s, .Pull, "{\"maxMessages\":8}")
+    }
+    if live != live_inbox(s) { next_history(mut s); return s.popup == .Account }
+    false
+}

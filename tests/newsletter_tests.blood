@@ -1,0 +1,286 @@
+namespace boltmail
+
+test "newsletter presentation honors safe CSS without allowing content to escape its cell" {
+    let n = PaperNode {}
+    paper_format(mut n, "padding: 20px 10px 6px; background:#abf; width:100%; max-width:540px; color:rgb(24, 35, 40); font-size: 15px; line-height:1.6; border: 1px solid #dfe1e6; border-radius: 12px; margin: -200px auto; position: absolute")
+    assert n.pad.left == 10 && n.pad.bottom == 6 && n.pad.top == 20
+    assert n.paper == 0xaabbff && n.font.ink == 0x182328 && n.font.leading == 24
+    assert n.width == -100 && n.limit == 540 && n.border == 1 && n.edge == 0xdfe1e6 && n.radius == 12
+    assert n.align == 1 && n.margin.top == 0
+    assert paper_color("#�") == CLEAR_INK && paper_size("10000000000px", 14) == 0
+}
+
+priv fn digest_fixture() -> Mail {
+    let c = Content {}
+    read_html(r##"<!doctype html><html><head><style>
+      /* Post digest */ .sheet { width:100%;max-width:560px;margin:0 auto;background:#fff }
+      .preheader {display: none !important} .post {border:1px solid #dfe1e6;border-radius:12px;padding:16px;margin:14px}
+      .name {font-weight:bold; color:#087546} .cta {background:#bb82ff;padding:11px 26px; border-radius:8px;display:inline-block}
+      @media only screen and (max-width: 430px) { .post {padding:5px} }
+    </style></head>
+    <body bgcolor="#f7f8fa"><div class="preheader"><img src="https://invalid.test/hide">Hidden</div>
+    <div class="sheet"><div style="background-color:#b885ff;padding:20px 24px;">
+    <h1 style="font-size:22px">Bowl buzz</h1><p style="margin:0">Catch up on the latest posts from the community.</p></div>
+    <div class="post"><table width="100%" role="presentation"><tr>
+    <td width="44"><img width="36" height="36" src="cid:face"></td>
+    <td><a href="https://example.test/1" style="text-decoration:none"><span class="name other">Chicago</span></a><br>KPMG</td></tr></table>
+    <p>One question for the readers. The next meet-up is this week. <a style="color:#087546" href="https://example.test/1">Read more</a></p>
+    <table width="100%"><tr><td>18 reactions</td><td align="right">34 comments</td></tr></table>
+    </div><center><a class="cta" style="color:#16121c" href="https://example.test/posts">View more posts</a></center></div>
+    <script>document.location = 'https://invalid.test/'</script></body></html>"##, mut c)
+    Mail { id: "n1", subject: "Digest", sender: "Community", address: "digest@example.test", when: 1,
+        body: move c.rich, spans: move c.spans, links: move c.links, pictures: move c.pictures, paper: move c.paper, loaded: true }
+}
+
+test "passive HTML preserves nested cards, text, table relationships and approved links only" {
+    let m = digest_fixture()
+    assert m.paper.len() > 20 && m.paper[0].end == m.paper.len()
+    assert !m.body.contains("Hidden") && !m.body.contains("document") && m.pictures.len() == 1
+    assert m.links.len() == 2 && m.links[1] == "https://example.test/posts"
+    assert m.paper[0].paper == 0xf7f8fa && m.paper[1].limit == 560
+    let name = false
+    let card = false
+    let action = false
+    for i in 0..m.paper.len() {
+        let n = m.paper[i]
+        if n.kind == PAPER_TEXT {
+            let text = m.body[n.at..n.end].trim()
+            if text == "Chicago" { name = n.link == 1 && n.font.ink == 0x087546 && n.font.weight >= 600 }
+        } else if n.kind != PAPER_IMAGE && n.kind != PAPER_BREAK {
+            assert n.end > i && n.end <= m.paper.len()
+            if n.edge == 0xdfe1e6 { card = n.pad.top == 16 && n.margin.left == 14 && n.radius == 12 }
+            if n.kind == PAPER_BUTTON { action = n.paper == 0xbb82ff && n.link == 2 && n.pad.left == 26 }
+        }
+    }
+    assert name && card && action
+    strip_body(mut m)
+    assert m.paper.is_empty() && m.pictures.is_empty()
+}
+
+test "oversized structure and code mail keep a bounded readable fallback" {
+    let raw = "<body bgcolor='#ffffff'>"
+    for _ in 0..80 { raw.push("<div>") }
+    raw.push("<b>Still readable</b>")
+    let c = Content {}
+    read_html(raw, mut c)
+    assert c.rich == "Still readable" && c.paper.is_empty()
+    c = Content {}
+    read_html("<div style='background:#fff'><pre>let value = 42</pre></div>", mut c)
+    assert c.rich.contains("42") && c.paper.is_empty()
+}
+
+test "the digest reflows cards at narrow widths with stable source links and uncropped text" {
+    provide { Window } {
+        let m = digest_fixture()
+        let form = message_form(m)
+        let reader = reader_state(m)
+        for width in [656i64, 413i64, 272i64] {
+            assert layout_paper(mut form, mut reader, m, width)
+            assert reader.layout.rows.len() == form.lines.len() && reader.layout.height > 138
+            let reactions = 0i64
+            let comments = 0i64
+            let name = 0i64
+            let face = 0i64
+            for run in reader.layout.printed {
+                let r = run.bounds
+                assert r.x >= 0 && r.x + r.w <= width
+                assert r.y >= 0 && r.y + r.h <= reader.layout.height
+                let n = m.paper[run.node]
+                if n.kind == PAPER_IMAGE { face = r.x + r.w }
+                if n.kind != PAPER_TEXT { continue }
+                let text = m.body[run.range.start..run.range.end].trim()
+                if text == "Chicago" { name = r.x }
+                if text.contains("18") { reactions = r.y }
+                if text.contains("34") { comments = r.y }
+            }
+            assert face > 0 && name >= face && reactions > 0 && comments == reactions
+        }
+        m.flags.spam = true
+        assert !layout_paper(mut form, mut reader, m, 272)
+    }
+}
+
+test "class-based tracking pixels stay out of layouts and matching artwork is reusable" {
+    let c = Content {}
+    read_html("<style>.tiny{width:1px} .invisible{opacity:0}</style><div style='background: #ffeedd'><img class='tiny' src='https://invalid.test/dot'><img class='invisible' src='https://invalid.test/blank'><img width='30' height='30' style='border-radius:50%' src='cid:photo'>Message</div>", mut c)
+    assert c.pictures.len() == 1 && c.pictures[0].round
+    let m = digest_fixture()
+    m.pictures.push(m.pictures[0].clone())
+    let dims: Vec<ImageSize> = [ImageSize { width: 30, height: 30, requested: true }, ImageSize {}]
+    let copy = shared_image(m, dims, 1) ?? return assert_failed()
+    dims[1] = copy
+    assert picture_slot(dims, 1) == 0
+    m.pictures[1].source = "cid:other"
+    assert shared_image(m, dims, 1).is_none()
+    m.paper[0].end = 0
+    assert !paper_valid(m)
+}
+
+test "simplifying a newsletter and restoring its layout preserves copy and link offsets" {
+    provide { Window, Platform, Network, std.sys.Host } {
+        let s = App { store: sample_account(29001080) }
+        s.store.mail[2] = digest_fixture()
+        rebuild_mail(mut s)
+        read_message(mut s, 2)
+        let text = s.form.fields[0].clone()
+        let links = s.store.mail[2].links.clone()
+        prepare_layout(mut s)
+        assert !s.reader.layout.printed.is_empty()
+        activate(mut s, .ToggleLayout, Input {})
+        prepare_layout(mut s)
+        assert s.reader.simplified && s.reader.layout.printed.is_empty() && !s.reader.layout.rows.is_empty()
+        activate(mut s, .ToggleLayout, Input {})
+        prepare_layout(mut s)
+        assert !s.reader.simplified && !s.reader.layout.printed.is_empty()
+        assert s.form.fields[0] == text && s.store.mail[2].links == links
+    }
+}
+
+priv fn digest_reader() -> App {
+    let s = App { page: .Reader, sample: false, w: 1140, h: 708 }
+    let m = digest_fixture()
+    m.thread = "digest"
+    m.message_id = "<digest@example.test>"
+    m.pictures[0].part = 1
+    m.attachments.push(Attachment { name: "test.jpg", mime: "image/jpeg", id: "img", size: 2521 })
+    s.form = message_form(m)
+    s.store.mail.push(move m)
+    s.insights.push(Insight { group: .Personal })
+    s.reader.images.push(ImageSize { requested: true })
+    s.reader.media_id = 7
+    s.media = ReaderMedia { generation: 7, owner: "n1", from_reader: true, awaiting: true }
+    s
+}
+
+test "docking a reply preserves its newsletter, pending images and original links across mailbox selection changes" {
+    provide { Window, Platform, std.sys.Host } {
+        let s = digest_reader()
+        let job = image_request(s.store.mail[0], 0, 7) ?? return assert_failed()
+        write_message(mut s, .Reply)
+        assert s.sheet.open && current_image(s, job) && remote_allowed(s, s.store.mail[0])
+        let _ = replace_selection(mut s.form, "My reply")
+        expand_sheet(mut s)
+        prepare_reference(mut s)
+        assert beside_thread(s) && !s.aid.article.printed.is_empty()
+        assert s.aid.reference.fields[0] == s.store.mail[0].body && s.form.fields[4] == "My reply"
+        s.store.mail.push(example_mail())
+        s.current = 1
+        assert media_source(s) == .Some(0) && current_image(s, job)
+        assert remote_allowed(s, s.store.mail[0]) && !remote_allowed(s, s.store.mail[1])
+        mail_action(mut s, .Link(1), Input { kind: CLICK })
+        assert s.popup == .ConfirmLink && s.url == "https://example.test/posts"
+        dismiss(mut s)
+        missing_image(mut s, job)
+        assert s.aid.article.reflow && s.reader.images[0].width == -1
+        prepare_reference(mut s)
+        assert !s.aid.article.reflow && s.form.fields[4] == "My reply"
+        write_message(mut s, .New)
+        assert media_source(s) == .Some(0) && s.sheet.prior_aid.ref_id == "n1"
+    }
+}
+
+test "a restored draft cannot start remote image tracking or display stale images in another message" {
+    provide { Window } {
+        let s = digest_reader()
+        write_message(mut s, .Forward)
+        expand_sheet(mut s)
+        prepare_reference(mut s)
+        assert media_source(s) == .Some(0) && !s.aid.article.printed.is_empty()
+        s.media.from_reader = false
+        assert !remote_allowed(s, s.store.mail[0])
+        s.media.from_reader = true
+        s.media.owner = "other"
+        assert !remote_allowed(s, s.store.mail[0])
+        s.media.owner = "n1"
+        s.insights[0].group = .Review
+        assert !remote_allowed(s, s.store.mail[0])
+        s.w = 640
+        assert media_source(s).is_none()
+        s.w = 1140
+        s.store.mail[0].flags.spam = true
+        assert media_source(s).is_none()
+    }
+}
+
+test "simplifying the original before replying keeps the reference in text mode" {
+    provide { Window } {
+        let s = digest_reader()
+        s.reader.simplified = true
+        write_message(mut s, .ReplyAll)
+        expand_sheet(mut s)
+        prepare_reference(mut s)
+        assert s.aid.simple && s.aid.article.printed.is_empty() && !s.aid.reference.lines.is_empty()
+        assert media_source(s).is_none()
+    }
+}
+
+test "background cache eviction protects the visible newsletter instead of an unrelated inbox row" {
+    provide { Window } {
+        let s = digest_reader()
+        write_message(mut s, .Reply)
+        expand_sheet(mut s)
+        prepare_reference(mut s)
+        s.store.mail.push(example_mail())
+        s.store.mail[1].loaded = true
+        s.store.mail[1].body = "a".repeat(BODY_LIMIT + 1)
+        s.current = 1
+        write_message(mut s, .New)
+        forget_bodies(mut s)
+        assert s.store.mail[0].loaded && !s.store.mail[0].paper.is_empty() && !s.store.mail[1].loaded
+        assert media_source(s) == .Some(0)
+        s.store.mail[0].flags.spam = true
+        assert media_source(s).is_none()
+    }
+}
+
+test "neutral newsletter panels follow the window while pink, red and green artwork retain exact colors" {
+    let white = PaperNode { paper: 0xffffff, border: 1, edge: 0xdddddd, font: PaperFont { ink: 0x171717 } }
+    let night = themed_paper(white, true)
+    assert night.paper == palette(true).paper && night.font.surface == night.paper
+    assert night.edge != white.edge && paper_lightness(night.edge) > paper_lightness(night.paper)
+    assert paper_lightness(paper_ink(night.font)) > 200
+    let day = themed_paper(white, false)
+    assert day.paper == 0xffffff && day.font.ink == 0x171717 && day.edge == 0xdddddd
+    let black = PaperNode { paper: 0x101010, font: PaperFont { surface: 0x101010, ink: 0xfefefe } }
+    assert paper_lightness(themed_paper(black, false).paper) > 230
+    assert paper_lightness(themed_paper(black, false).font.ink) < 70
+    for swatch in [0xffe5efu32, 0xfff4f4, 0xeaf7ed, 0xff0000, 0xb885ff, 0xcaff00, 0x03352d] {
+        let n = PaperNode { paper: swatch, font: PaperFont { surface: swatch } }
+        for dark in [false, true] {
+            let item = themed_paper(n, dark)
+            assert item.paper == swatch && item.font.surface == swatch
+        }
+    }
+    assert paper_surface(0xf7f8fa, true) < 0x333333 && paper_surface(CLEAR_INK, true) == CLEAR_INK
+    assert white.paper == 0xffffff && white.font.ink == 0x171717
+}
+
+test "newsletter contrast correction preserves readable colors and lifts dark links on dark paper" {
+    let original = PaperFont { surface: 0xeaf7ed, ink: 0x087d38 }
+    assert paper_ink(original) == original.ink
+    let link = paper_ink(PaperFont { ink: 0x185aca, surface: 0x1a1a1a })
+    assert link != 0x185aca && (link & 255) > (link >> 16)
+    for paper in [0x000000u32, 0x1a1a1a, 0x787878, 0x777777, 0xff0000, 0xffddaa, 0xffffff] {
+        for ink in [0x000000u32, 0x333333, 0x2d56c1, 0x777777, 0xdf3577, 0xffffff, CLEAR_INK] {
+            let result = paper_ink(PaperFont { surface: paper, ink })
+            assert readable_ink(result, paper_luma(paper), 45)
+        }
+    }
+}
+
+test "HTML badges, named colors and translucent fills remain distinct from neutral surfaces" {
+    assert paper_color("pink") == 0xffc0cb && paper_color("crimson") == 0xdc143c
+    assert paper_color("rgb(100% 0% 0% / 100%)") == 0xff0000
+    assert paper_color("#f00f") == 0xff0000 && paper_color("#fff0") == CLEAR_INK
+    assert paper_color("rgba(34, 64, 88, 0)") == CLEAR_INK
+    assert paper_color_on("rgba(255,0,0,.5)", 0) == 0x7f0000
+    assert paper_color_on("#ff000080", 0) == 0x7f0000
+    assert paper_color("rgba(0,0,0,1.3)") == CLEAR_INK && paper_color("rgb(1 2 300)") == CLEAR_INK
+    let b = PaperBuilder { enabled: true }
+    paper_tag(mut b, "span", "span", "background: pink; color:#810242", 0, 0)
+    assert b.font.surface == 0xffc0cb && b.font.marked
+    paper_close(mut b, "span")
+    assert !b.font.marked && b.font.surface == 0xffffff
+    paper_tag(mut b, "a", "a", "background: #fff; display:inline-block; padding: 8px", 1, 0)
+    assert b.font.fixed && themed_paper(b.nodes[0], true).paper == 0xffffff
+}

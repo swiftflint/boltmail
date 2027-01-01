@@ -1,0 +1,146 @@
+namespace boltmail
+
+priv const APP_VERSION: str = "1.0.0"
+
+// Turn this on together with BM_RELEASE_ROOT in native/release.h and our own
+// signing key. Until then the app neither offers nor looks for updates.
+priv const UPDATES_LIVE: bool = false
+
+// An update belongs to the installation. Account switches transfer this
+// small state without passing any mailbox data to the release worker.
+@derive(Copy, Eq)
+priv enum UpdatePhase {
+    Idle, Checking, Available, Downloading, Ready, Preparing, Prepared,
+    Current, NoRelease, Offline, Invalid, Storage, InstallFailed, Verifying, Demo
+}
+
+priv struct Updates {
+    phase: UpdatePhase = .Idle, version: str = "", bytes: i64 = 0, total: i64 = 0,
+    visible: bool = false, auto: bool = false, entered: i64 = -1, deferred: bool = false
+}
+
+priv fn update_phase(status: i32) -> UpdatePhase {
+    match status {
+        0 => .Idle, 1 => .Checking, 2 => .Available, 3 => .Downloading, 4 => .Ready,
+        5 => .Preparing, 6 => .Prepared, 7 => .Current, 8 => .NoRelease, 9 => .Offline,
+        10 => .Invalid, 11 => .Storage, 12 => .InstallFailed, 13 => .Verifying, _ => .Invalid
+    }
+}
+
+priv fn update_busy(phase: UpdatePhase) -> bool {
+    phase is .Checking | .Downloading | .Verifying | .Preparing
+}
+
+priv fn update_problem(phase: UpdatePhase) -> bool {
+    phase is .NoRelease | .Offline | .Invalid | .Storage | .InstallFailed
+}
+
+priv fn show_update(mut u: Updates) needs { Platform } {
+    if !u.visible { u.entered = Platform.millis() }
+    u.visible = true
+    u.auto = false
+}
+
+priv fn begin_updates(mut s: App) needs { Platform } {
+    if s.demo_only || !UPDATES_LIVE { return }
+    // A failed deferred install needs attention, even before sign-in.
+    let empty: Vec<u8> = []
+    let previous = update_phase(Platform.update_status(mut empty))
+    if update_problem(previous) {
+        s.updates.phase = previous
+        show_update(mut s.updates)
+    } else if Platform.update_start(1) == 1 {
+        s.updates = Updates { phase: .Checking, auto: true }
+    }
+}
+
+priv fn restart_block(s: App) -> str {
+    if s.page == .Edit && s.form.dirty { return "Save your calendar changes before restarting" }
+    if s.sync.validating || s.accounts.adding.active || s.accounts.target.is_some() || s.welcome == .Syncing {
+        return "Finish connecting your account before restarting"
+    }
+    if s.accounts.background.active == .Send { return "An email is still being sent" }
+    for mailbox in s.accounts.background.boxes {
+        if mailbox.edit.is_some() { return "Review unsaved calendar changes in your other account" }
+    }
+    if s.saving || account_writing(s) || s.writer.pending || !s.undo_send.is_empty() && s.toast_end > s.seconds {
+        return "Finish pending mail changes before restarting"
+    }
+    if (s.sample || s.sync.session_only) && any_dirty(s) { return "Save your draft before restarting" }
+    ""
+}
+
+priv fn update_action(mut s: App, action: Action) needs { Platform } {
+    let phase = s.updates.phase
+    if action == .CheckUpdates {
+        show_update(mut s.updates)
+        if update_busy(phase) || phase == .Ready { return }
+        if s.demo_only { s.updates.phase = .Demo; return }
+        if !UPDATES_LIVE { s.updates.phase = .NoRelease; return }
+        s.updates.phase = if Platform.update_start(1) == 1 { .Checking } else { .Storage }
+        return
+    }
+    if !s.updates.visible { return }
+    if action == .UpdateLater {
+        if phase == .Ready {
+            if Platform.update_start(4) == 0 { notice(mut s, "Couldn’t save your restart preference"); return }
+            s.updates.deferred = true
+        }
+        s.updates.visible = false
+    } else if action == .DownloadUpdate && phase == .Available {
+        s.updates.bytes = 0
+        s.updates.phase = if Platform.update_start(2) == 1 { .Downloading } else { .Storage }
+    } else if action == .RestartUpdate && phase == .Ready {
+        let issue = restart_block(s)
+        if !issue.is_empty() { notice(mut s, issue); return }
+        s.updates.phase = if Platform.update_start(3) == 1 { .Preparing } else { .InstallFailed }
+    }
+}
+
+priv fn apply_update(mut s: App, work: AccountWrites) needs { Platform } {
+    // The user can continue editing during extraction. Check again at
+    // the actual exchange boundary, including writes for parked accounts.
+    let issue = restart_block(s)
+    if !work.sessions.is_empty() { issue = "Another account is still saving changes" }
+    if s.popup != .None { issue = "Finish the open dialog before restarting" }
+    if issue.is_empty() && !save_recovery(mut s) { issue = "Save your drafts before restarting" }
+    if !issue.is_empty() {
+        let _ = Platform.update_start(6)
+        s.updates.phase = .Ready
+        notice(mut s, issue)
+    } else if Platform.update_start(5) == 1 {
+        s.running = false
+    } else {
+        s.updates.phase = .InstallFailed
+    }
+}
+
+priv fn update_step(mut s: App, work: AccountWrites) -> bool needs { Platform, Window } {
+    if !update_busy(s.updates.phase) { return false }
+    let bytes: Vec<u8> = Vec.filled(24, 0)
+    let phase = update_phase(Platform.update_status(mut bytes))
+    if phase == s.updates.phase {
+        if phase != .Downloading { return false }
+        let count = Platform.update_bytes()
+        if s.updates.bytes == count { return false }
+        s.updates.bytes = count
+        return s.updates.visible
+    }
+    s.updates.phase = phase
+    if phase == .Prepared { apply_update(mut s, work); return true }
+    if phase == .Available || phase == .Ready {
+        let n = 0u64
+        while n < bytes.len() && bytes[n] != 0 { n += 1 }
+        bytes.truncate(n)
+        s.updates.version = std.Vec.into_str(move bytes) ?? ""
+        s.updates.total = Platform.update_total()
+        show_update(mut s.updates)
+        if s.foreground { sound(s, if phase == .Ready { CUE_SUCCESS } else { CUE_NOTIFY }) }
+    } else if s.updates.auto {
+        // Startup checks stay quiet when offline, private or up to date.
+        s.updates.visible = false
+    } else if s.updates.visible && s.foreground && update_problem(phase) {
+        sound(s, CUE_ERROR)
+    }
+    true
+}

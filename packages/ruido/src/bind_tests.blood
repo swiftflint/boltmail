@@ -1,0 +1,68 @@
+namespace ruido
+
+test "native controls infer triggers and typing shape without inspecting text" {
+    let themes = Registry.new()
+    let text = Binding { control: .Text, pitch: 2.0, cue: "missing" }
+    assert text.trigger() == .Key && Binding { control: .Choice }.trigger() == .Change
+    let enter = sound_for(themes, text, Event { action: .KeyDown, key: .Enter })
+    assert enter.cue == "type" && enter.options.pitch == 1.0 && enter.options.emphasis == .Strong
+    assert !matches(.Key, Event { action: .KeyDown, key: .Backspace, at_start: true })
+    assert matches(.Key, Event { action: .KeyDown, key: .Delete, repeat: true })
+    assert !matches(.Key, Event { action: .KeyDown, key: .Printable, shortcut: true })
+    assert !matches(.Key, Event { action: .KeyDown, key: .Printable, composing: true })
+    assert !matches(.Key, Event { action: .KeyDown, key: .Printable, repeat: true })
+    assert !matches(.Hover, Event { action: .Hover, mouse: false })
+    assert !matches(.Hover, Event { action: .Hover, from_inside: true })
+    assert matches(.Focus, Event { action: .Focus })
+}
+
+test "only the nearest bound control plays and disabled or password paths are silent" {
+    let b = bind()
+    let e = Engine.new()
+    b.attach(1, Binding { control: .Container, theme: "wood", emphasis: .Some(.Strong) })
+    b.attach(2, Binding { cue: "open" })
+    b.attach(3, Binding { control: .Password, on: .Click })
+    let path: Vec<u64> = [3, 2, 1]
+    let _ = b.dispatch(mut e, path, Event { action: .Click })
+    assert e.idle()
+    b.attach(3, Binding { cue: "success" })
+    let _ = b.dispatch(mut e, path, Event { action: .Click, stopped: true })
+    assert e.idle()
+    let h = b.dispatch(mut e, path, Event { action: .Click })
+    assert e.playing(h) && e.mixer.voices.len() == 1 && e.mixer.voices[0].key == "success"
+    assert (e.mixer.voices[0].gain - 1.02 * 1.12).abs() < 0.000001
+    b.attach(1, Binding { disabled: true })
+    assert resolve_binding(b, path).is_none()
+}
+
+test "press snapshots survive detach and release only for their own pointer or key" {
+    let b = bind()
+    let e = Engine.new()
+    b.attach(1, Binding { release: .Some("close") })
+    let _ = b.dispatch(mut e, [1], Event { action: .Down, pointer: 7 })
+    b.detach(1, mut e)
+    let _ = b.dispatch(mut e, [], Event { action: .Up, pointer: 3 })
+    assert b.pressed.len() == 1
+    let up = b.dispatch(mut e, [], Event { action: .Up, pointer: 7 })
+    assert e.playing(up) && e.mixer.voices[1].key == "close" && b.pressed.is_empty()
+    b.attach(1, Binding { release: .Some("") })
+    let _ = b.dispatch(mut e, [1], Event { action: .KeyDown, key: .Enter })
+    assert b.pressed.get_view(.Enter) is .Some(.Release(sound)) && sound.options.pitch == 3.0
+    let _ = b.dispatch(mut e, [], Event { action: .KeyUp, key: .Other })
+    assert b.pressed.len() == 1
+    b.clear(mut e)
+    assert b.pressed.is_empty()
+}
+
+test "hold bindings release on cancellation and teardown" {
+    let b = bind()
+    let e = Engine.new()
+    b.attach(2, Binding { on: .Hold })
+    let _ = b.dispatch(mut e, [2], Event { action: .Down })
+    assert !e.mixer.voices[0].end.is_finite()
+    let _ = b.dispatch(mut e, [], Event { action: .Cancel })
+    assert e.mixer.voices[0].end.is_finite()
+    let _ = b.dispatch(mut e, [2], Event { action: .Down })
+    b.detach(2, mut e)
+    assert e.mixer.voices[0].end.is_finite() && b.pressed.is_empty()
+}

@@ -1,0 +1,79 @@
+namespace boltmail
+
+// IDLE and the first sync take turns owning the same read-only connection.
+// A notice can request a delta but cannot supply an ID, cursor or alert text.
+priv struct InboxListener {
+    active: bool = false, live: bool = false, pending: bool = false,
+    retry: i64 = 0, failures: u64 = 0, connected: i64 = 0
+}
+
+priv fn listen_allowed(s: App) -> bool {
+    !s.sample && s.welcome != .Syncing && s.prefs.mail_alerts && (s.sync.imap && !external_client(s.sync.client) || imap_client(s.sync.client)) &&
+        s.sync.verified && !s.sync.paused && !s.sync.validating && !push_ready(s) &&
+        !s.sync.token.is_empty() && !s.store.history.is_empty() && s.seed.bulk.phase == .Idle
+}
+
+priv fn listener_deadline(s: App, wake: i64) -> i64 {
+    if !listen_allowed(s) { return wake }
+    if s.sync.listener.pending && can_nudge(s) { return std.num.min(wake, s.sync.clock.blocked_until) }
+    if !s.sync.stream.active && s.sync.stream.owner.is_empty() && s.sync.expires > s.seconds + 20 {
+        return std.num.min(wake, std.num.max(s.sync.listener.retry, s.sync.clock.blocked_until))
+    }
+    wake
+}
+
+priv fn retry_listener(mut s: App, status: i32) {
+    let a = s.sync.listener
+    let stable = a.live && s.seconds - a.connected >= 60
+    let n = if stable { 1u64 } else { std.num.min(a.failures + 1, 5u64) }
+    let delays = [10i64, 30i64, 60i64, 120i64, 300i64]
+    let wait = if status == 200 { 0i64 } else if status == 400 || status == 403 { 900i64 } else { delays[n - 1] }
+    s.sync.listener = InboxListener { failures: if status == 200 { 0 } else { n },
+        retry: s.seconds + wait, pending: a.pending || a.live && status != 200 }
+    if a.live { next_history(mut s) }
+}
+
+priv fn listener_history(mut s: App) {
+    if s.sync.listener.pending && can_nudge(s) && s.seconds >= s.sync.clock.blocked_until {
+        s.sync.listener.pending = false
+        request_history(mut s, "")
+    }
+}
+
+priv fn listener_step(mut s: App) -> bool needs { Network, Platform } {
+    let live = s.sync.listener.live
+    if !listen_allowed(s) {
+        // Leave the worker marked active until bulk_step drains its result.
+        if s.sync.listener.active { Network.imap_cancel() }
+        s.sync.listener = InboxListener {}
+        if live && !s.sync.paused && !s.sync.validating && s.sync.verified { next_history(mut s) }
+        return live && s.popup == .Account
+    }
+    if s.sync.listener.active {
+        let status = Network.imap_status()
+        if Network.imap_hint() == 1 {
+            s.sync.listener.pending = true
+            if !live {
+                s.sync.listener.live = true
+                s.sync.listener.connected = s.seconds
+                next_history(mut s)
+            }
+        }
+        if status != 0 {
+            let empty: Vec<u8> = []
+            let _ = Network.imap_collect(mut empty)
+            s.sync.stream.active = false
+            retry_listener(mut s, status)
+        }
+    }
+    listener_history(mut s)
+    if !s.sync.stream.active && s.sync.stream.owner.is_empty() && s.sync.expires > s.seconds + 20 &&
+        s.sync.listener.retry <= s.seconds && s.sync.clock.blocked_until <= s.seconds {
+        let key = random_key() ?? ""
+        if !key.is_empty() && open_imap(s, "IDLE", key) {
+            s.sync.stream.active = true
+            s.sync.listener.active = true
+        } else { retry_listener(mut s, -1) }
+    }
+    live != s.sync.listener.live && s.popup == .Account
+}

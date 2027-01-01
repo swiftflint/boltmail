@@ -1,0 +1,255 @@
+namespace boltmail
+
+// Share one extra HTTPS lane across inactive indexes. The normal standby
+// worker owns token rotation, incoming mail, alerts and scheduled sends.
+priv fn index_candidate(s: App, start: u64) -> Option<u64> {
+    let count = s.accounts.book.items.len()
+    if s.sample || count < 2 || s.accounts.background.boxes.len() != count || s.accounts.target.is_some() { return .None }
+    for n in 0..count {
+        let i = (start + n) % count
+        if i == s.accounts.book.current || !s.accounts.book.items[i].cache_mail { continue }
+        let box = s.accounts.background.boxes[i]
+        if box.verified && !box.writing && !box.reconnect && box.index_after <= s.seconds &&
+            box.retry_at <= account_time(s) && box.expires > s.seconds + 30 && !box.token.is_empty() { return .Some(i) }
+    }
+    .None
+}
+
+priv fn open_standby_index(s: App, i: u64, lane: i32) -> Option<PendingMailbox> needs { Platform } {
+    let item = s.accounts.book.items[i]
+    let manifest = std.json.decode<MailBook>(read_slot(MAIL_BOOK)) ?? return .None
+    if manifest.account != item.login.account ||
+        !manifest.subject.is_empty() && !item.subject.is_empty() && manifest.subject != item.subject { return .None }
+    let prefs = std.json.decode<Preferences>(read_slot(SETTINGS)) ?? return .None
+    if !prefs.keep_cache { return .None }
+    let owner = App { sample: false, bound: item.login.account.clone(), seconds: s.seconds, now: s.now, offset: s.offset, prefs }
+    owner.store.account = owner.bound.clone()
+    owner.sync = Sync { lane, detached: true, verified: true, client: item.login.client.clone(),
+        calendar_limit: s.accounts.background.boxes[i].calendar_limit, email: owner.bound.clone(),
+        imap: !external_client(item.login.client) && (item.login.imap || item.login.can_imap),
+        subject: item.subject.clone(), storage: item.login.storage.clone(), bucket: item.login.bucket.clone() }
+    owner.zone = s.zone.clone()
+    if s.accounts.background.boxes[i].calendar.is_none() {
+        let cache = read_slot(CACHE)
+        let saved = std.json.Cursor.new(cache)
+        if field(saved, "account") == owner.bound {
+            owner.store.calendars = sub(saved, "calendars").decode<Vec<Calendar>>() ?? []
+            if !owner.store.calendars.is_empty() { owner.sync.archive.next = s.seconds }
+        }
+    }
+    if manifest.complete && manifest.offline == 0 {
+        if s.accounts.background.boxes[i].calendar.is_none() && owner.store.calendars.is_empty() &&
+            imap_client(owner.sync.client) && owner.sync.client.caldav.is_empty() { return .None }
+        owner.library.book = move manifest
+        return .Some(PendingMailbox { state: move owner, directory: item.directory.clone() })
+    }
+    restore_intelligence(mut owner)
+    if !restore_library(mut owner) { return .None }
+    if !owner.library.book.complete {
+        owner.seed = InitialSync { background: true, tick: Platform.millis(), sample_at: owner.library.book.index_ms }
+        // Draft discovery resumes the same bulk or API pass as the active
+        // account, using the last committed range and message IDs.
+        import_list(mut owner, true, "")
+    }
+    .Some(PendingMailbox { state: move owner, directory: item.directory.clone() })
+}
+
+priv fn index_reply(mut owner: App, job: Job, reply: Reply) -> i64 needs { Platform } {
+    let code = gmail_status(reply.status, reply.data)
+    if job.task == .Calendars || archive_job(job) {
+        if code == 200 {
+            let root = std.json.Cursor.new(reply.data)
+            if job.task == .Calendars { ingest_calendars(mut owner, root) }
+            else { receive_archive(mut owner, job, root) }
+        } else if code == 429 {
+            // Keep the exact page token and any staged events. Advancing the
+            // quarter here can leave this calendar empty until the next sweep.
+            owner.sync.calendar_limit = owner.seconds + throttle_delay(job, reply.retry_after)
+            let retry = job.clone()
+            retry.throttles += 1
+            owner.sync.background.push(move retry)
+        } else if job.task == .Calendars {
+            owner.sync.archive.failures += 1
+            owner.sync.archive.next = 0
+        } else { skip_archive_job(mut owner, job) }
+        return 0
+    }
+    let cooldown = 0i64
+    if code == 429 {
+        cooldown = std.num.clamp(reply.retry_after, 15, 86400)
+        delay_import(mut owner, cooldown)
+    }
+    if seed_job(job) {
+        if code == 200 { import_response(mut owner, job, reply.data) }
+        else { import_failure(mut owner, job, code) }
+    } else if offline_job(job) {
+        if code == 200 { store_offline(mut owner, job, reply.data) }
+        else { offline_failure(mut owner, job, code) }
+    }
+    cooldown
+}
+
+priv fn advance_standby_index(mut s: App, mut p: PendingMailbox, i: u64, rotate: bool) -> bool needs { Platform, Network } {
+    let keep = advance_index_owner(mut s, mut p.state, mut p.retry_at, i, rotate)
+    s.accounts.background.boxes[i].calendar_limit = p.state.sync.calendar_limit
+    keep
+}
+
+priv fn advance_index_owner(mut s: App, mut owner: App, mut retry_at: i64, i: u64, rotate: bool) -> bool needs { Platform, Network } {
+    owner.seconds = s.seconds
+    owner.now = s.now
+    owner.offset = s.offset
+    let _ = advance_index_time(mut owner, Platform.millis())
+    if Network.status() != 0 && std.mem.replace(mut owner.sync.active, .None) is .Some(job) {
+        let reply = collect_reply() ?? return false
+        if reply.status == 401 {
+            if archive_job(job) { owner.sync.background.push(move job) }
+            s.accounts.background.boxes[i].token = ""
+            s.accounts.background.boxes[i].verified = false
+            s.accounts.background.boxes[i].poll_at = account_time(s)
+            s.accounts.background.wake = 0
+            return false
+        }
+        let cooldown = index_reply(mut owner, job, reply)
+        if cooldown > 0 {
+            let due = account_time(s) + cooldown * 1000
+            s.accounts.background.boxes[i].retry_at = std.num.max(s.accounts.background.boxes[i].retry_at, due)
+            s.accounts.background.wake = 0
+        }
+    }
+    if owner.library.broken || !owner.seed.issue.is_empty() {
+        s.accounts.background.boxes[i].index_after = s.seconds + 120
+        return false
+    }
+    if owner.zone != s.zone {
+        owner.zone = s.zone.clone()
+        reset_archive(mut owner, s.seconds)
+    }
+    if owner.sync.active.is_none() && !importing(owner) && !offline_enabled(owner) && owner.sync.background.is_empty() &&
+        (owner.sync.archive.next == 0 || owner.sync.archive.cursor >= CALENDAR_COUNT && owner.sync.archive.next > s.seconds) {
+        if !owner.library.entries.is_empty() && !commit_library(mut owner.library) { s.accounts.background.boxes[i].index_after = s.seconds + 120 }
+        else {
+            let retry = if owner.sync.archive.failures > 0 { 600i64 } else { 86400i64 }
+            let next = owner.sync.archive.next
+            s.accounts.background.boxes[i].index_after = if next > s.seconds { next } else { s.seconds + retry }
+        }
+        return false
+    }
+    let token = s.accounts.background.boxes[i].token.clone()
+    let ready_box = s.accounts.background.boxes[i].verified && !token.is_empty() &&
+        s.accounts.background.boxes[i].expires > s.seconds + 30 && s.accounts.background.boxes[i].retry_at <= account_time(s)
+    if rotate && owner.sync.active.is_none() || !ready_box { return false }
+    owner.sync.token = move token
+    begin_index_turn(mut owner.index_budget)
+    // The IMAP range and a calendar HTTP page may finish in either order.
+    // Pump each independently, including while its sibling is still busy.
+    let _ = bulk_step(mut owner)
+    if owner.sync.active.is_some() { return true }
+    wake_import(mut owner)
+    let _ = calendar_cache_step(mut owner)
+
+    let wake = 0i64
+    let job: Option<Job> = if ready_request(owner, owner.sync.background, mut wake) is .Some(at) {
+        .Some(owner.sync.background.remove(at) ?? return false)
+    } else { offline_request(mut owner) }
+    if job is .Some(next) {
+        if !seed_job(next) && !offline_job(next) && !archive_job(next) && next.task != .Calendars { return false }
+        let due = if archive_job(next) || next.task == .Calendars { owner.sync.calendar_limit } else { import_due(owner, next) }
+        if due > s.seconds {
+            if seed_job(next) { owner.seed.held = .Some(move next); owner.seed.wake = due }
+            else { owner.sync.background.push(move next) }
+            retry_at = if !owner.sync.background.is_empty() && wake == 0 { s.seconds } else { due }
+        } else if send_request(owner, next) {
+            spend_mail(mut owner, next)
+            owner.sync.active = .Some(move next)
+        } else {
+            s.accounts.background.boxes[i].index_after = s.seconds + 30
+            return false
+        }
+    } else {
+        let mail = std.num.max(owner.seed.wake, owner.sync.offline_at)
+        retry_at = if mail > s.seconds { mail } else if wake > s.seconds { wake } else { s.seconds + 1 }
+    }
+    if wake > 0 { retry_at = std.num.min(retry_at, wake) }
+    if owner.sync.archive.cursor < CALENDAR_COUNT && owner.sync.archive.next > 0 { retry_at = std.num.min(retry_at, owner.sync.archive.next) }
+    true
+}
+
+// Never reuse a cancelled worker until its last reply has been joined.
+// A completed FETCH can still own the socket between two range requests.
+priv fn drain_index_stream(mut retired: BulkWorker) -> bool needs { Network } {
+    if retired.active {
+        if Network.imap_status() == 0 { return false }
+        let empty: Vec<u8> = []
+        let _ = Network.imap_collect(mut empty)
+        retired.active = false
+    }
+    if !retired.owner.is_empty() {
+        let session = std.mem.replace(mut retired.owner, "")
+        retired.active = Network.submit(11, "DISCONNECT", IMAP_HOST, "", "", session) == 1
+    }
+    !retired.active
+}
+
+priv fn standby_index_step(mut s: App, mut work: AccountWrites) -> bool needs { Platform, Network } {
+    Network.imap_background(1)
+    defer { Network.imap_background(0) }
+    if !drain_index_stream(mut work.retired_stream) { return false }
+    if work.index.is_none() {
+        let i = index_candidate(s, work.next_index) ?? return false
+        work.next_index = i + 1
+        let lane = switch_lane(work, s.sync.lane, true, .None)
+        if Network.mail_lane(lane) != 1 {
+            s.accounts.background.boxes[i].index_after = s.seconds + 30
+            return false
+        }
+        let _ = Network.mail_lane(s.sync.lane)
+        if select_profile(s.accounts.book.items[i]) { work.index = open_standby_index(s, i, lane) }
+        if !resume_profile(s.accounts.book.items[s.accounts.book.current]) { locked_account(mut s); return true }
+        let opened = std.mem.replace(mut work.index, .None) ?? {
+            s.accounts.background.boxes[i].index_after = s.seconds + 300
+            return false
+        }
+        let saved = std.mem.replace(mut s.accounts.background.boxes[i].calendar, .None)
+        resume_calendar(mut opened.state, move saved)
+        if opened.state.store.calendars.is_empty() && (!imap_client(opened.state.sync.client) || !opened.state.sync.client.caldav.is_empty()) {
+            request_calendars(mut opened.state)
+        }
+        work.index = .Some(move opened)
+        work.rotate = s.seconds + 10
+    }
+    let p = std.mem.replace(mut work.index, .None) ?? return false
+    let lane = p.state.sync.lane
+    let busy = p.state.sync.active.is_some()
+    let index = other_account(s.accounts.book, p.state.bound)
+    let keep = false
+    let locked = false
+    if !s.sample && index is .Some(i) && i < s.accounts.background.boxes.len() && owns_writes(p, s.accounts.book.items[i]) &&
+        !s.accounts.background.boxes[i].writing {
+        if Network.mail_lane(lane) != 1 { work.index = .Some(move p); return false }
+        let rotate = s.seconds >= work.rotate && index_candidate(s, work.next_index) is .Some(other) && other != i
+        let http_ready = if busy { Network.status() != 0 } else { rotate || p.retry_at <= s.seconds }
+        let resume = p.state.index_budget.resume
+        let bulk_ready = (resume == 0 || resume <= Platform.millis()) &&
+            (p.state.seed.bulk.window.left > 0 || p.state.sync.stream.active && Network.imap_status() != 0)
+        // On return, park the in-flight page before opening its owner.
+        if s.accounts.target != .Some(i) && !http_ready && !bulk_ready { keep = true }
+        else if s.accounts.target != .Some(i) {
+            if select_profile(s.accounts.book.items[i]) {
+                keep = advance_standby_index(mut s, mut p, i, rotate)
+            } else { s.accounts.background.boxes[i].index_after = s.seconds + 60 }
+            locked = !resume_profile(s.accounts.book.items[s.accounts.book.current])
+        }
+        if !keep { s.accounts.background.boxes[i].calendar = park_calendar(mut p.state) }
+    }
+    if keep { work.index = .Some(move p) }
+    else {
+        if p.state.sync.active.is_some() { drain_lane(mut work, lane) }
+        work.retired_stream = std.mem.replace(mut p.state.sync.stream, BulkWorker {})
+        if work.retired_stream.active { Network.imap_cancel() }
+        let _ = drain_index_stream(mut work.retired_stream)
+    }
+    let _ = Network.mail_lane(s.sync.lane)
+    if locked { locked_account(mut s); return true }
+    false
+}

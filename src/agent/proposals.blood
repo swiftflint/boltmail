@@ -1,0 +1,279 @@
+namespace boltmail
+
+// Nothing here is an outbox job. Proposals expire in memory and carry only
+// the specific fields which can appear in the human review surface.
+@derive(Eq)
+priv struct ReplyTarget {
+    from: str, to: str, subject: str, thread: str, mid: str, references: str
+}
+
+priv struct Proposal {
+    number: u64 = 0, origin: str = "", expires: i64 = 0, kind: str, message: str = "", subject: str = "",
+    value: str = "", caption: str = "", previous: str = "",
+    reply: Option<ReplyTarget> = .None, target: str = "", body: str = "", start: i64 = 0, end: i64 = 0, before: Flags = Flags {}
+}
+
+priv struct AgentState {
+    listening: bool = false, pending: Vec<Proposal> = [], counter: u64 = 0,
+    setup: Option<ClientSetup> = .None, origin: str = "", feedback: str = "", missing: bool = false, target: Engine = .Rules,
+    deliveries: Vec<AgentDelivery> = [], events: Vec<EventHandle> = [], serial: u64 = 0,
+    search: Option<AgentScan> = .None, selected: u64 = 0, history: Vec<AgentLog> = []
+}
+
+priv struct AgentLog { name: str, when: i64 }
+
+priv fn record_access(mut s: App, name: str) {
+    if s.agents.history.len() >= 24 { let _ = s.agents.history.remove(0) ?? return }
+    s.agents.history.push(AgentLog { name: name.clone(), when: s.now })
+}
+
+priv fn cleanup_folder(kind: str) -> Option<Folder> {
+    match kind {
+        "propose_empty_trash" => .Some(.Trash), "propose_empty_spam" => .Some(.Spam),
+        "propose_clear_drafts" | "propose_delete_draft" => .Some(.Drafts), _ => .None
+    }
+}
+
+priv fn proposal_label(kind: str) -> str {
+    match kind {
+        "propose_empty_trash" => "Empty Trash", "propose_empty_spam" => "Empty Spam",
+        "propose_clear_drafts" => "Clear saved drafts", "propose_delete_draft" => "Delete saved draft",
+        "move_folder" => "Move to folder",
+        "send" => "Review before sending", "forward" => "Forward message", "draft" => "Compose a draft", "reply" => "Reply in conversation", "event" => "Create event", "reschedule" => "Reschedule event", "rsvp" => "Respond to invite", "archive" => "Archive message",
+        "mark_read" => "Mark as read", "mark_unread" => "Mark as unread", "star" => "Add star",
+        "unstar" => "Remove star", "important" => "Mark important", "unimportant" => "Remove importance",
+        "inbox" => "Move to Inbox", "move_to_trash" => "Move to Trash", "mark_spam" => "Mark as spam",
+        "category" => "Category", "tag" => "Add label", "untag" => "Remove label", "snooze" => "Snooze", _ => ""
+    }
+}
+
+priv fn proposed_change(kind: str) -> Option<Change> {
+    match kind {
+        "archive" => .Some(.Archive), "mark_read" => .Some(.Read),
+        "mark_unread" => .Some(.Unread), "star" => .Some(.Star), "unstar" => .Some(.Unstar),
+        "important" => .Some(.Flag), "unimportant" => .Some(.Unflag), "inbox" => .Some(.Inbox),
+        "move_to_trash" => .Some(.Trash), "mark_spam" => .Some(.Spam), _ => .None
+    }
+}
+
+// Every MCP write reaches this boundary after its tool-specific validation.
+// A saved proposal is never executed just because the setting changed.
+priv fn submit_agent_action(mut s: App, move item: Proposal) -> ToolReply needs { Platform } {
+    if !s.prefs.mcp { return tool_error("Local agent access is off.") }
+    let sending = agent_sends(item.kind)
+    if sending {
+        if prepare_delivery(s, mut item) is .Some(answer) { return move answer }
+    }
+    if !s.prefs.agent_auto_approve {
+        let request = if sending { item.value.clone() } else { "" }
+        let answer = store_proposal(mut s, move item)
+        if answer.failed || !sending { return move answer }
+        return agent_delivery(s, request)
+    }
+    if !agent_can_write(s) { return tool_error("The mailbox is changing or offline.") }
+    if sending { return queue_agent_delivery(mut s, item) }
+    let before = s.sync.pending.len()
+    let issue = if cleanup_folder(item.kind) is .Some(folder) {
+        begin_cleanup(mut s, folder, item.message, true)
+    } else if item.kind == "draft" { save_agent_draft(mut s, move item) }
+    else if item.kind is "event" | "reschedule" | "rsvp" { apply_appointment(mut s, item) }
+    else { apply_agent_change(mut s, item) }
+    if !issue.is_empty() { return tool_error(issue) }
+    if s.sync.pending.len() > before { return tool_ok(r#"{"status":"queued"}"#) }
+    tool_ok(r#"{"status":"applied"}"#)
+}
+
+priv fn agent_can_write(s: App) -> bool {
+    !s.accounts.adding.active && s.accounts.target.is_none() && !s.sync.validating && s.sync.login.is_none() &&
+        (s.sample && s.demo_only || can_process(s) && s.bound.eq_ignore_ascii_case(s.store.account))
+}
+
+priv fn store_proposal(mut s: App, move item: Proposal) -> ToolReply {
+    if s.agents.pending.len() >= 16 { return tool_error("Review outstanding requests in Boltmail first.") }
+    for p in s.agents.pending {
+        if p.origin == s.agents.origin && p.kind == item.kind && p.message == item.message && p.target == item.target && p.subject == item.subject &&
+            p.value == item.value && p.caption == item.caption && p.previous == item.previous &&
+            p.before == item.before && p.body == item.body && p.reply == item.reply && p.start == item.start && p.end == item.end {
+            return tool_ok("{\"status\":\"pending\",\"proposal\":${p.number}}")
+        }
+    }
+    s.agents.counter += 1
+    item.origin = s.agents.origin.clone()
+    item.number = s.agents.counter
+    item.expires = s.seconds + 1800
+    s.agents.pending.push(move item)
+    if s.page == .Review && s.review_tab == .Agents { prepare_review(mut s) }
+    if s.toast.is_empty() || s.toast_end <= s.seconds { notice(mut s, "New agent request · Review in Agents") }
+    tool_ok("{\"status\":\"pending\",\"proposal\":${s.agents.counter},\"expiresInMinutes\":30}")
+}
+
+priv fn proposal_index(items: Vec<Proposal>, number: u64) -> Option<u64> {
+    for i in 0..items.len() { if items[i].number == number { return .Some(i) } }
+    .None
+}
+
+priv fn expire_proposals(mut s: App) {
+    if s.agents.pending.is_empty() || s.agents.pending[0].expires > s.seconds { return }
+    let now = s.seconds
+    while !s.agents.pending.is_empty() && s.agents.pending[0].expires <= now {
+        let p = s.agents.pending.remove(0) ?? return
+        delivery_outcome(mut s.agents, p, "expired")
+    }
+    if s.popup == .ApproveMail && proposal_index(s.agents.pending, s.agents.selected).is_none() {
+        dismiss(mut s)
+        notice(mut s, "This agent request expired")
+    }
+    if s.page == .Review { prepare_review(mut s) }
+}
+
+priv fn decide_request(mut s: App, number: u64, approved: bool, confirmed: bool) needs { Platform } {
+    if !s.prefs.mcp || s.page != .Review || s.review_tab != .Agents { return }
+    let i = proposal_index(s.agents.pending, number) ?? return
+    if confirmed && (s.popup != .ApproveMail || s.agents.selected != number) { return }
+    let kind = s.agents.pending[i].kind
+    let editor = agent_sends(kind) || (kind is "event" | "reschedule" | "draft")
+    if approved && !confirmed && !editor && cleanup_folder(kind).is_none() {
+        s.agents.selected = number
+        s.popup = .ApproveMail
+        return
+    }
+    let proposal = s.agents.pending.remove(i) ?? return
+    dismiss(mut s)
+    prepare_review(mut s)
+    if !approved { delivery_outcome(mut s.agents, proposal, "declined"); record_access(mut s, "Request declined"); return }
+    if proposal.expires <= s.seconds { delivery_outcome(mut s.agents, proposal, "expired"); notice(mut s, "Request expired"); return }
+    if cleanup_folder(proposal.kind) is .Some(folder) {
+        if proposal.target != s.store.account || folder == .Drafts && !s.prefs.share_folders {
+            notice(mut s, "Account or draft access changed. Ask again.")
+            return
+        }
+        if proposal.kind == "propose_delete_draft" {
+            let row = find_mail(s.store.mail, proposal.message) ?? return notice(mut s, "Draft unavailable.")
+            if proposal.message.is_empty() || !agent_visible(s, row) || !s.store.mail[row].flags.draft ||
+                s.store.mail[row].subject != proposal.subject { return notice(mut s, "This draft changed. Ask again.") }
+        }
+        start_cleanup(mut s, folder, proposal.message)
+    }
+    else if agent_sends(proposal.kind) || proposal.kind == "draft" {
+        review_agent_mail(mut s, proposal)
+    } else if proposal.kind == "event" || proposal.kind == "reschedule" || confirmed && proposal.kind == "rsvp" {
+        review_appointment(mut s, proposal)
+    } else if confirmed {
+        let issue = apply_agent_change(mut s, proposal)
+        if !issue.is_empty() { notice(mut s, issue) }
+        else { record_access(mut s, "Message change approved") }
+    }
+}
+
+// A folder listing has not issued a delete yet. Abandon it if its
+// authorization goes away before the second membership check finishes.
+priv fn cancel_agent_cleanup(mut s: App) {
+    if s.cleanup.direct && (s.cleanup.step is .Listing | .Checking) { clear_cleanup(mut s) }
+}
+
+priv fn agent_action(mut s: App, action: Action) needs { Window, Platform, Network } {
+    match action {
+        .Register(client) => register_client(mut s, client),
+        .ClientGuide(client) => client_guide(mut s, client),
+        .ToggleMcp => {
+            if s.prefs.mcp {
+                let _ = Platform.agent_enable(0)
+                cancel_agent_cleanup(mut s)
+                revoke_clients(mut s)
+                s.agents = AgentState {}
+                for tab in mut s.tabs { tab.request = 0 }
+                s.prefs.mcp = false
+                s.prefs.share_text = false
+                s.prefs.share_folders = false
+                s.prefs.agent_key = ""
+                note_change(mut s)
+                save_account(mut s)
+                Window.expire_copy()
+                s.clear_copy = 0
+                notice(mut s, "Agent key revoked")
+            } else { s.popup = .EnableAgent }
+        },
+        .EnableAgent => {
+            dismiss(mut s)
+            if s.prefs.mcp || s.sample && !s.demo_only || !s.sample && !s.sync.verified {
+                if !s.prefs.mcp { notice(mut s, "Connect an account before enabling agents") }
+                return
+            }
+            let key = random_key() ?? return notice(mut s, "Couldn’t create an agent key")
+            if Platform.agent_enable(1) != 1 { notice(mut s, "Couldn’t open the local agent connection"); return }
+            s.agents.listening = true
+            s.prefs.mcp = true
+            s.prefs.agent_key = key
+            s.prefs.share_text = false
+            s.prefs.share_folders = false
+            note_change(mut s)
+        },
+        .ToggleAgentActions => {
+            s.prefs.agent_auto_approve = !s.prefs.agent_auto_approve
+            if !s.prefs.agent_auto_approve { cancel_agent_cleanup(mut s) }
+            if !save_agent_settings(mut s) { notice(mut s, "Agent setting changed for this session only.") }
+        },
+        .CopyAgentKey => {
+            if s.prefs.mcp && !s.prefs.agent_key.is_empty() {
+                if Window.private_copy(s.prefs.agent_key) == 0 { notice(mut s, "Couldn’t copy the key"); return }
+                s.clear_copy = s.seconds + 60
+                notice(mut s, "Key copied · Clipboard clears in one minute")
+            }
+        },
+        .ShareFolders => {
+            if !s.prefs.mcp { return }
+            if s.prefs.share_folders {
+                s.prefs.share_folders = false
+                if s.cleanup.folder == .Drafts { cancel_agent_cleanup(mut s) }
+                note_change(mut s)
+                save_account(mut s)
+            } else { s.popup = .AllowFolders }
+        },
+        .AllowFolders => {
+            dismiss(mut s)
+            if s.prefs.mcp { s.prefs.share_folders = true; note_change(mut s) }
+        },
+        .ShareText => {
+            if !s.prefs.mcp { return }
+            if s.prefs.share_text {
+                s.prefs.share_text = false
+                note_change(mut s)
+                save_account(mut s)
+            } else { s.popup = .AllowText }
+        },
+        .AllowText => {
+            dismiss(mut s)
+            if s.prefs.mcp { s.prefs.share_text = true; note_change(mut s) }
+        },
+        .Approve(n) => {
+            if proposal_index(s.agents.pending, n) is .Some(i) {
+                let id = s.agents.pending[i].message.clone()
+                if !id.is_empty() { let _ = prepare_agent_target(mut s, id) }
+            }
+            decide_request(mut s, n, true, false)
+        },
+        .Reject(n) => decide_request(mut s, n, false, false),
+        .AcceptProposal => { let n = s.agents.selected; decide_request(mut s, n, true, true) },
+        _ => {}
+    }
+}
+
+// The client supplies only the original local ID and plain text. Reconstruct
+// routing from Gmail metadata on the desktop, then check it again on review.
+priv fn reply_target(m: Mail) -> Option<ReplyTarget> {
+    if !valid_id(m.thread) || !valid_mid(m.message_id) || !email_address(m.address) { return .None }
+    if !m.reply_to.is_empty() && (!email_address(m.reply_to) || sender_domain(m.address) != sender_domain(m.reply_to)) {
+        return .None
+    }
+    let draft = reply_draft(m, false)
+    .Some(ReplyTarget { from: m.address.clone(), to: draft.to, subject: m.subject.clone(),
+        thread: draft.thread, mid: draft.in_reply_to, references: draft.references })
+}
+
+priv fn propose_reply(mut s: App, index: u64, args: std.json.Cursor) -> ToolReply needs { Platform } {
+    let m = s.store.mail[index]
+    let route = reply_target(m) ?? return tool_error("Cannot verify the reply address or conversation for this message.")
+    let p = Proposal { kind: "reply", message: m.id.clone(), target: route.to.clone(),
+        subject: route.subject.clone(), body: field(args, "body"), value: field(args, "request_id"), reply: .Some(move route) }
+    submit_agent_action(mut s, move p)
+}

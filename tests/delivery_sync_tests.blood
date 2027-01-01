@@ -1,0 +1,105 @@
+namespace boltmail
+
+test "delivery searches advance independently past 35 results, skip inspected IDs and stop repeated cursors" {
+    let s = App { sample: false }
+    s.pager.current.index = 3
+    ingest_parcel(mut s, flipkart_notice())
+    s.sync.checked_receipts.push("promo")
+    supplemental_mail(mut s, true)
+    let first = s.sync.background.remove(0)?
+    assert first.folder == .Deliveries && first.request.url.contains("AWB%20No")
+    let body = "{\"messages\":["
+    for i in 0..MAIL_PAGE_SIZE {
+        if i > 0 { body.push(",") }
+        body.push("{\"id\":\"note$i\"}")
+    }
+    body.push("],\"nextPageToken\":\"page+/=\"}")
+    ingest_listing(mut s, first, std.json.Cursor.new(body))
+    assert s.sync.background.len() == MAIL_PAGE_SIZE + 1
+    let more = s.sync.background.pop()?
+    assert more.task == .Folder && more.background && more.request.url.contains("pageToken=page%2B%2F%3D")
+    let second = r#"{"nextPageToken":"page+/=","messages":[{"id":"flip-shipped"},{"id":"promo"},{"id":"note0"},{"id":"missing-receipt"},{"id":"missing-receipt"}]}"#
+    ingest_listing(mut s, more, std.json.Cursor.new(second))
+    assert s.sync.background.len() == MAIL_PAGE_SIZE + 1 && s.sync.pending.is_empty()
+    let last = s.sync.background.pop()?
+    assert last.id == "missing-receipt" && last.task == .Message && last.background
+    assert s.pager.current.index == 3 && !s.pager.load.busy && !s.store.mail[0].opened
+    provide { Platform } { settings_action(mut s, .AutoOrders) }
+    assert !s.prefs.auto_orders && s.sync.background.is_empty()
+}
+
+test "receipt discovery is bounded, avoids removed and junk mail and can find dates outside a preview" {
+    let s = App { sample: false }
+    for id in ["removed", "spam", "trash", "outgoing", "draft"] {
+        let header = parcel_mail(id, "shop.example", "2026-12-27", "Update", "")
+        header.flags = Flags { spam: id == "spam", trash: id == "trash", sent: id == "outgoing", draft: id == "draft" }
+        insert_ref(mut s.library, make_ref(header, .Personal))
+    }
+    forget_ref(mut s.library, "removed")
+    let job = Job { task: .Folder, folder: .Deliveries, id: "orders", background: true, request: Request { url: "" } }
+    delivery_hits(mut s, job, ["spam", "removed", "trash", "draft", "outgoing"], "")
+    assert s.sync.background.is_empty()
+    job.page = DELIVERY_SOURCES - 1
+    delivery_hits(mut s, job, ["first", "second"], "next")
+    assert s.sync.background.len() == 1 && s.sync.background[0].id == "first"
+    let m = parcel_mail("first", "shipping.example", "2026-12-27", "Update", "")
+    for _ in 0..72 { m.body.push("Here are a few details about today's update. ") }
+    m.body.push("\nOrder ID: AA9384622\nDelivery by Dec 30, 2026")
+    assert !delivery_candidate(parcel_mail("first", "shipping.example", "2026-12-27", "Update", ""))
+    let order = extract_order(m, [], 0) ?? return assert_failed()
+    assert order.number == "AA9384622" && order.start == (date_key("2026-12-30") ?? 0) * DAY
+}
+
+priv fn body_only_shipment() -> str {
+    let details = std.enc.base64_str("Your parcel has been shipped.\nOrder ID: EXAMPLE5408\nDelivery by Dec 30, 2026\nItem: Teal Studio Headphones", .UrlNoPad)
+    let html = std.enc.base64_str("<p>Thanks for shopping with us.</p><a href=\"https://shop.example/track\">View details</a>", .UrlNoPad)
+    let json = r#"{"id":"hidden","internalDate":"1798365600000","labelIds":["INBOX","UNREAD"],"snippet":"Hello there","payload":{"mimeType":"multipart/alternative","headers":[{"name":"From","value":"Shop <updates@shop.example>"},{"name":"Authentication-Results","value":"mx.google.com; dmarc=pass header.from=shop.example"},{"name":"Subject","value":"An update for you"}],"parts":[{"mimeType":"text/plain","body":{"data":"#
+    json.push(quote(details))
+    json.push("}},{\"mimeType\":\"text/html\",\"body\":{\"data\":")
+    json.push(quote(html))
+    json.push("}}]}}")
+    move json
+}
+
+test "a full Gmail arrival with a plain-only date and a generic subject adds a local delivery without opening the mail" {
+    provide { Platform } {
+        let s = App { sample: false, day: date_key("2026-12-30") ?? 0, page: .Calendar, period: .Day }
+        let raw = body_only_shipment()
+        let mail = parse_batch(mut s, multipart_message(raw), ["hidden"], true)
+        assert mail.len() == 1 && !mail[0].loaded && !delivery_candidate(mail[0])
+        assert s.sync.pending.is_empty() && s.sync.background.len() == 1
+        let job = s.sync.background.remove(0)?
+        assert job.task == .Message && job.id == "hidden"
+        s.library.transient = true
+        let block = MailBlock {}
+        assert pack_received(mut s.library, mut block, mail[0], .Personal, raw)
+        assert publish_block(mut s.library, move block)
+        s.library.book.complete = true
+        assert read_local_body(mut s, job)
+        assert s.store.orders.len() == 1 && s.store.orders[0].stage == SHIPPED
+        assert s.store.orders[0].items[0].name == "Teal Studio Headphones"
+        assert s.shown.len() == 1 && s.shown[0].start == s.day * DAY && s.shown[0].all_day
+        let m = s.store.mail[0]
+        assert m.flags.unread && !m.opened && !m.body.contains("EXAMPLE5408")
+        assert m.body.contains("Thanks for shopping") && m.links == ["https://shop.example/track"]
+        assert s.sync.pending.is_empty() && s.sync.background.is_empty()
+        assert s.library.entries[0].delivery && !s.library.entries[0].opened
+    }
+}
+
+test "delivery probes ignore labels, attachments, spam, failed authentication and detection opt-out" {
+    for case in 0..6 {
+        let s = App { sample: false }
+        let json = body_only_shipment()
+        match case {
+            0 => s.prefs.auto_orders = false,
+            1 => json = json.replace("dmarc=pass", "dmarc=fail"),
+            2 => json = json.replace("\"INBOX\"", "\"SPAM\""),
+            3 => json = json.replace("\"text/plain\"", "\"text/plain\",\"filename\":\"receipt.txt\""),
+            4 => json = json.replace("\"INBOX\"", "\"SENT\""),
+            _ => {}
+        }
+        let batch = parse_batch(mut s, multipart_message(json), ["hidden"], case != 5)
+        assert batch.len() == 1 && s.sync.background.is_empty() && s.store.orders.is_empty()
+    }
+}

@@ -1,0 +1,63 @@
+namespace ruido_sdl
+
+priv const AUDIO: u32 = 0x10
+
+// SDL_AudioSpec on Blood's 64-bit little-endian desktop targets. A null
+// callback selects SDL's copy-on-queue API, so no Blood memory escapes.
+@repr(C) @derive(Copy)
+priv struct Spec {
+    freq: i32, format: u16 = 0x8120, channels: u8 = 2, silence: u8 = 0
+    samples: u16 = 256, padding: u16 = 0, size: u32 = 0
+    callback: u64 = 0, userdata: u64 = 0
+}
+
+pub extern service Audio {
+    priv fn init(flags: u32) -> i32 = "SDL_InitSubSystem"
+    priv fn quit(flags: u32) = "SDL_QuitSubSystem"
+    priv fn open(@ptr name: Option<[u8]>, capture: i32, desired: Spec, mut obtained: Spec, changes: i32) -> u32 = "SDL_OpenAudioDevice"
+    priv fn close(id: u32) = "SDL_CloseAudioDevice"
+    priv fn pause(id: u32, paused: i32) = "SDL_PauseAudioDevice"
+    priv fn queued(id: u32) -> u32 = "SDL_GetQueuedAudioSize"
+    priv fn queue(id: u32, @ptr samples: [f32], bytes: u32) -> i32 = "SDL_QueueAudio"
+    priv fn clear(id: u32) = "SDL_ClearQueuedAudio"
+}
+
+@derive(Copy, Eq, Show)
+pub enum Error { InvalidRate, Unavailable, InvalidBuffer, QueueFailed }
+
+pub linear struct Device { priv id: u32 }
+
+/// Open the default stereo output, initially paused. The caller owns its lifetime.
+pub fn Device.open(rate: u32) -> Device needs { Audio } fails { Error } {
+    if rate < 1000 || rate > 192000 { fail .InvalidRate }
+    if Audio.init(AUDIO) != 0 { fail .Unavailable }
+    let desired = Spec { freq: rate.to_i32() }
+    let actual = desired
+    let id = Audio.open(.None, 0, desired, mut actual, 0)
+    if id == 0 {
+        Audio.quit(AUDIO)
+        fail .Unavailable
+    }
+    Device { id }
+}
+
+pub fn Device.queued_frames(device: Device) -> u64 needs { Audio } {
+    Audio.queued(device.id).to_u64() / 8
+}
+
+pub fn Device.queue(device: Device, samples: [f32]) needs { Audio } fails { Error } {
+    if samples.len() % 2 != 0 || samples.len() > 1073741823 { fail .InvalidBuffer }
+    if samples.is_empty() { return }
+    if Audio.queue(device.id, samples, (samples.len() * 4).to_u32()) != 0 { fail .QueueFailed }
+}
+
+pub fn Device.pause(device: Device, paused: bool) needs { Audio } {
+    Audio.pause(device.id, if paused { 1 } else { 0 })
+}
+
+pub fn Device.clear(device: Device) needs { Audio } { Audio.clear(device.id) }
+
+pub fn Device.close(move device: Device) needs { Audio } {
+    match device { Device { id } => Audio.close(id) }
+    Audio.quit(AUDIO)
+}

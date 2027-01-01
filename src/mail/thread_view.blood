@@ -1,0 +1,310 @@
+namespace boltmail
+
+// A single chronological column. Disclosure belongs to a message ID, never
+// its position in a Gmail response or the number of messages before it.
+priv const PART_ROW: i64 = 34
+priv const PART_HEADER: i64 = 58
+priv const PART_GAP: i64 = 10
+priv const PART_FOLD: i64 = 36
+
+priv fn multiple_parts(group: Conversation) -> bool {
+    group.parts.len() > 1 && group.current < group.parts.len()
+}
+
+priv fn discard_inline(mut row: InlineMail) {
+    if !row.ready { return }
+    row.text = ""
+    row.file = ""
+    row.lines = []
+    row.ready = false
+    row.measure = 0
+}
+
+priv fn sync_sections(mut group: Conversation) {
+    if !group.flow.dirty { return }
+    let old = std.mem.replace(mut group.flow.rows, [])
+    let slots: Map<str, u64> = []
+    for i in 0..old.len() { slots.put(old[i].id.clone(), i) }
+    let posted = std.mem.replace(mut group.flow.published, .None)
+    for i in 0..group.parts.len() {
+        let p = group.parts[i]
+        let row = InlineMail { id: p.id.clone(), thread: p.thread.clone(),
+            open: group.expanded || i == group.current || i + 1 == group.parts.len() || p.unread }
+        if (try slots.get_str(p.id)) is .Ok(at) && old[at].thread == p.thread {
+            row = std.mem.replace(mut old[at], move row)
+        }
+        if posted is .Some(entry) && entry.id == p.id && entry.thread == p.thread { row = entry.clone() }
+        if i == group.current && group.flow.selected != p.id {
+            group.flow.active_extra = 0
+            row.open = true
+            row.measure = 0
+            discard_inline(mut row)
+        }
+        row.unread = p.unread
+        group.flow.rows.push(move row)
+    }
+    group.flow.selected = if group.current < group.parts.len() { group.parts[group.current].id.clone() } else { "" }
+    group.flow.first = 0
+    group.flow.end = group.flow.rows.len()
+    group.flow.dirty = false
+    group.flow.resized = true
+}
+
+priv fn selected_open(group: Conversation) -> bool {
+    !multiple_parts(group) || group.flow.dirty || group.current >= group.flow.rows.len() ||
+        group.flow.rows[group.current].open
+}
+
+// Stay with the chosen letter as nearby bodies, attachments and headers
+// settle. A deliberate scroll or disclosure takes control immediately.
+priv fn release_position(mut flow: ThreadFlow) {
+    flow.focus = false
+    flow.arrival = ""
+    flow.pin = ""
+}
+
+priv fn focus_part(mut s: App) {
+    if !thread_mode(s) { s.scroll = 0; return }
+    sync_sections(mut s.conversation)
+    let i = s.conversation.current
+    s.conversation.flow.index = ThreadIndex {}
+    s.conversation.flow.rows[i].open = true
+    s.conversation.flow.resized = true
+    s.conversation.flow.focus = s.conversation.flow.pin.is_empty()
+    s.conversation.flow.arrival = ""
+}
+
+priv fn stop_part_request(mut s: App) {
+    s.conversation.pending = ""
+    cancel_followup(mut s.conversation.flow)
+    s.conversation.revision += 1
+    s.sync.pending.retain { j => !(j.intent is .Part(_)) && j.task != .ThreadBody }
+}
+
+priv fn toggle_parts(mut s: App) {
+    if !thread_mode(s) { return }
+    sync_sections(mut s.conversation)
+    stop_part_request(mut s)
+    let open = !s.conversation.expanded
+    s.conversation.expanded = open
+    for row in mut s.conversation.flow.rows {
+        row.open = open
+        row.revealed = false
+        row.failed = false
+        row.measure = 0
+        if !open { discard_inline(mut row) }
+    }
+    s.conversation.flow.unfold = open
+    release_position(mut s.conversation.flow)
+    s.conversation.flow.folding = ""
+    s.conversation.flow.resized = true
+    s.scroll = 0
+}
+
+priv fn reveal_sections(mut s: App, i: u64) {
+    if !thread_mode(s) || i >= s.conversation.flow.rows.len() || s.conversation.flow.dirty { return }
+    let count = s.conversation.flow.rows[i].hidden
+    if count == 0 || count > s.conversation.flow.rows.len() - i { return }
+    release_position(mut s.conversation.flow)
+    s.conversation.flow.pin = s.conversation.flow.rows[i].id.clone()
+    s.conversation.flow.pin_y = s.conversation.flow.rows[i].top - s.scroll
+    for j in i..i + count { s.conversation.flow.rows[j].revealed = true }
+    s.conversation.flow.resized = true
+}
+
+priv fn pin_section(mut s: App, i: u64) {
+    release_position(mut s.conversation.flow)
+    let row = s.conversation.flow.rows[i]
+    s.conversation.flow.pin = row.id.clone()
+    s.conversation.flow.pin_y = row.top - s.scroll
+    s.conversation.flow.folding = row.id.clone()
+    s.conversation.flow.from = row.h
+    s.conversation.flow.version += 1
+}
+
+priv fn fold_section(mut s: App, i: u64) {
+    if !thread_mode(s) || i >= s.conversation.parts.len() { return }
+    sync_sections(mut s.conversation)
+    if !s.conversation.flow.rows[i].open {
+        choose_part(mut s, i, true)
+        return
+    }
+    stop_part_request(mut s)
+    pin_section(mut s, i)
+    s.conversation.flow.rows[i].open = false
+    s.conversation.flow.resized = true
+    s.conversation.flow.focus = false
+    s.conversation.expanded = false
+    if i == s.conversation.current {
+        s.form.anchor = 0
+        s.form.pos = 0
+        s.selecting = false
+    }
+}
+
+priv fn choose_part(mut s: App, i: u64, in_place: bool) {
+    if !thread_mode(s) || i >= s.conversation.parts.len() { return }
+    sync_sections(mut s.conversation)
+    stop_part_request(mut s)
+    if in_place { pin_section(mut s, i) }
+    else { s.conversation.flow.pin = ""; s.conversation.flow.folding = "" }
+    if i == s.conversation.current {
+        focus_part(mut s)
+        if !s.store.mail[s.current].loaded { load_full(mut s, s.current, .None) }
+    } else {
+        open_part(mut s, i)
+        if s.conversation.pending.is_empty() && s.conversation.current != i {
+            s.conversation.flow.pin = ""
+            s.conversation.flow.folding = ""
+        }
+    }
+}
+
+// A recipient control, a quote and a reply arrow can belong to a letter
+// whose full body is still on disk or at Gmail. Bind the follow-up to that
+// exact message. Navigation, failure or a different click cancels it.
+priv fn cancel_followup(mut flow: ThreadFlow) {
+    flow.target = ""
+    flow.follow = .None
+}
+
+priv fn finish_section(mut s: App, id: str) {
+    if id.is_empty() || id != s.conversation.flow.target { return }
+    let follow = s.conversation.flow.follow
+    cancel_followup(mut s.conversation.flow)
+    if !thread_mode(s) || s.store.mail[s.current].id != id || !s.store.mail[s.current].loaded ||
+        s.sheet.open || s.popup != .None || s.accounts.target.is_some() || !selectable_part(s, id) { return }
+    match follow {
+        .Reply | .ReplyAll | .Forward => write_message(mut s, follow),
+        .ShowDetails => s.reader.details = true,
+        .SentStatus => if s.store.mail[s.current].flags.sent {
+            s.reader.receipts = true
+            s.receipts.next = 0
+        },
+        .ShowHistory => if !s.reader.reply.open { toggle_history(mut s) },
+        _ => {}
+    }
+}
+
+priv fn section_action(mut s: App, i: u64, follow: Action) {
+    if !thread_mode(s) || i >= s.conversation.parts.len() { return }
+    let id = s.conversation.parts[i].id.clone()
+    choose_part(mut s, i, true)
+    if !thread_mode(s) || (s.conversation.pending != id && s.store.mail[s.current].id != id) { return }
+    s.conversation.flow.target = id.clone()
+    s.conversation.flow.follow = follow
+    if s.store.mail[s.current].id == id && s.store.mail[s.current].loaded { finish_section(mut s, id) }
+}
+
+priv fn fail_section(mut s: App, job: Job) {
+    if job.task != .Message || (job.intent is .Part(_) && !part_owner(s, job)) { return }
+    if job.id == s.conversation.pending {
+        s.conversation.pending = ""
+        s.conversation.flow.pin = ""
+        s.conversation.flow.folding = ""
+    }
+    if job.id == s.conversation.flow.target { cancel_followup(mut s.conversation.flow) }
+}
+
+// Fold only consecutive, already-read headers in the middle of a long
+// exchange. Always leave the first message and the last two in sight.
+priv fn place_sections(mut flow: ThreadFlow, progress: i64) {
+    let y = flow.lead
+    let n = flow.rows.len()
+    let i = 0u64
+    while i < n {
+        let next = i
+        if !flow.unfold && n > 8 && i > 0 {
+            while next + 2 < n && !flow.rows[next].open && !flow.rows[next].unread &&
+                !flow.rows[next].revealed && flow.rows[next].id != flow.selected { next += 1 }
+        }
+        if next >= i + 3 {
+            for j in i..next {
+                flow.rows[j].hidden = if j == i { next - i } else { 0u64 }
+                flow.rows[j].top = y
+                flow.rows[j].h = if j == i { PART_FOLD } else { 0i64 }
+                y += flow.rows[j].h
+            }
+            i = next
+            continue
+        }
+        flow.rows[i].hidden = 0
+        flow.rows[i].top = y
+        flow.rows[i].h = if flow.rows[i].open { PART_HEADER + flow.rows[i].body_height + PART_GAP } else { PART_ROW }
+        if progress < 1000 && flow.folding == flow.rows[i].id && flow.from > 0 && flow.height > 0 {
+            // Clip the reveal to one viewport even for a very long HTML mail.
+            let origin = if flow.rows[i].open { flow.from } else { std.num.min(flow.from, flow.height) }
+            let target = std.num.min(flow.rows[i].h, flow.height)
+            flow.rows[i].h = tween(origin, target, progress)
+        }
+        y += flow.rows[i].h
+        i += 1
+    }
+    flow.total = y + 4
+    flow.resized = false
+}
+
+priv fn section_at(flow: ThreadFlow, y: i64) -> u64 {
+    let first = 0u64
+    let end = flow.rows.len()
+    while first < end {
+        let mid = first + (end - first) / 2
+        if flow.rows[mid].top + flow.rows[mid].h <= y { first = mid + 1 }
+        else { end = mid }
+    }
+    first
+}
+
+priv fn thread_extent(flow: ThreadFlow) -> i64 { std.num.max(0, flow.total - flow.height) }
+
+priv struct SectionAnchor { id: str = "", index: u64 = 0, distance: i64 = 0, bottom: bool = false }
+
+priv fn section_anchor(flow: ThreadFlow, scroll: i64) -> SectionAnchor {
+    if !flow.pin.is_empty() { return SectionAnchor { id: flow.pin.clone(), distance: flow.pin_y } }
+    if flow.focus || !flow.arrival.is_empty() || scroll == 0 || flow.rows.is_empty() { return SectionAnchor {} }
+    if scroll + 1 >= thread_extent(flow) { return SectionAnchor { bottom: true } }
+    let i = section_at(flow, scroll)
+    if i >= flow.rows.len() { return SectionAnchor {} }
+    SectionAnchor { id: flow.rows[i].id.clone(), index: i, distance: flow.rows[i].top - scroll }
+}
+
+priv fn thread_offset(group: Conversation, anchor: SectionAnchor, scroll: i64) -> i64 {
+    let flow = group.flow
+    let limit = thread_extent(flow)
+    if anchor.bottom { return limit }
+    if !anchor.id.is_empty() {
+        let i = anchor.index
+        if i >= flow.rows.len() || flow.rows[i].id != anchor.id {
+            i = 0
+            while i < flow.rows.len() && flow.rows[i].id != anchor.id { i += 1 }
+        }
+        if i < flow.rows.len() { return std.num.clamp(flow.rows[i].top - anchor.distance, 0, limit) }
+    }
+    if !flow.arrival.is_empty() && !flow.rows.is_empty() {
+        let row = flow.rows[flow.rows.len() - 1]
+        if row.id == flow.arrival { return std.num.clamp(row.top - 20, 0, limit) }
+    }
+    if flow.focus && group.current < flow.rows.len() {
+        let row = flow.rows[group.current]
+        let required = std.num.min(row.h, std.num.max(144, flow.height / 2))
+        if row.top + required <= flow.height || flow.rows.len() <= 3 && flow.lead > 0 { return 0 }
+        return std.num.clamp(row.top - 20, 0, limit)
+    }
+    std.num.clamp(scroll, 0, limit)
+}
+
+// A bounded set of full bodies, even with Expand all in a large thread.
+// Retain the last measured height to prevent jumps during eviction.
+priv fn section_window(mut flow: ThreadFlow, scroll: i64) -> (u64, u64) {
+    let count = flow.rows.len()
+    let first = section_at(flow, scroll)
+    let end = std.num.min(count, section_at(flow, scroll + flow.height) + 1)
+    let left = if first > 2 { first - 2 } else { 0u64 }
+    let right = std.num.min(count, end + 2)
+    for i in flow.first..flow.end {
+        if i < left || i >= right || !flow.rows[i].open { discard_inline(mut flow.rows[i]) }
+    }
+    flow.first = left
+    flow.end = right
+    (first, end)
+}

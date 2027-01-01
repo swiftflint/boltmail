@@ -1,0 +1,200 @@
+namespace boltmail
+
+priv struct AccountCaption { email: str, width: i64, weight: i64, text: str }
+
+// Measure once per visible address and width. Avoid shaping every login
+// again as a hover or workspace transition advances.
+priv fn login_caption(mut f: Frame, address: str, width: i64, weight: i64) -> str needs { Window } {
+    for v in f.captions {
+        if width == v.width && weight == v.weight && address == v.email { return v.text.clone() }
+    }
+    let text = address.clone()
+    if address.is_ascii() && address.contains("@") && address.len() > 5 && Window.measure(address, 12, weight) > width {
+        let lo = 4u64
+        let hi = address.len() - 1
+        while lo < hi {
+            let mid = (lo + hi + 1) / 2
+            if Window.measure(short_login(address, mid), 12, weight) <= width { lo = mid }
+            else { hi = mid - 1 }
+        }
+        text = short_login(address, lo)
+    }
+    if f.captions.len() >= 12 { let _ = f.captions.remove(0) ?? return move text }
+    f.captions.push(AccountCaption { email: address.clone(), width, weight, text: text.clone() })
+    move text
+}
+
+priv fn account_panel(s: App, commands: Vec<MenuItem>) -> Rect {
+    let width = std.num.min(338, s.w - 24)
+    let height = ACCOUNT_HEAD + account_slots(s) * ACCOUNT_ROW + ACCOUNT_BAR
+    if s.account_menu.searching { height += ACCOUNT_SEARCH }
+    for item in commands { if item.action == .Connect { height += ACCOUNT_CONNECT } }
+    if settings_account_anchor(s) {
+        return rect(s.w - settings_margin(s.w) - width, 107, width, height)
+    }
+    let anchor = account_control_bounds(s, std.os.macos())
+    let x = std.num.clamp(anchor.x - 12, 10, s.w - width - 10)
+    rect(x, std.num.max(48, s.header_y + 24), width, height)
+}
+
+priv fn account_search_y(panel: Rect) -> i64 {
+    panel.y + ACCOUNT_HEAD
+}
+
+priv fn draw_account_search(s: App, mut f: Frame, r: Rect) needs { Window } {
+    let p = f.p
+    let field = rect(r.x + 13, account_search_y(r), r.w - 26, 34)
+    let cy = field.y + 17
+    let query = !s.account_menu.search.fields[0].is_empty()
+    hit(mut f, field, .AccountSearch)
+    tint(field, 10, p.ink, if f.dark { 17 } else { 12 })
+    glyph("magnifier", field.x + 18, cy, 15, p.icon)
+    entry(mut f, s.account_menu.search, 0, rect(field.x + 34, cy - 15, field.w - 70, 30), "Search accounts", 13, 430, true)
+    if query { tool(mut f, field.x + field.w - 17, cy, "x", "Clear search", .ClearAccountSearch, p.icon) }
+}
+
+priv fn account_heat(s: App, f: Frame, action: Action, i: i64) -> i64 {
+    if s.menu_choice >= 0 { return if i == s.menu_choice { 1000 } else { 0 } }
+    warmth(f, action)
+}
+
+priv fn draw_account_row(s: App, mut f: Frame, r: Rect, row: i64) needs { Window } {
+    let i = s.account_menu.rows[row.to_u64()]
+    let selected = i == s.accounts.book.current
+    let action = Action.UseAccount(i)
+    let p = f.p
+    let heat = account_heat(s, f, action, row)
+    let cy = r.y + r.h / 2
+    let cx = r.x + 28
+    let name = profile_name(s, i)
+    let address = if selected { s.store.account.clone() } else { account_email(s, i) }
+    if selected { tint(r, 12, p.accent, if p.action_ink == p.ink { 14 } else { 27 }) }
+    if heat > 0 { tint(r, 12, p.ink, tween(0, if f.dark { 16 } else { 11 }, heat)) }
+    let size = tween(30, 28, pressure(f, action))
+    if selected {
+        person_avatar(s, mut f, name, address, false, cx, cy, size)
+        if account_total(s) > 1 {
+            circle(cx + 11, cy + 10, 15, p.raised)
+            circle(cx + 11, cy + 10, 12, p.button)
+            glyph("check", cx + 11, cy + 10, 9, p.on_button)
+        }
+    } else if Window.portrait(account_face_key(i), cx - size / 2, cy - size / 2, size) != 1 {
+        avatar(f, name, "", cx, cy, size)
+    }
+    let x = r.x + 53
+    let edge = r.x + r.w - 13
+    let width = edge - x
+    if account_total(s) > 1 && i < 9 {
+        let chord = chord_name(binding_for(s, "account-${i + 1}"))
+        let w = Window.measure(chord, 12, 480)
+        if w > 0 && w < 90 {
+            right(chord, edge - w - 3, cy, w + 3, 12, 480, hover_color(p.muted, p.ink, heat))
+            width -= w + 15
+        }
+    }
+    let status = account_attention(s.accounts, i)
+    let heading = width
+    let weight = if selected { 600i64 } else { 530i64 }
+    if !selected && status.is_empty() {
+        let n = s.accounts.book.items[i].unread
+        if n > 0 {
+            let count = if n > 9999 { "9,999+" } else { "$n" }
+            let w = std.num.max(19, Window.measure(count, 11, 530) + 12)
+            heading -= w + 8
+            let left = x + std.num.min(heading, Window.measure(name, 14, weight) + 1) + 8
+            tint(rect(left, cy - 17, w, 17), 8, p.ink, if f.dark { 21 } else { 15 })
+            center(count, left, cy - 9, w, 11, 530, p.secondary)
+        }
+    }
+    label(name, x, cy - 9, heading, 14, weight, p.ink)
+    if !status.is_empty() { label(status, x, cy + 10, width, 12, 510, p.yellow) }
+    else {
+        let mark = if selected { mail_brand(s.sync.client) } else { mail_brand(s.accounts.book.items[i].login.client) }
+        glyph(mark, x + 6, cy + 10, 12, p.accent)
+        label(login_caption(mut f, address, width - 18, 420), x + 18, cy + 10, width - 18, 12, 420, p.secondary)
+    }
+    if f.hover == action { hint(mut f, address, r.x + r.w / 2, cy) }
+    hit(mut f, r, action)
+}
+
+// Add stays next to the provider. The utility strip never scrolls with the
+// account list, and every item keeps its full hit area and keyboard action.
+priv fn account_control(s: App, mut f: Frame, item: MenuItem, i: i64, r: Rect) needs { Window } {
+    let p = f.p
+    let heat = account_heat(s, f, item.action, i)
+    let add = item.action == .SwitchAccount
+    let base = if add { p.action_ink } else { p.secondary }
+    let ink = hover_color(base, if item.danger { p.red } else { p.ink }, heat)
+    let title = if add { "Add account" } else if item.action == .Help { "Shortcuts" } else { item.title.clone() }
+    let cy = r.y + r.h / 2 + tween(0, 1, pressure(f, item.action))
+    let icon = if item.mark.starts_with("brand-") { 18i64 } else { 14i64 }
+    let w = std.num.min(r.w - icon - 11, Window.measure(title, 13, 510) + 2)
+    let x = r.x + (r.w - icon - 6 - w) / 2
+    if heat > 0 { tint(r, 9, if item.danger { p.red } else { p.ink }, tween(0, 18, heat)) }
+    glyph(item.mark, x + icon / 2, cy, icon, ink)
+    label(title, x + icon + 6, cy, w, 13, 510, ink)
+    if f.hover == item.action {
+        let chord = chord_name(action_chord(s, item.action, WORKSPACE))
+        if !chord.is_empty() { hint(mut f, "${item.title}  ·  $chord", x + w / 2, cy) }
+    }
+    hit(mut f, r, item.action)
+}
+
+priv fn draw_account_picker(s: App, mut f: Frame) needs { Window } {
+    let commands = account_commands(s)
+    let r = account_panel(s, commands)
+    r.y -= f.motion.rise
+    let p = f.p
+    overlay(mut f, r)
+    let native = floating(mut f, r, 17, !s.prefs.opaque)
+    glyph("users", r.x + 26, r.y + 24, 17, p.icon)
+    label(if s.demo_only { "Demo account" } else { "Accounts" }, r.x + 43, r.y + 24, r.w - 204, 14, 580, p.ink)
+    let y = r.y + ACCOUNT_HEAD
+    if s.account_menu.searching {
+        draw_account_search(s, mut f, r)
+        y += ACCOUNT_SEARCH
+    }
+    let count = s.account_menu.rows.len().to_i64()
+    let top = account_top(s)
+    let capacity = account_slots(s)
+    let end = std.num.min(count, top + capacity)
+    let height = capacity * ACCOUNT_ROW
+    if count == 0 {
+        center("No matching accounts", r.x + 10, y + height / 2, r.w - 20, 13, 460, p.secondary)
+    }
+    for i in top..end {
+        let bounds = rect(r.x + 9, y + (i - top) * ACCOUNT_ROW + 1, r.w - 18, ACCOUNT_ROW - 2)
+        draw_account_row(s, mut f, bounds, i)
+    }
+    if count > capacity {
+        let h = std.num.max(18, (height - 10) * capacity / count)
+        let offset = top * (height - 10 - h) / (count - capacity)
+        tint(rect(r.x + r.w - 6, y + 5 + offset, 3, h), 2, p.ink, 66)
+    }
+    y += height
+    let tools = 0i64
+    for item in commands {
+        if item.action == .Connect { y += ACCOUNT_CONNECT }
+        else if !(item.action is .SwitchAccount | .AddWithClient) { tools += 1 }
+    }
+    tint(rect(r.x + 17, y + 6, r.w - 34, 1), 0, p.ink, if f.dark { 22 } else { 25 })
+    let step = (r.w - 20) / std.num.max(1, tools)
+    let x = r.x + 10
+    for i in 0..commands.len() {
+        let item = commands[i]
+        if item.action == .AddWithClient {
+            tint(rect(r.x + r.w - 39, r.y + 18, 1, 14), 0, p.ink, 30)
+            let heat = account_heat(s, f, item.action, count + i.to_i64())
+            if heat > 0 { tint(rect(r.x + r.w - 37, r.y + 10, 28, 30), 8, p.ink, tween(0, 18, heat)) }
+            glyph(item.mark, r.x + r.w - 23, r.y + 25, 13, hover_color(p.secondary, p.ink, heat))
+            hit(mut f, rect(r.x + r.w - 38, r.y + 9, 30, 32), item.action)
+            continue
+        }
+        let area = if item.action == .SwitchAccount { rect(r.x + r.w - 155, r.y + 9, 116, 32) }
+            else if item.action == .Connect { rect(r.x + 10, y - ACCOUNT_CONNECT + 4, r.w - 20, 34) }
+            else { rect(x, y + 13, step, 33) }
+        account_control(s, mut f, item, count + i.to_i64(), area)
+        if !(item.action is .SwitchAccount | .Connect) { x += step }
+    }
+    finish_glass(native)
+}

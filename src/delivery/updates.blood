@@ -1,0 +1,197 @@
+namespace boltmail
+
+priv fn amazon_market(domain: str) -> bool {
+    for name in ["amazon.com", "amazon.co.uk", "amazon.de", "amazon.nl", "amazon.in", "amazon.ca",
+        "amazon.fr", "amazon.es", "amazon.it", "amazon.com.au", "amazon.co.jp", "amazon.com.br",
+        "amazon.com.mx", "amazon.ae", "amazon.sg", "amazon.se", "amazon.pl", "amazon.com.tr"] {
+        if domain == name { return true }
+    }
+    false
+}
+
+priv fn clock_word(word: str) -> Option<i64> {
+    let time = word.trim_matches(",").trim_matches(".")
+    let pm = time.ends_with("pm")
+    if !pm && !time.ends_with("am") { return clock_key(time) }
+    let raw = time[0..time.len() - 2].clone()
+    let minutes = if raw.contains(":") { clock_key(raw)? } else { clock_key("$raw:00")? }
+    if minutes < 60 || minutes >= 780 { return .None }
+    .Some(minutes % 720 + (if pm { 720 } else { 0 }))
+}
+
+// An unrelated helpdesk or shop schedule is often printed below the ETA.
+priv fn delivery_clock_context(words: Vec<str>, at: u64) -> bool {
+    let i = at
+    let delivery = false
+    while i > 0 && at - i < 11 {
+        i -= 1
+        let word = words[i].trim_matches(":").trim_matches(".")
+        if word == "support" || word == "customer" || word == "helpline" || word == "assistance" ||
+            word == "service" || word == "opening" || word == "hours" || word == "call" ||
+            word == "contact" || word == "returns" || word == "desk" || word == "store" { return false }
+        if word == "delivery" || word == "delivering" || word == "delivered" || word == "arriving" || word == "arrives" ||
+            word == "arrive" || word == "deliver" || word == "deliveryslot" || word == "eta" ||
+            word == "bezorging" || word == "bezorgd" { delivery = true; break }
+    }
+    delivery
+}
+
+priv fn slot_from_text(mut o: Order, text: str) {
+    if !o.all_day || o.start == 0 { return }
+    // Require a date plus two explicit clocks close to a delivery phrase.
+    // Unknown time zones and incomplete ranges stay all-day estimates.
+    let value = "$text "
+    let words = value.replace("–", " - ").replace("—", " - ").replace(" p.m.", "pm").replace(" a.m.", "am")
+        .replace(" pm", "pm").replace(" am ", "am ").replace(" am.", "am.").split_whitespace()
+    for i in 0..words.len() {
+        let start = words[i]
+        let lo = 0i64
+        let hi = 0i64
+        let after = i + 1
+        if start.contains("-") && start.len() <= 19 {
+            let pair = start.split_once("-") ?? continue
+            lo = clock_word(pair.before) ?? continue
+            hi = clock_word(pair.after) ?? continue
+        } else {
+            if i + 2 >= words.len() { continue }
+            let sep = words[i + 1]
+            if sep != "and" && sep != "to" && sep != "-" && sep != "en" { continue }
+            lo = clock_word(start) ?? continue
+            hi = clock_word(words[i + 2]) ?? continue
+            after += 2
+        }
+        if hi <= lo || hi - lo > 720 || !delivery_clock_context(words, i) { continue }
+        if after < words.len() {
+            let zone = words[after].trim_matches(".").trim_matches("(").trim_matches(")").trim_matches(",")
+            if zone.starts_with("utc") || zone.starts_with("gmt") || zone.starts_with("+") || zone.starts_with("-0") ||
+                zone == "aest" || zone == "aedt" || zone == "bst" || zone == "cest" || zone == "jst" || zone == "mst" || zone == "mdt" || zone == "pst" || zone == "pdt" || zone == "pt" || zone == "est" ||
+                zone == "et" || zone == "cet" || zone == "edt" || zone == "cst" || zone == "ist" { continue }
+        }
+        let start = day_of(o.start) * DAY
+        o.start = start + lo
+        o.end = start + hi
+        o.all_day = false
+        return
+    }
+}
+
+priv fn queue_carrier(mut s: App, index: u64, manual: bool) {
+    if s.sample || s.sync.shippo.is_empty() || index >= s.store.orders.len() { return }
+    let o = s.store.orders[index]
+    if !o.live || !pending_delivery(o) || fetching(s.sync, .Carrier, o.key) { return }
+    let request = carrier_request(o) ?? return
+    let job = Job { task: .Carrier, request, id: o.key.clone(), aux: o.tracking.clone(), background: !manual }
+    enqueue(mut s, move job)
+}
+
+priv fn check_carriers(mut s: App) {
+    s.sync.next_carrier = 0
+    if s.sample || s.sync.shippo.is_empty() { return }
+    for i in 0..s.store.orders.len() {
+        let o = s.store.orders[i]
+        if o.live && pending_delivery(o) {
+            s.sync.next_carrier = s.seconds + 600
+            queue_carrier(mut s, i, false)
+        }
+    }
+}
+
+priv fn live_consent(mut s: App, confirm: bool) {
+    if s.sample || s.order >= s.store.orders.len() { return }
+    let i = s.order
+    let o = s.store.orders[i]
+    if o.live {
+        let key = o.key.clone()
+        s.store.orders[i].live = false
+        s.sync.background.retain { j => !(j.task == .Carrier && j.id == key) }
+        s.sync.pending.retain { j => !(j.task == .Carrier && j.id == key) }
+        note_change(mut s)
+        return
+    }
+    if carrier_request(o).is_none() || s.sync.shippo.is_empty() { return }
+    if !confirm {
+        s.tracking_consent = o.tracking.clone()
+        s.popup = .ConfirmCarrier
+        return
+    }
+    if o.tracking != s.tracking_consent { dismiss(mut s); return }
+    s.tracking_consent = ""
+    s.store.orders[i].live = true
+    s.popup = .Order
+    s.track_detail = true
+    s.sync.next_carrier = s.seconds + 600
+    queue_carrier(mut s, i, true)
+    note_change(mut s)
+}
+
+// A recipient may have the parcel even if the courier never sends a
+// confirmation. Keep that correction with the source evidence, so it can
+// be undone after relaunch without fabricating a carrier event.
+priv fn mark_delivered(mut s: App) {
+    if s.sample || s.order >= s.store.orders.len() { return }
+    let item = s.store.orders[s.order]
+    if item.source.is_empty() || item.marked_at == 0 && !pending_delivery(item) { return }
+    let source = item.source.clone()
+    let undo = item.marked_at != 0
+    if s.store.order_mail.is_empty() { s.store.order_mail = s.store.orders.clone() }
+    for raw in mut s.store.order_mail {
+        if undo {
+            if raw.marked_at != 0 && (raw.source == source ||
+                order_index(s.store.orders, "mail:${raw.source}") == .Some(s.order)) { raw.marked_at = 0 }
+        } else if raw.source == source { raw.marked_at = s.now }
+    }
+    rebuild_orders(mut s)
+    if undo && s.order < s.store.orders.len() && s.store.orders[s.order].live && !s.sync.shippo.is_empty() {
+        s.sync.next_carrier = s.seconds + 600
+        queue_carrier(mut s, s.order, false)
+    }
+    refresh_calendar_view(mut s)
+    if s.page == .Review { prepare_review(mut s) }
+    note_change(mut s)
+}
+
+priv fn show_delivery_day(mut s: App) {
+    if s.order >= s.store.orders.len() { return }
+    let o = s.store.orders[s.order]
+    if o.start == 0 || !pending_delivery(o) || s.prefs.hidden.contains("local_deliveries") { return }
+    let start = o.start
+    let timed = !o.all_day
+    show_page(mut s, .Calendar)
+    s.period = .Day
+    s.day = day_of(start)
+    navigate_calendar(mut s)
+    if timed {
+        s.reveal_day = .None
+        s.cal_scroll = std.num.clamp(time_of(start) - 90, 0, grid_extent(s.h))
+    }
+}
+
+priv fn order_action(mut s: App, action: Action) {
+    if s.order >= s.store.orders.len() { dismiss(mut s); return }
+    let o = s.store.orders[s.order]
+    match action {
+        .MarkDelivered => mark_delivered(mut s),
+        .DeliveryDay => show_delivery_day(mut s),
+        .OrderLink => {
+            let url = tracking_url(o)
+            if !s.sample && !url.is_empty() { set_link(mut s, url) }
+        },
+        .Original | .Track => {
+            if action == .Track && !o.digital { s.track_detail = !s.track_detail; s.item_scroll = 0; return }
+            let id = o.source.clone()
+            dismiss(mut s)
+            if find_mail(s.store.mail, id) is .Some(i) {
+                read_message(mut s, i)
+            } else if !s.sample && valid_id(id) {
+                let request = message_get(id, true)
+                enqueue(mut s, Job { task: .Message, request, id, intent: .Original })
+            } else { notice(mut s, "The original message is unavailable") }
+        },
+        .Live | .ConfirmLive => live_consent(mut s, action == .ConfirmLive),
+        .CheckCarrier => {
+            let i = s.order
+            queue_carrier(mut s, i, true)
+        },
+        _ => {}
+    }
+}

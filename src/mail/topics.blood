@@ -1,0 +1,132 @@
+namespace boltmail
+
+@derive(Copy, Eq)
+priv enum WritingStage { People, Topic, Body }
+
+priv struct PastThread { id: str, thread: str, subject: str, when: i64 }
+
+priv fn compose_stage(s: App) -> WritingStage {
+    if s.tab >= s.tabs.len() || s.tabs[s.tab].writing || s.form.focus == 4 || !s.draft.attachments.is_empty() { return .Body }
+    if s.form.focus == 3 || !s.form.fields[3].is_empty() { return .Topic }
+    .People
+}
+
+priv fn recent_choices(s: App) -> bool {
+    offer_contacts(s) && compose_stage(s) == .People && s.form.focus == 0 && s.form.fields[0].is_empty()
+}
+
+priv fn participant_in(list: str, address: str) -> bool {
+    if list.is_empty() { return false }
+    if list.eq_ignore_ascii_case(address) { return true }
+    if !text_match(list, address) { return false }
+    for value in list.split(",") {
+        if parse_sender(value.trim()).1.eq_ignore_ascii_case(address) { return true }
+    }
+    false
+}
+
+// A match can link a new draft to an existing conversation, but can never
+// add a recipient, reveal Bcc, or change which addresses the user selected.
+priv fn matching_thread(m: Mail, recipients: Vec<str>, needle: str) -> bool {
+    if recipients.is_empty() || !can_read_part(m) || m.bulk || m.auth_failed || (!m.flags.sent && !m.verified) ||
+        m.misleading_link || !valid_id(m.thread) || !valid_mid(m.message_id) || m.subject.is_empty() ||
+        m.subject == "(No subject)" || !text_match(m.subject, needle) { return false }
+    for value in recipients {
+        let address = value.trim().ascii_lower_str()
+        if address.is_empty() { return false }
+        if !m.flags.sent && m.address.eq_ignore_ascii_case(address) { continue }
+        if !participant_in(m.recipient, address) && !participant_in(m.cc, address) { return false }
+    }
+    true
+}
+
+priv fn past_threads(s: App) -> Vec<PastThread> {
+    let found: Vec<PastThread> = []
+    let to = s.form.fields[0].trim()
+    if !addresses(to) { return found }
+    let recipients = to.split(",")
+    if recipients.len() > 12 { return found }
+    let needle = s.form.fields[3].trim().lower()
+    for i in 0..s.store.mail.len() {
+        let m = s.store.mail[i]
+        if found.len() == 4 && m.when <= found[3].when { continue }
+        if i < s.insights.len() && (s.insights[i].group == .Review || !s.insights[i].code.is_empty()) { continue }
+        if !matching_thread(m, recipients, needle) { continue }
+        let same = found.len()
+        for j in 0..found.len() { if found[j].thread == m.thread { same = j; break } }
+        if same < found.len() {
+            if found[same].when >= m.when { continue }
+            let _ = found.remove(same) ?? continue
+        }
+        let at: u64 = 0
+        while at < found.len() && found[at].when >= m.when { at += 1 }
+        found.insert(at, PastThread { id: m.id.clone(), thread: m.thread.clone(), subject: m.subject.clone(), when: m.when }) ?? continue
+        found.truncate(4)
+    }
+    move found
+}
+
+priv fn prepare_topics(mut s: App) {
+    if s.form.fields.len() != 5 || s.tab >= s.tabs.len() { return }
+    if s.form.focus == 4 { s.tabs[s.tab].writing = true }
+    if s.form.focus != 3 || compose_stage(s) != .Topic {
+        s.aid.topic_key = ""
+        s.aid.topic_choice = -1
+        s.aid.matches.clear()
+        return
+    }
+    let key = "${s.form.fields[0]}\n${s.form.fields[3]}"
+    if s.aid.topic_key == key { return }
+    s.aid.topic_key = key
+    s.aid.topic_choice = -1
+    s.aid.matches = past_threads(s)
+}
+
+priv fn write_body(mut s: App) {
+    if s.tab >= s.tabs.len() || s.page != .Compose || s.form.fields.len() != 5 || s.saving { return }
+    s.error = ""
+    if !s.tabs[s.tab].writing {
+        s.tabs[s.tab].writing = true
+        s.form.focus = 4
+        set_caret(mut s.form, 0, false)
+    } else { focus_field(mut s.form, 4, false) }
+}
+
+priv fn continue_thread(mut s: App, index: u64) {
+    if s.page != .Compose || s.saving || compose_stage(s) != .Topic || index >= s.aid.matches.len() { return }
+    let hit = s.aid.matches[index]
+    let i = find_mail(s.store.mail, hit.id) ?? return
+    let m = s.store.mail[i]
+    if m.thread != hit.thread || m.subject != hit.subject ||
+        !matching_thread(m, s.form.fields[0].split(","), s.form.fields[3].trim().lower()) { return }
+    let reply = reply_draft(m, false)
+    let id = m.id.clone()
+    let loaded = m.loaded
+    focus_field(mut s.form, 3, true)
+    replace_selection(mut s.form, reply.subject)
+    s.draft.thread = move reply.thread
+    s.draft.in_reply_to = move reply.in_reply_to
+    s.draft.references = move reply.references
+    s.tabs[s.tab].context = id
+    s.tabs[s.tab].title = "Reply"
+    s.tabs[s.tab].expanded = false
+    s.recovery_due = s.seconds + 2
+    write_body(mut s)
+    if !loaded { load_full(mut s, i, .None) }
+}
+
+priv fn topic_key(mut s: App, key: i64) -> bool {
+    if s.form.focus != 3 || compose_stage(s) != .Topic { return false }
+    let count = s.aid.matches.len().to_i64()
+    if count > 0 && (key == DOWN || key == UP) {
+        let at = s.aid.topic_choice
+        s.aid.topic_choice = if key == DOWN { if at + 1 == count { -1 } else { at + 1 } }
+            else if at < 0 { count - 1 } else { at - 1 }
+        return true
+    }
+    if key == 27 && s.aid.topic_choice >= 0 { s.aid.topic_choice = -1; return true }
+    if key != 13 { return false }
+    if s.aid.topic_choice < 0 { write_body(mut s) }
+    else { let i = s.aid.topic_choice.to_u64(); continue_thread(mut s, i) }
+    true
+}

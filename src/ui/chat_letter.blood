@@ -1,0 +1,67 @@
+namespace boltmail
+
+// The first block confirms the actual recipient. The subject and message
+// below it are the same Draft that Approve submits or Edit opens.
+priv fn letter_card(card: ChatReview) -> bool {
+    card.item.kind == "send" && card.mail.is_some() && card.person.is_some() &&
+        card.details.len() == 4 && card.details[1].name == "To" && card.details[2].name == "Subject"
+}
+
+priv fn letter_line_height(line: TextLine) -> i64 {
+    if line.start == line.end { 9 } else { 21 }
+}
+
+priv fn measure_letter(mut card: ChatReview, width: i64) needs { Window } {
+    let .Some(who) = card.person else { return }
+    let inside = width - 32
+    let from = chat_wrap(card.details[0].text, inside - 39)
+    let to = chat_wrap(who.email, inside - 71)
+    let subject = chat_wrap(card.details[2].text, inside - inside / 10)
+    let body = chat_wrap(card.details[3].text, inside)
+    let height = 37 + 17 * to.len().to_i64() + 8 + 17 * from.len().to_i64() + 23 +
+        21 * subject.len().to_i64() + 8
+    for line in body { height += letter_line_height(line) }
+    card.details[0].lines = move from
+    card.details[1].lines = move to
+    card.details[2].lines = move subject
+    card.details[3].lines = move body
+    card.height = height + 60
+}
+
+priv fn draw_letter(card: ChatReview, f: Frame, view: Rect, r: Rect) needs { Window } {
+    let .Some(who) = card.person else { return }
+    let x = r.x + 16
+    let width = r.w - 32
+    let p = f.p
+    let name = if who.name.is_empty() { "Recipient" } else { "To ${who.name}" }
+    avatar(f, if who.name.is_empty() { who.email.clone() } else { who.name.clone() }, "", x + 15, r.y + 32, 31)
+    label(name, x + 41, r.y + 23, width - 71, 14, 580, p.ink)
+    let y = r.y + 37
+    for line in card.details[1].lines {
+        Window.text(who.email[line.start..line.end], x + 41, y + 5, width - 71, 12, 430, p.secondary, 0)
+        y += 17
+    }
+    y += 8
+    label("From", x, y + 8, 36, 12, 430, p.muted)
+    let from = card.details[0]
+    for line in from.lines {
+        Window.text(from.text[line.start..line.end], x + 39, y + 8, width - 39, 12, 430, p.secondary, 0)
+        y += 17
+    }
+    tint(rect(x, y + 10, width, 1), 0, p.ink, 21)
+    y += 23
+    let subject = card.details[2]
+    for line in subject.lines {
+        Window.text(subject.text[line.start..line.end], x, y + 10, width, 14, 590, p.ink, 0)
+        y += 21
+    }
+    y += 8
+    let body = card.details[3]
+    for line in body.lines {
+        if y >= view.y + view.h { break }
+        if y + 21 > view.y && line.end > line.start {
+            Window.text(body.text[line.start..line.end], x, y + 10, width, 14, 400, p.ink, 0)
+        }
+        y += letter_line_height(line)
+    }
+}

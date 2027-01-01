@@ -1,0 +1,175 @@
+namespace boltmail
+
+test "profile and contact grants follow the user choice and the actual token" {
+    let c = Client { id: "desktop.apps.googleusercontent.com" }
+    let login = Login { redirect: "http://127.0.0.1:3900/", verifier: "test", state: "state", challenge: "challenge" }
+    let granted = authorize_url(c, login)
+    assert granted.contains("openid") && granted.contains("profile") && granted.contains("contacts.other.readonly")
+    login.contacts = false
+    let private = authorize_url(c, login)
+    assert private.contains("profile") && !private.contains("contacts")
+    assert photo_scopes(["https://www.googleapis.com/auth/userinfo.profile", CONTACTS_SCOPE]) == 3
+    assert photo_scopes([OTHERS_SCOPE]) == 4 && photo_scopes(["email", "openid"]) == 0
+}
+
+test "only Google's hosted images are cropped and accepted for a profile" {
+    assert google_photo_url("https://lh3.googleusercontent.com/a/portrait=s512-c-k") == "https://lh3.googleusercontent.com/a/portrait=s64-c"
+    assert google_photo_url("https://lh4.ggpht.com/a/profile?sz=512") == "https://lh4.ggpht.com/a/profile=s64-c"
+    for input in ["https://lh4.googleusercontent.com.fake.org/photo", "http://lh3.googleusercontent.com/avatar",
+        "https://lh3.googleusercontent.com@fake.org/id", "https://lh3.googleusercontent.com/",
+        "https://lh3.googleusercontent.com/a\\x", "https://lh3.googleusercontent.com/../file",
+        "file:///data/home/picture", "https://user.example.com/a"] {
+        assert google_photo_url(input).is_empty()
+    }
+    let s = App { bound: "alex@example.test", sample: false }
+    let job = PhotoRequest { kind: .Profile, url: USERINFO }
+    let wrong = std.json.Cursor.new(r#"{"name":"Jamie","email":"jamie@example.test","picture":"https://lh3.googleusercontent.com/a/example","email_verified":true}"#)
+    assert !directory_reply(mut s, job, wrong)
+    let unverified = std.json.Cursor.new(r#"{"email":"alex@example.test","picture":"https://lh3.googleusercontent.com/a/other","email_verified":false}"#)
+    assert !directory_reply(mut s, job, unverified)
+    assert s.photos.book.name.is_empty() && s.photos.sources.is_empty()
+    let correct = std.json.Cursor.new(r#"{"name":"Alex","email":"Alex@example.test","picture":"https://lh3.googleusercontent.com/a/example","email_verified":true}"#)
+    assert directory_reply(mut s, job, correct) && account_name(s) == "Alex"
+    assert s.photos.sources.get_str("alex@example.test")?.rank == 4
+}
+
+test "other contacts do not replace saved contact photos or promote placeholders" {
+    let s = App { bound: "me@example.test", sample: false }
+    let job = PhotoRequest { kind: .Others, url: people_url(true, "") }
+    let data = std.json.Cursor.new(r#"{"otherContacts":[{"photos":[{"url":"https://lh3.googleusercontent.com/a/blank","default":true}],"emailAddresses":[{"value":"no-photo@example.test"}]},{"photos":[{"url":"https://lh4.googleusercontent.com/a/person"}],"emailAddresses":[{"value":"P@example.test"},{"value":"p2@example.test"},{"value":"me@example.test"}]}],"nextPageToken":"a+?="}"#)
+    assert directory_reply(mut s, job, data)
+    assert s.photos.sources.len() == 2 && !s.photos.sources.contains_str("no-photo@example.test")
+    assert s.photos.sources.get_str("p@example.test")?.rank == 2
+    assert s.photos.pending.len() == 1 && s.photos.pending[0].url.ends_with("pageToken=a%2B%3F%3D")
+    assert put_source(mut s.photos, "P@example.test", "https://lh3.googleusercontent.com/new", 3)
+    assert !put_source(mut s.photos, "p@example.test", "https://lh3.googleusercontent.com/old", 2)
+    assert s.photos.sources.get_str("p@example.test")?.url.ends_with("/new")
+}
+
+test "new accounts and older settings share nothing with picture services until someone turns them on" {
+    let fresh = Preferences {}
+    assert !fresh.public_photos && !fresh.company_icons
+    let old = std.json.decode<Preferences>(r#"{"accent":2}"#)?
+    assert !old.public_photos && !old.company_icons && old.accent == 2
+    for photos in [true, false] {
+        for logos in [true, false] {
+            let prefs = Preferences { public_photos: photos, company_icons: logos }
+            let saved = std.json.decode<Preferences>(std.json.encode(prefs))?
+            assert saved.public_photos == photos && saved.company_icons == logos
+        }
+    }
+}
+
+test "public photos respect the sender setting, verification and completed Google lookups" {
+    provide { Platform } {
+        let s = App { sample: false, bound: "me@example.test", seconds: 100 }
+        s.sync.verified = true
+        let need = PhotoNeed { key: "alex@example.test", cached: false, external: true, company: "example.test" }
+        assert !resolve_portraits(mut s, [need.clone()]) && s.photos.pending.is_empty()
+        s.photos.directory_ready = true
+        s.prefs.public_photos = false
+        assert !resolve_portraits(mut s, [need.clone()]) && s.photos.pending.is_empty()
+        s.prefs.public_photos = true
+        need.external = false
+        assert !resolve_portraits(mut s, [need.clone()]) && s.photos.pending.is_empty()
+        need.external = true
+        assert !resolve_portraits(mut s, [need.clone(), need.clone()])
+        assert s.photos.pending.len() == 1
+        let req = s.photos.pending[0]
+        assert req.url.starts_with("https://gravatar.com/avatar/") && !req.url.contains("example.test")
+        assert req.url.ends_with("?s=64&d=404&r=g") && req.rank == 1
+        assert !logo_domain("gmail.com") && !logo_domain("malformed.com/../") && logo_domain("company.org")
+    }
+}
+
+test "a full thumbnail cache keeps the signed-in user and evicts the oldest sender" {
+    let photos = Portraits {}
+    for i in 0..PHOTO_LIMIT {
+        let rank: u64 = if i == 0 { 4 } else { 3 }
+        photos.book.entries.push(PhotoRecord { key: "$i@example.com", stamp: "stamp", rank, refreshed: i.to_i64() })
+    }
+    assert next_photo_index(photos, "new@example.com") == 1
+    photos.lookup.put("9@example.com", 9)
+    assert next_photo_index(photos, "9@example.com") == 9
+}
+
+test "company marks match trusted domain labels and keep lookalikes generic" {
+    assert mark_for("email.notifications.github.com") == "brand-github"
+    assert mark_for(sender_domain("support@GitHubSupport.com")) == "brand-github"
+    assert mark_for("admin.stripe.com") == "brand-stripe"
+    assert mark_for("billing.dodopayments.com") == "brand-dodopayments"
+    assert mark_for("notgithubsupport.com").is_empty()
+    let support = plan_mail()
+    support.sender = "GitHub Support"
+    support.address = "support@githubsupport.com"
+    assert impersonated_brand(support).is_empty()
+    support.address = "support@evilgithubsupport.com"
+    assert !impersonated_brand(support).is_empty()
+    assert mark_for("githubsupport.com.example.org").is_empty()
+    assert mark_for("billing-dodopayments.com").is_empty()
+    assert mark_for(sender_domain("status@updates.amazon.in")) == "brand-amazon"
+    assert mark_for("news.swiggy.in") == "brand-swiggy"
+    assert mark_for("flipkart.com") == "brand-flipkart"
+    assert mark_for("billing.netflíx.com").is_empty()
+    assert mark_for("stripe.com.example.org").is_empty()
+    assert mark_for("notgithub.com").is_empty()
+    assert mark_for("gmail.com").is_empty()
+    assert mark_for("outlook.com").is_empty()
+    assert mark_for("fakeamazon.com").is_empty()
+}
+
+test "company icons are domain only, separately authorized, coalesced and bounded" {
+    provide { Platform } {
+        let s = App { sample: false, bound: "me@example.test", seconds: 100 }
+        s.sync.verified = true
+        s.photos.directory_ready = true
+        s.prefs.company_icons = false
+        let need = PhotoNeed { key: "@company.org", external: true, company: "company.org", cached: false }
+        assert !resolve_portraits(mut s, [need.clone()]) && s.photos.pending.is_empty()
+        s.prefs.public_photos = false
+        s.prefs.company_icons = true
+        assert photo_allowed(s, 0) && !photo_allowed(s, 1)
+        assert !resolve_portraits(mut s, [need.clone(), need.clone()])
+        assert s.photos.pending.len() == 1
+        assert s.photos.pending[0].kind == .Logo && s.photos.pending[0].rank == 0
+        assert s.photos.pending[0].url == "https://a.favicon.im/company.org?larger=true&throw-error-on-404=true"
+        s.photos.pending.clear()
+        s.photos.failed.put("@company.org", 200)
+        assert !resolve_portraits(mut s, [need.clone()]) && s.photos.pending.is_empty()
+        s.seconds = 300
+        need.external = false
+        assert !resolve_portraits(mut s, [need.clone()]) && s.photos.pending.is_empty()
+        for domain in ["gmail.com", "127.0.0.1", "localhost", "me.home.arpa", "corp.internal", "lan.local",
+            "x@domain.org", "xx/domain.org", "-invalid.org", "user.example", "a..b.org", "githubsupport.com", "stripe.com"] {
+            let bad = PhotoNeed { key: "@$domain", external: true, company: domain.clone(), cached: false }
+            assert !resolve_portraits(mut s, [move bad]) && s.photos.pending.is_empty()
+        }
+        // Consent for one source never authorizes sending a key to another.
+        s.photos.logo_key = "pk_fixture_only"
+        assert !company_icons_enabled(s) && !resolve_portraits(mut s, [need.clone()])
+        s.prefs.public_photos = true
+        need.external = true
+        assert !resolve_portraits(mut s, [move need]) && s.photos.pending.len() == 1
+        assert s.photos.pending[0].url.starts_with("https://img.logo.dev/company.org?")
+    }
+}
+
+test "name lookup includes people without photos, respects saved names and ends with the account" {
+    provide { Network } {
+        let s = App { bound: "me@example.test", sample: false }
+        let job = PhotoRequest { kind: .Contacts, url: people_url(false, "") }
+        assert job.url.contains("emailAddresses%2Cphotos%2Cnames") && people_url(true, "").contains("names")
+        let data = std.json.Cursor.new(r#"{"connections":[{"names":[{"displayName":"Alias"},{"displayName":"Morgan Patel","metadata":{"primary":true}}],"emailAddresses":[{"value":"M@example.test"},{"value":"m@work.test"},{"value":"bad"},{"value":"me@example.test"}]},{"names":[{"displayName":"bad\nname"}],"emailAddresses":[{"value":"no-name@example.test"}]}],"nextPageToken":"continue"}"#)
+        let _ = directory_reply(mut s, job, data)
+        assert s.photos.sources.is_empty() && s.photos.directory.people.len() == 3 && s.photos.pending.len() == 1
+        assert directory_label(s.photos.directory.people[0]) == "Morgan Patel" && directory_label(s.photos.directory.people[2]).is_empty()
+        directory_address(mut s.photos.directory, "Wrong", "m@example.test", 2)
+        assert s.photos.directory.people.len() == 3 && directory_label(s.photos.directory.people[0]) == "Morgan Patel"
+        cancel_photos(mut s)
+        assert s.photos.directory.people.is_empty() && s.photos.directory.slots.is_empty()
+        s.prefs.contact_photos = false
+        let ignored = std.json.Cursor.new(r#"{"connections":[{"emailAddresses":[{"value":"m@example.test"}]}]}"#)
+        let _ = directory_reply(mut s, job, ignored)
+        assert s.photos.directory.people.is_empty()
+    }
+}

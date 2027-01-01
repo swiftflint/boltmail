@@ -1,0 +1,231 @@
+namespace boltmail
+
+priv fn chip_name(s: App, address: str) -> str {
+    for person in s.aid.chosen {
+        if person.email.eq_ignore_ascii_case(address) && !person.name.is_empty() { return person.name.clone() }
+    }
+    if !s.draft.in_reply_to.is_empty() && active_context(s) is .Some(i) {
+        let m = s.store.mail[i]
+        if m.verified && !m.auth_failed && m.address.eq_ignore_ascii_case(address) { return m.sender.clone() }
+    }
+    address.clone()
+}
+
+priv fn address_tokens(s: App, mut f: Frame, field: u64, r: Rect) needs { Window } {
+    let p = f.p
+    let parts = s.form.fields[field].split(",")
+    let x = r.x
+    let cy = r.y + r.h / 2
+    hit(mut f, r, .Field(field))
+    if f.hover == .Field(field) { hint(mut f, s.form.fields[field], x + 64, cy) }
+    for i in 0..parts.len() {
+        let address = parts[i].trim()
+        if address.is_empty() { continue }
+        let space = r.x + r.w - x
+        let more = i + 1 < parts.len()
+        let name = chip_name(s, address)
+        let width = Window.measure(name, 13, 490) + 52
+        if space < 92 || i > 0 && width > space && more {
+            let count = parts.len() - i
+            label("+$count", x + 2, cy, space, 12, numerals(), p.secondary)
+            break
+        }
+        let w = std.num.min(space - (if more { 39 } else { 0 }), width)
+        let token = rect(x, cy - 14, w, 28)
+        let remove = Action.RemoveRecipient(field, i)
+        let hover = f.hover == remove || f.hover == .Field(field)
+        tint(token, 14, p.ink, if hover { 24 } else { 13 })
+        person_avatar(s, mut f, name, address, false, x + 14, cy, 20)
+        label(name, x + 29, cy, w - 51, 13, 490, p.ink)
+        let close = rect(x + w - 22, cy - 12, 22, 24)
+        glyph("x", x + w - 12, cy, 11, if f.hover == remove { p.ink } else { p.icon })
+        hit(mut f, close, remove)
+        if f.hover == remove { hint(mut f, "Remove $address", close.x, cy) }
+        x += w + 6
+    }
+}
+
+priv fn copy_address_control(mut f: Frame, x: i64, cy: i64, title: str, action: Action) needs { Window } {
+    let area = rect(x, cy - 14, 34, 28)
+    let heat = warmth(f, action)
+    tint(area, 7, f.p.ink, tween(0, 17, heat) + tween(0, 22, pressure(f, action)))
+    center(title, x, cy, 34, 13, 520, hover_color(f.p.secondary, f.p.ink, heat))
+    hit(mut f, area, action)
+}
+
+priv fn compose_fields(s: App, mut f: Frame, body: Rect, top: i64, active: bool) needs { Window } {
+    let p = f.p
+    let x = body.x
+    let end = body.x + body.w
+    let y = top
+    let height = address_height(s)
+    let stage = compose_stage(s)
+    for i in 0..4 {
+        if i > 0 && i < 3 && !s.cc_open || i == 3 && stage == .People { continue }
+        let toggle = i == 0 && !s.cc_open
+        let subject = i == 3
+        let gutter: i64 = if subject { 62 } else if s.cc_open { 37 } else { 29 }
+        let width = body.w - gutter - (if toggle { 70 } else { 0 })
+        let field = rect(x + gutter, y, width, height)
+        let cy = y + height / 2
+        if subject { label("Subject", x, cy, gutter, 13, 450, p.muted) }
+        else { label((["To", "Cc", "Bcc"])[i], x, cy, gutter, 13, 450, p.muted) }
+        if gutter > 0 { hit(mut f, rect(x, y, gutter, height), .Field(i)) }
+        if !subject && s.form.focus != i && !s.form.fields[i].is_empty() && addresses(s.form.fields[i]) {
+            address_tokens(s, mut f, i, field)
+        } else {
+            let placeholder = if !subject { "Name or email address" }
+                else if stage == .Topic { "Create or search conversations…" } else { "Add a subject" }
+            entry(mut f, s.form, i, field, placeholder, 14, if subject && stage == .Body { 540 } else { 430 }, active)
+        }
+        if toggle {
+            copy_address_control(mut f, end - 68, cy, "Cc", .GuestFields)
+            copy_address_control(mut f, end - 34, cy, "Bcc", .BlindCopy)
+        }
+        tint(rect(x, y + height - 1, body.w, 1), 0, p.ink, if f.dark { 13 } else { 19 })
+        y += height
+    }
+}
+
+priv fn recent_people(s: App, mut f: Frame, area: Rect) needs { Window } {
+    let p = f.p
+    let x = area.x
+    let count = address_total(s)
+    let visible = std.num.min(count, recent_columns(area.w))
+    if visible == 0 { return }
+    let start = contact_first(s, visible)
+    let stop = std.num.min(count, start + visible)
+    let cy = area.y + 23
+    let footer = area.x + area.w
+    let pages = count > visible
+    let room = area.w - (if pages { 70 } else { 0 })
+    let recent = start < s.aid.people.len() && s.aid.people[start].when > 0
+    let title = if recent { "Recent contacts" } else { "Contacts" }
+    label(title, x, cy, room, 13, 500, p.secondary)
+    let gap = Window.measure(title, 13, 500) + 10
+    if indexing_contacts(s) && room - gap >= 120 {
+        label("Indexing contacts…", x + gap, cy, room - gap, 12, 430, p.icon)
+    } else if pages {
+        right("${start + 1}–$stop of ${sync_number(count)}", x + gap, cy, room - gap, 12, 470, p.secondary)
+    }
+    if pages {
+        let prev = if start == 0 { (count - 1) / visible * visible } else { start - visible }
+        tool(mut f, footer - 45, cy, "chevron-left", "Previous contacts", .RecipientPage(prev), p.icon)
+        tool(mut f, footer - 12, cy, "chevron-right", "More contacts", .RecipientPage(stop % count), p.icon)
+    }
+    for i in start..stop {
+        let limit = (area.x + area.w - x + 8) / (stop - i).to_i64() - 8
+        let person = address_at(s, i) ?? continue
+        let end = person.name.find(" ") ?? person.name.len()
+        let name = if end > 0 { person.name[0..end].clone() } else { person.email.clone() }
+        let keys = if !std.os.macos() { "Alt ${i - start + 1}" } else if account_total(s) < 2 { "⌘${i - start + 1}" } else { "" }
+        let key_w = if keys.is_empty() { 0i64 } else { Window.measure(keys, 11, 500) + 8 }
+        let width = std.num.min(limit, Window.measure(name, 13, 500) + key_w + 42)
+        let r = rect(x, area.y + 46, width, 28)
+        let action = Action.Recipient(i)
+        let over = f.hover == action || s.aid.choice == i.to_i64()
+        tint(r, 14, p.ink, if over { 30 } else { 14 })
+        let cy = r.y + 14
+        person_avatar(s, mut f, person.name, person.email, false, x + 14, cy, 20)
+        label(name, x + 29, cy, width - key_w - 38, 13, 500, p.ink)
+        if key_w > 0 {
+            let key_x = x + width - key_w - 5
+            tint(rect(key_x, cy - 9, key_w, 18), 6, p.ink, 15)
+            center(keys, key_x, cy, key_w, 11, 500, p.secondary)
+        }
+        if over { hint(mut f, person.email, x + width / 2, cy) }
+        hit(mut f, r, action)
+        x += width + 8
+    }
+}
+
+priv fn contact_rows(s: App, mut f: Frame, r: Rect) needs { Window } {
+    let p = f.p
+    let visible = std.num.min(address_total(s).to_i64(), std.num.max(1, (r.h - 12) / 44))
+    if visible < 1 { return }
+    let first = contact_first(s, visible.to_u64())
+    let total = address_total(s)
+    let stop = std.num.min(total, first + visible.to_u64())
+    if total > visible.to_u64() {
+        let span = visible * 44 - 4
+        let thumb = std.num.max(15, span * visible / total.to_i64())
+        let last = (total - 1) / visible.to_u64() * visible.to_u64()
+        let offset = (span - thumb) * first.to_i64() / last.to_i64()
+        tint(rect(r.x + r.w - 5, r.y + 8 + offset, 3, thumb), 1, p.ink, 54)
+    }
+    for i in first..stop {
+        let person = address_at(s, i) ?? continue
+        let row = rect(r.x + 6, r.y + 6 + (i - first).to_i64() * 44, r.w - 12, 44)
+        let cy = row.y + 22
+        let action = Action.Recipient(i)
+        if f.hover == action || s.aid.choice == i.to_i64() { tint(row, 8, p.ink, 18) }
+        person_avatar(s, mut f, person.name, person.email, false, row.x + 25, cy, 28)
+        label(person.name, row.x + 50, cy - 9, row.w - 80, 13, 540, p.ink)
+        label(person.email, row.x + 50, cy + 10, row.w - 80, 12, 410, p.secondary)
+        if s.aid.choice == i.to_i64() { glyph("corner-down-left", row.x + row.w - 17, cy, 14, p.secondary) }
+        hit(mut f, row, action)
+    }
+}
+
+priv fn address_matches(s: App, mut f: Frame, body: Rect, top: i64) needs { Window } {
+    let y = top + address_height(s) * (1 + s.form.focus.to_i64()) + 5
+    let visible = std.num.max(1, std.num.min(address_total(s).to_i64(), (s.h - y - 28) / 44))
+    let r = rect(body.x + 24, y, std.num.min(440, body.w - 24), visible * 44 + 12)
+    hit(mut f, r, .Background)
+    let native = floating(mut f, r, 13, true)
+    contact_rows(s, mut f, r)
+    finish_glass(native)
+}
+
+priv fn next_row(mut f: Frame, area: Rect, label_text: str, action: Action, selected: bool) needs { Window } {
+    let p = f.p
+    let row = rect(area.x - 8, area.y + 7, area.w + 16, 36)
+    let cy = row.y + 18
+    let available = selected || f.hover == action
+    if available { tint(row, 9, p.ink, if f.hover == action { 24 } else { 13 }) }
+    glyph("plus", area.x + 8, cy, 15, p.secondary)
+    label(label_text, area.x + 26, cy, area.w - 58, 13, 480, p.ink)
+    glyph("corner-down-left", area.x + area.w - 10, cy, 14, p.secondary)
+    hit(mut f, row, action)
+}
+
+priv fn draw_people(s: App, mut f: Frame, area: Rect) needs { Window } {
+    if recent_choices(s) { recent_people(s, mut f, area) }
+    else if inline_matches(s) {
+        contact_rows(s, mut f, rect(area.x - 15, area.y, area.w + 30, area.h))
+    } else if indexing_contacts(s) && s.form.fields[0].is_empty() {
+        glyph("users", area.x + 10, area.y + 25, 16, f.p.secondary)
+        label("Indexing contacts…", area.x + 30, area.y + 25, area.w - 30, 13, 450, f.p.secondary)
+    } else {
+        let title = if s.form.fields[0].is_empty() { "Add a subject" } else { "Continue to subject" }
+        next_row(mut f, area, title, .Field(3), false)
+    }
+}
+
+priv fn draw_topics(s: App, mut f: Frame, area: Rect) needs { Window } {
+    let p = f.p
+    let subject = s.form.fields[3].trim()
+    let title = if subject.is_empty() { "Write without a subject" } else { "New conversation  ·  $subject" }
+    next_row(mut f, area, title, .WriteBody, s.aid.topic_choice < 0 && !subject.is_empty())
+    if s.aid.matches.is_empty() { return }
+    let y = area.y + 83
+    let visible = std.num.min(s.aid.matches.len().to_i64(), std.num.max(1, (area.h - 85) / 36))
+    let start = std.num.max(0, s.aid.topic_choice - visible + 1).to_u64()
+    label("Continue conversation", area.x, y - 17, area.w, 13, 460, p.secondary)
+    for i in start..start + visible.to_u64() {
+        let thread = s.aid.matches[i]
+        let row = rect(area.x - 8, y, area.w + 16, 34)
+        let cy = y + 17
+        let action = Action.ContinueThread(i)
+        let selected = s.aid.topic_choice == i.to_i64()
+        if selected || f.hover == action { tint(row, 8, p.ink, 18) }
+        glyph(if selected { "corner-down-left" } else { "clock" }, area.x + 8, cy, 14, p.secondary)
+        label(thread.subject, area.x + 28, cy, area.w - 122, 13, 500, p.ink)
+        right(timestamp_text(thread.when, s.now), area.x + area.w - 86, cy, 86, 12, 400, p.secondary)
+        hit(mut f, row, action)
+        y += 36
+    }
+    if area.y + area.h - y >= 32 {
+        center("Use the arrow keys to navigate", area.x, area.y + area.h - 20, area.w, 12, 420, p.muted)
+    }
+}

@@ -1,0 +1,120 @@
+namespace boltmail
+
+priv extern service Network {
+    fn mail_lane(lane: i32) -> i32 = "bm_mail_lane"
+    fn listen() -> i32 = "bm_listen"
+    fn submit(kind: i32, method: [u8], url: [u8], body: [u8], token: [u8], etag: [u8]) -> i32 = "bm_submit"
+    fn cancel() = "bm_cancel"
+    fn status() -> i32 = "bm_status"
+    fn retry_after() -> i64 = "bm_retry_after"
+    fn size() -> u64 = "bm_size"
+    fn collect(mut out: [u8]) -> u64 = "bm_collect"
+    fn standby_submit(kind: i32, method: [u8], url: [u8], body: [u8], token: [u8]) -> i32 = "bm_standby_submit"
+    fn standby_cancel() = "bm_standby_cancel"
+    fn standby_status() -> i32 = "bm_standby_status"
+    fn standby_retry_after() -> i64 = "bm_standby_retry_after"
+    fn standby_size() -> u64 = "bm_standby_size"
+    fn standby_collect(mut out: [u8]) -> u64 = "bm_standby_collect"
+    fn imap_background(background: i32) = "bm_imap_background"
+    fn imap_cancel() = "bm_imap_cancel"
+    fn imap_hint() -> i32 = "bm_imap_hint"
+    fn imap_status() -> i32 = "bm_imap_status"
+    fn imap_size() -> u64 = "bm_imap_size"
+    fn imap_collect(mut out: [u8]) -> u64 = "bm_imap_collect"
+    fn receipt_cancel() = "bm_receipt_cancel"
+    fn receipt_status() -> i32 = "bm_receipt_status"
+    fn receipt_collect(mut out: [u8]) -> u64 = "bm_receipt_collect"
+    fn registration_status() -> i32 = "bm_registration_status"
+    fn registration_collect(mut out: [u8]) -> u64 = "bm_registration_collect"
+    fn model_end() = "bm_model_end"
+    fn close_programs() = "bm_close_programs"
+    fn model_status() -> i32 = "bm_model_status"
+    fn model_pending() -> u64 = "bm_model_pending"
+    fn model_read(mut out: [u8]) -> u64 = "bm_model_read"
+    fn model_size() -> u64 = "bm_model_size"
+    fn model_collect(mut out: [u8]) -> u64 = "bm_model_collect"
+    fn model_cancel() = "bm_model_cancel"
+    fn media_cancel() = "bm_media_cancel"
+    fn media_status() -> i32 = "bm_media_status"
+    fn picture_budget(pixels: i32) = "bm_picture_budget"
+    fn picture_finish(slot: i32, portrait: i32) -> u64 = "bm_picture_finish"
+    fn picture_clear() = "bm_picture_clear"
+    fn preview_clear(large_only: i32) = "bm_preview_clear"
+    fn preview_cancel() = "bm_preview_cancel"
+    fn preview_status() -> i32 = "bm_preview_status"
+    fn preview_finish(slot: i32) -> u64 = "bm_preview_finish"
+    fn preview_text(mut out: [u8]) -> u64 = "bm_preview_text"
+    fn photo_cancel() = "bm_photo_cancel"
+    fn photo_status() -> i32 = "bm_photo_status"
+    fn photo_retry_after() -> i64 = "bm_photo_retry_after"
+    fn photo_size() -> u64 = "bm_photo_size"
+    fn photo_collect(mut out: [u8]) -> u64 = "bm_photo_collect"
+    fn push_cancel() = "bm_push_cancel"
+    fn push_status() -> i32 = "bm_push_status"
+    fn push_size() -> u64 = "bm_push_size"
+    fn push_collect(mut out: [u8]) -> u64 = "bm_push_collect"
+}
+
+priv struct Reply { status: i32, data: str, retry_after: i64 = 0 }
+
+priv fn reply_body_length(status: i32, size: u64, keep_partial: bool) -> u64 {
+    if status >= 200 && status < 300 || (status == 400 || status == 401 || status == 403) && size <= 16384 ||
+        keep_partial && size <= 262144 { size } else { 0u64 }
+}
+
+priv fn collect_reply() -> Option<Reply> needs { Network } {
+    collect_reply_for(false)
+}
+
+priv fn collect_reply_for(keep_partial: bool) -> Option<Reply> needs { Network } {
+    let status = Network.status()
+    if status == 0 { return .None }
+    let retry_after = Network.retry_after()
+    // OAuth errors distinguish a missing client secret from an expired code.
+    // Read only small error envelopes and never display provider text.
+    // For MarkRead, preserve bounded provider confirmation lists across all
+    // failure statuses, including negative transport statuses.
+    let length = reply_body_length(status, Network.size(), keep_partial)
+    if length == 0 {
+        let empty: Vec<u8> = []
+        let _ = Network.collect(mut empty)
+        return .Some(Reply { status, data: "", retry_after })
+    }
+    let bytes = Vec.with_capacity_u8(length)
+    let at: u64 = 0
+    while at < length {
+        let end = std.num.min(at + 65536, length)
+        bytes.resize_u8(end, 0)
+        let n = Network.collect(mut bytes.slice_mut(at, end))
+        if n != end - at {
+            let empty: Vec<u8> = []
+            let _ = Network.collect(mut empty)
+            return .Some(Reply { status: -1, data: "" })
+        }
+        at += n
+    }
+    .Some(Reply { status, data: std.Vec.into_str(move bytes) ?? "", retry_after })
+}
+
+priv fn request_error(code: i32) -> str {
+    match code {
+        -2 => "Sign-in cancelled or timed out.",
+        -3 => "This message exceeds the download limit. Open it in Gmail.",
+        -4 => "The system HTTPS library is unavailable.",
+        -5 => "The attachment was incomplete. Try again.",
+        -6 => "Couldn’t save the attachment. Choose another destination.",
+        400 => "This action isn’t supported by your provider.",
+        401 => "Sign in again to continue syncing.",
+        403 => "Check the permissions for this account.",
+        404 => "This item is no longer available.",
+        409 | 412 => "This changed elsewhere. Refresh before editing it.",
+        413 => MAIL_SIZE_ERROR,
+        429 => "Too many requests. Wait a moment and try again.",
+        _ if code >= 500 => "The service is temporarily unavailable.",
+        _ => "Couldn’t connect. Check your network and try again."
+    }
+}
+
+priv fn write_error(code: i32) -> str {
+    if code == 429 { "The provider didn’t confirm this change. Check its status before retrying." } else { request_error(code) }
+}

@@ -1,0 +1,36 @@
+<div class="setup">
+  <h1>Your <em>mail server</em></h1>
+  <nav class="provider-nav" aria-label="Account guides">
+    <a href="/setup"><img width="16" height="16" src="/icons/google.svg" alt="">Google</a><a href="/outlook"><img width="16" height="16" src="/icons/microsoft.svg" alt="">Microsoft</a><a href="/custom-mail" aria-current="page"><img width="17" height="17" src="/icons/mailbox.svg" alt="">Other mailbox</a>
+  </nav>
+  <p class="lead">Connect an existing mailbox using IMAP for incoming mail and SMTP for sending. You’ll need the server names and an app password from your email provider.</p>
+  <ol class="steps">
+    <li>
+      <h2>Find your connection details</h2>
+      <p>Look for <strong>Mail apps</strong> or <strong>IMAP and SMTP</strong> in your provider’s settings. Enable access and generate a separate app password for this device if available.</p>
+      <p class="hint">For hosted <a href="https://github.com/anomalyco/nightmail/blob/HEAD/docs/keys.md" target="_blank" rel="noopener noreferrer">Nightmail</a>, open SMTP &amp; IMAP → Inbox IMAP &amp; SMTP. Create an app password with both protocols for a permanent mailbox. Review Nightmail’s retention change before creating the first app password. A send-only key cannot open an inbox.</p>
+    </li>
+    <li>
+      <h2>Check both servers</h2>
+      <p>Choose <strong>Other mailbox</strong> in Boltmail. Enter your full email address and app password. Choose <strong>Find servers</strong> to look for published settings using only your email domain. Replace them if your provider lists different addresses.</p>
+      <pre><code>Incoming   imap.example.com:993
+Outgoing   smtp.example.com:465</code></pre>
+      <p>Use your provider’s hostnames. Port 993 and port 465 start encrypted. For STARTTLS, use port 143 for IMAP and port 587 for SMTP. The server must have a trusted certificate matching its hostname.</p>
+      <p class="hint">Hosted Nightmail uses <code>imap.nightmail.dev:993</code> and <code>smtp.nightmail.dev:465</code>. A self-hosted installation can use different hosts.</p>
+    </li>
+    <li>
+      <h2>Add calendars and contacts</h2>
+      <p>Open <strong>Advanced settings</strong> to change either username or add a CalDAV calendar and a CardDAV address book. Paste the full HTTPS collection URLs from your provider. Leave them blank to use mail alone.</p>
+      <p class="hint">Use only endpoints you trust with this account’s password. DAV uses your incoming username. If SMTP uses a different password, enter it under Outgoing password.</p>
+    </li>
+    <li>
+      <h2>Connect and verify</h2>
+      <p>Choose <strong>Connect account</strong>. Boltmail checks both mail servers before adding the account. If outgoing mail fails, check the SMTP port, username and permission to send.</p>
+    </li>
+  </ol>
+  <section class="finish">
+    <h2>Switch accounts</h2>
+    <p>Open your avatar and select <strong>Add account</strong>. Each mailbox has its own inbox. Swipe left or right over the sidebar to switch, or click a dot at the bottom. <strong>Mark all as read</strong> applies only to the selected account.</p>
+  </section>
+  <footer><a href="/">Back to Boltmail</a></footer>
+</div>

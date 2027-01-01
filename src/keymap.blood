@@ -1,0 +1,230 @@
+namespace boltmail
+
+@derive(std.Json)
+priv struct KeyOverride { id: str, key: i64, mods: i64 }
+
+@derive(Copy, Eq)
+priv struct Chord { key: i64 = 0, mods: i64 = 0 }
+
+priv struct ShortcutEditor {
+    search: Form = Form { fields: [""] }, changed: bool = false, focus: i64 = -1,
+    held: i64 = 0, results: Vec<u64> = [], filtered: bool = false,
+    recording: i64 = -1, candidate: Chord = Chord {}, conflict: str = "", error: str = "",
+    reset: bool = false, last: i64 = -1, revision: u64 = 0, menu_dirty: bool = true
+}
+
+priv fn key_scope(s: App) -> i64 {
+    if s.popup == .Find { return IN_FIND }
+    if s.popup == .Order { return IN_ORDER }
+    if s.popup == .Preview { return IN_PREVIEW }
+    if s.popup == .Appointment { return IN_APPOINTMENT }
+    if s.popup != .None { return 0 }
+    if s.chat.open && (s.chat.focus || floating_chat(s)) { return IN_CHAT }
+    match s.page {
+        .Mail => if s.searching && s.menu_choice != -2 && s.picks.ids.is_empty() { IN_SEARCH } else { IN_LIST },
+        .Reader => IN_READER, .Calendar => IN_CALENDAR, .Lists => IN_LISTS,
+        .Review => IN_REVIEW, .Deliveries => IN_DELIVERIES, .Compose => IN_COMPOSE,
+        .Edit => IN_EVENT, .Settings | .Help => IN_SETTINGS
+    }
+}
+
+// Native menu tags always refer to the original command, even when its
+// displayed key equivalent changes after a second account is added.
+priv fn menu_chord(b: Shortcut) -> Chord { Chord { key: b.key, mods: b.mods } }
+
+priv fn key_default(s: App, b: Shortcut) -> Chord {
+    if account_total(s) > 1 {
+        if b.action is .UseAccount(i) {
+            if i < account_total(s) { return Chord { key: 49 + i.to_i64(), mods: CTRL } }
+        }
+        if b.action is .Inbox | .Calendar | .Review {
+            return Chord { key: b.key, mods: CTRL | (if std.os.macos() { ALT } else { SHIFT }) }
+        }
+    }
+    menu_chord(b)
+}
+
+priv fn available_key(s: App, b: Shortcut) -> bool {
+    if b.action is .UseAccount(i) { return account_total(s) > 1 && i < account_total(s) }
+    true
+}
+
+priv fn key_for(s: App, b: Shortcut) -> Chord {
+    if !available_key(s, b) { return Chord {} }
+    for v in s.prefs.shortcuts { if v.id == b.id { return Chord { key: v.key, mods: v.mods } } }
+    let c = key_default(s, b)
+    // An explicit binding wins when adding or removing a mailbox changes
+    // the defaults. Leave the user's other screen-specific chords alone.
+    if b.action is .UseAccount(_) | .Inbox | .Calendar | .Review {
+        for v in s.prefs.shortcuts {
+            if v.key != c.key || v.mods != c.mods { continue }
+            for other in SHORTCUTS {
+                if other.id == v.id && other.scope & b.scope != 0 && available_key(s, other) { return Chord {} }
+            }
+        }
+    }
+    c
+}
+
+priv fn binding_for(s: App, id: str) -> Chord {
+    for b in SHORTCUTS { if b.id == id { return key_for(s, b) } }
+    Chord {}
+}
+
+priv fn key_name(key: i64) -> str {
+    if key >= 266 && key <= 276 { return "F${key - 264}" }
+    if key >= 33 && key <= 126 {
+        let c = if key >= 97 && key <= 122 { key - 32 } else { key }
+        let bytes = [c.to_u8()]
+        return std.text.from_utf8_slice(bytes) ?? ""
+    }
+    match key {
+        8 => if std.os.macos() { "⌫" } else { "Backspace" }, 9 => "Tab", 13 => "Return", 27 => "Esc",
+        32 => "Space", 127 => "Delete", 256 => "←", 257 => "→", 258 => "↑", 259 => "↓",
+        260 => "Home", 261 => "End", 262 => "PgUp", 263 => "PgDn", 264 => "F1", 265 => "Menu", _ => ""
+    }
+}
+
+priv fn chord_name(chord: Chord) -> str {
+    if chord.key == 0 { return "" }
+    let mac = std.os.macos()
+    let prefix = ""
+    if !mac && chord.mods & CTRL != 0 { prefix = "Ctrl+" }
+    if chord.mods & ALT != 0 { prefix.push(if mac { "⌥" } else { "Alt+" }) }
+    if chord.mods & SHIFT != 0 { prefix.push(if mac { "⇧" } else { "Shift+" }) }
+    if mac && chord.mods & CTRL != 0 { prefix.push("⌘") }
+    "$prefix${key_name(chord.key)}"
+}
+
+priv fn shortcut_hint(s: App, id: str) -> str { chord_name(binding_for(s, id)) }
+
+// Bare keys remain text in every editor, even if they are assigned to a
+// workspace command. Reserve clipboard, undo, selection and caret controls.
+priv fn editor_chord(c: Chord) -> bool {
+    if c.key == HELP || c.key >= 266 && c.key <= 276 { return true }
+    if c.key == DOWN && c.mods == ALT { return true }
+    if c.mods & CTRL == 0 { return false }
+    if c.key == 8 || c.key == 127 || c.key >= LEFT && c.key <= PAGE_DOWN { return false }
+    if c.mods == CTRL && (c.key == 97 || c.key == 99 || c.key == 118 || c.key == 120 || c.key == 121 || c.key == 122) { return false }
+    !(c.mods == (CTRL | SHIFT) && (c.key == 122 || c.key == 118))
+}
+
+priv fn key_problem(b: Shortcut, c: Chord) -> str {
+    let ctrl = c.mods & CTRL != 0
+    let alt = c.mods & ALT != 0
+    if c.key == 27 || c.key == 9 && !ctrl || c.key == 113 && ctrl ||
+        c.key == 32 && ctrl || c.key == 268 && alt ||
+        std.os.macos() && ctrl && (c.key == 104 || c.key == 109 && c.mods == CTRL || c.key == LEFT || c.key == RIGHT) {
+        return "Reserved by the app or system"
+    }
+    if c.key == 0 || key_name(c.key).is_empty() { return "Try a letter, number or function key" }
+    if ctrl && (c.key == 99 || c.key == 118 || c.key == 120) && c.mods == CTRL { return "Reserved for copy, paste and cut" }
+    if alt && (!ctrl && c.key < 127 || ctrl && std.os.windows()) { return "Try a shortcut without Alt" }
+    if b.action == .FocusControls && !editor_chord(c) { return "Use a function key or a modified shortcut" }
+    if b.scope == IN_CHAT && c.key == 13 && c.mods == 0 { return "" }
+    if b.scope & (IN_COMPOSE | IN_EVENT | IN_CHAT | IN_SEARCH | IN_FIND) != 0 && b.scope & BROWSING == 0 && !editor_chord(c) {
+        return if std.os.macos() { "Include ⌘ to keep typing safe" } else { "Include Ctrl to keep typing safe" }
+    }
+    ""
+}
+
+priv fn matches_key(s: App, b: Shortcut, c: Chord, scope: i64, menu: bool) -> bool {
+    if b.scope & scope == 0 {
+        if scope != 0 || b.scope != ALL_VIEWS || !editor_chord(c) { return false }
+    }
+    if menu { return menu_chord(b) == c }
+    if b.key != c.key && s.prefs.shortcuts.is_empty() && !(b.action is .UseAccount(_)) { return false }
+    key_for(s, b) == c
+}
+
+priv fn key_index(s: App, scope: i64, c: Chord, menu: bool) -> Option<u64> {
+    if c.key == 0 { return .None }
+    let ask = scope == IN_CHAT && c.key == 13 && c.mods == 0
+    if !ask && scope & (IN_COMPOSE | IN_EVENT | IN_SEARCH | IN_CHAT | IN_FIND) != 0 && !editor_chord(c) { return .None }
+    for i in 0..SHORTCUTS.len() {
+        if matches_key(s, SHORTCUTS[i], c, scope, menu) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn key_conflict(s: App, i: u64, c: Chord) -> str {
+    if c.key == 0 || i >= SHORTCUTS.len() { return "" }
+    let names = ""
+    for j in 0..SHORTCUTS.len() {
+        if i != j && SHORTCUTS[j].scope & SHORTCUTS[i].scope != 0 && key_for(s, SHORTCUTS[j]) == c {
+            if !names.is_empty() { names.push(", ") }
+            names.push(SHORTCUTS[j].title)
+        }
+    }
+    names
+}
+
+priv fn assign_key(mut s: App, b: Shortcut, c: Chord) {
+    s.prefs.shortcuts.retain { v => v.id != b.id }
+    if c != key_default(s, b) {
+        s.prefs.shortcuts.push(KeyOverride { id: b.id.clone(), key: c.key, mods: c.mods })
+    }
+}
+
+priv fn replace_key(mut s: App, i: u64, c: Chord) {
+    if i >= SHORTCUTS.len() { return }
+    if c.key != 0 {
+        for j in 0..SHORTCUTS.len() {
+            if j != i && SHORTCUTS[j].scope & SHORTCUTS[i].scope != 0 && key_for(s, SHORTCUTS[j]) == c {
+                assign_key(mut s, SHORTCUTS[j], Chord {})
+            }
+        }
+    }
+    assign_key(mut s, SHORTCUTS[i], c)
+}
+
+// Synchronize native state only on a screen or binding change. Recording
+// observes modifier transitions in this window and installs no global hook.
+priv fn sync_key_host(mut s: App, mut frame: Frame) needs { Window } {
+    let capture = s.popup == .Shortcut && !s.keys.reset
+    if capture != frame.recording_keys {
+        frame.recording_keys = capture
+        Window.command(if capture { 7 } else { 8 })
+    }
+    if !std.os.macos() || !s.keys.menu_dirty && frame.menu_page == s.page { return }
+    frame.menu_page = s.page
+    s.keys.menu_dirty = false
+    for id in ["settings", "new", "save", "close-tab", "close-window", "search", "inbox",
+        "calendar", "review", "sidebar", "refresh", "help-alt"] {
+        for b in SHORTCUTS {
+            if b.id != id { continue }
+            let c = if id == "save" && s.page == .Edit { binding_for(s, "save-event") } else { key_for(s, b) }
+            Window.menu_binding(b.key, b.mods, c.key, c.mods)
+            break
+        }
+    }
+}
+
+priv fn action_chord(s: App, a: Action, scope: i64) -> Chord {
+    if a == .None { return Chord {} }
+    let id = match a {
+        .Reply => "reply", .ReplyAll => "reply-all", .Forward => "forward",
+        .Change(.Read) | .Change(.Unread) => "read", .Change(.Trash) => "trash",
+        .Change(.Star) | .Change(.Unstar) | .QuickStar(_) => "star",
+        .Change(.Archive) | .Change(.Inbox) | .Change(.Restore) => "archive",
+        .Change(.Spam) => "spam", .Tags => "tag", .Move => "move", .Snooze => "snooze",
+        .FromMail => "event-mail", .WebMail => "web", .EditDraft => "edit-draft",
+        .Mute => "mute", .Prioritize => "priority", .More(_) => "more",
+        .ChatSend => "ask", .OpenArrival(_) => "arrival", .DraftAssist => "draft-assist",
+        .Undo | .CancelSend => "undo", .SearchAll => "find-gmail",
+        .CloseMail | .CloseCalendar | .CloseDraft(_) if current_tab_close(s) == a => "close-tab",
+        _ => ""
+    }
+    for b in SHORTCUTS {
+        if b.scope & scope == 0 || (b.action != a && b.id != id) { continue }
+        let c = key_for(s, b)
+        if c.key != 0 { return c }
+    }
+    Chord {}
+}
+
+priv fn action_hint(s: App, action: Action, title: str) -> str {
+    let c = action_chord(s, action, key_scope(s))
+    if c.key == 0 { return title.clone() }
+    "$title  ·  ${chord_name(c)}"
+}

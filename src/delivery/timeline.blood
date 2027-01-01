@@ -1,0 +1,32 @@
+namespace boltmail
+
+priv struct DeliveryTimeline {
+    labels: Vec<str>,
+    current: u64 = 0
+}
+
+// Keep one place for the most recent date change even after delivery.
+// Ending early omits steps that were never reached, e.g. Ordered → Cancelled.
+priv fn delivery_timeline(o: Order) -> DeliveryTimeline {
+    let path = DeliveryTimeline { labels: Vec.with_capacity(6) }
+    let stage = std.num.clamp(delivery_step(o), ORDERED, SHIPPED)
+    let change = std.num.clamp(o.rescheduled_after, ORDERED, stage)
+    let through = if closed_shipment(o) { stage } else { SHIPPED }
+    for i in 0..(through + 1).to_u64() {
+        let n = i.to_i64()
+        path.labels.push(stage_label(n))
+        if o.rescheduled_at != 0 && n == change { path.labels.push("Rescheduled") }
+        if n != stage { continue }
+        if pending_delivery(o) && !active_reschedule(o) {
+            match o.note {
+                "Delivery attempted" => path.labels.push("Attempted"),
+                "Delayed" | "Out for delivery" | "Reschedule needed" | "Delivery issue" => path.labels.push(o.note.clone()),
+                _ => {}
+            }
+        }
+        path.current = path.labels.len() - 1
+    }
+    if !pending_delivery(o) { path.current = path.labels.len() }
+    path.labels.push(if closed_shipment(o) { o.note.clone() } else { "Delivered" })
+    path
+}

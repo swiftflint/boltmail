@@ -1,0 +1,90 @@
+namespace boltmail
+
+priv fn gift_receipt() -> Mail {
+    parcel_mail("voucher", "orders.bitrefill.com", "2026-12-25", "Order #BIT413782 confirmed",
+        "Your order has been completed.\nProduct: Myntra India\nValue: ₹1,000\nView your gift card\nGift card code: TEST-NOT-A-REAL-CODE\nValid until: Jan 20, 2027")
+}
+
+test "a Bitrefill issue is one delivered digital card, with the original email but no courier or expiry in Calendar" {
+    let m = gift_receipt()
+    m.links = ["https://bitrefill.com/order/private-link"]
+    m.snippet = "Gift card code: TEST-NOT-A-REAL-CODE"
+    assert model_input(m, false).is_empty() && model_input(m, true).is_empty()
+    let day = date_key("2027-01-20") ?? return assert_failed()
+    let s = App { day, now: day * DAY, page: .Calendar, period: .Month, sample: false }
+    ingest_parcel(mut s, move m)
+    s.store = std.json.decode<Store>(cache_mailbox(s))?
+    rebuild_orders(mut s)
+    rebuild_calendar(mut s)
+    assert s.store.orders.len() == 1 && s.shown.is_empty()
+    let o = s.store.orders[0]
+    assert o.digital && o.stage == DELIVERED && delivery_section(o, s.now) == .Past
+    assert o.number == "BIT413782" && o.face_value == "₹1,000" && o.expires == day
+    assert voucher_description(o) == "Myntra India gift card" && delivery_badge(o) == "Delivered by email"
+    assert tracking_url(o).is_empty() && o.link.is_empty() && carrier_request(o).is_none() && o.start == 0
+    assert !std.json.encode(o).contains("TEST-NOT-A-REAL-CODE")
+    assert !agent_order(o).contains("TEST-NOT-A-REAL-CODE")
+    assert !std.json.encode(o).contains("private-link")
+    s.popup = .Order
+    s.order = 0
+    order_action(mut s, .Track)
+    assert s.page == .Reader && s.store.mail[s.current].id == "voucher"
+}
+
+test "repeated gift cards are separate purchases, pending payments stay pending and later issuance replaces processing" {
+    let s = App { sample: false }
+    let paid = gift_receipt()
+    let pending = paid.clone()
+    pending.when -= 5
+    pending.id = "pending"
+    pending.body = "Product: Myntra India\nPayment pending\nYour gift card will be sent by email"
+    ingest_parcel(mut s, pending.clone())
+    assert s.store.orders.len() == 1
+    assert delivery_badge(s.store.orders[0]) == "Processing" && delivery_section(s.store.orders[0], s.now) == .Awaiting
+    ingest_parcel(mut s, paid.clone())
+    assert s.store.orders.len() == 1 && s.store.orders[0].source == paid.id
+    assert delivery_section(s.store.orders[0], s.now) == .Past
+    let again = paid.clone()
+    again.id = "second"
+    again.subject = "Order #BIT413988 confirmed"
+    ingest_parcel(mut s, move again)
+    assert s.store.orders.len() == 2 && delivery_count(s.store.orders, .Past, s.now) == 2
+    pending.id = "stale"
+    pending.when += 200
+    ingest_parcel(mut s, move pending)
+    assert s.store.orders.len() == 2 && delivery_count(s.store.orders, .Past, s.now) == 2
+}
+
+test "only verified digital purchases qualify and physical receipts with a free promo never turn into gift cards" {
+    let m = gift_receipt()
+    m.body = "Product: Myntra India"
+    let o = extract_order(m, [], 0) ?? return assert_failed()
+    assert o.digital && o.stage == DELIVERED && o.face_value.is_empty() && o.expires == 0
+    let physical = flipkart_notice()
+    physical.body.push("\nItem: Raymond Cotton Blend Shirt\nYour coupon code: TEST-ONLY")
+    assert !(extract_order(physical, [], 0) ?? return assert_failed()).digital
+    for case in 0..5 {
+        let other = m.clone()
+        match case {
+            0 => { other.verified = false },
+            1 => { other.address = "no-reply@bitrefill.com.example" },
+            2 => { other.body.push("\nPhysical gift card\nShipping address: example") },
+            3 => { other.body.push("\nTracking ID: UPS012345") },
+            _ => { other.body.push("\nPhone top-up") }
+        }
+        let unseen = extract_order(other, [], 0) ?? return assert_failed()
+        assert !unseen.digital && unseen.stage != DELIVERED
+    }
+}
+
+test "a coupon can be fulfilled without a shared shipping number while a cancellation still wins" {
+    let m = parcel_mail("card", "example.test", "2026-12-25", "Your gift card is ready",
+        "Product: Example Music gift card PIN 39394591\nCard value: USD 40\nRedeem your gift card")
+    let o = extract_order(m, [], 0) ?? return assert_failed()
+    assert o.digital && o.stage == DELIVERED && o.face_value == "USD 40"
+    assert !std.json.encode(o).contains("39394591")
+    let cancelled = gift_receipt()
+    cancelled.subject = "Order #BIT413782 cancelled"
+    let c = extract_order(cancelled, [], 0) ?? return assert_failed()
+    assert c.digital && delivery_badge(c) == "Cancelled" && !pending_delivery(c)
+}

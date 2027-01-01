@@ -1,0 +1,292 @@
+namespace boltmail
+
+priv struct ServerFrame { line: str, data: Vec<u8> = [] }
+priv struct ServerFolder { name: str, role: str, epoch: u64 = 0 }
+priv struct SelectionInfo { folder: ServerFolder, count: u64, next: u64, modseq: u64 }
+
+priv fn server_quote(s: str) -> str fails { WireError } {
+    if s.is_empty() || s.len() > 4096 || !safe_header(s) { fail WireError { code: 400 } }
+    let text = s.replace("\\", "\\\\").replace("\"", "\\\"")
+    "\"$text\""
+}
+
+priv fn command_line(s: WireSocket, line: str) needs { WireIO } fails { WireError } {
+    if !safe_header(line) { fail WireError { code: 400 } }
+    wire_send(s, "$line\r\n")?
+}
+
+priv fn smtp_code(mut s: WireSocket) -> i32 needs { WireIO } fails { WireError } {
+    for _ in 0..128 {
+        let line = wire_line(mut s, 65536)?
+        if line.len() < 3 || !line.is_char_boundary(3) { fail WireError { code: -1 } }
+        if line.len() == 3 || line.byte(3) == 32 { return (std.num.parse_u64(line[0..3]) ?? 0).to_i32() }
+        if line.byte(3) != 45 { break }
+    }
+    fail WireError { code: -1 }
+}
+
+// Ports with an explicit upgrade never carry credentials until the
+// server agrees, the plaintext buffer is empty and the peer is verified.
+priv fn mail_socket(r: ProviderCall, smtp: bool) -> WireSocket needs { WireIO } fails { WireError } {
+    let target = wire_endpoint(mail_host(r.client,smtp), if smtp { 465 } else { 993 })?
+    let s = dial(r.job, target)?
+    let handle = s.handle
+    errdefer { WireIO.close(handle) }
+    let upgrade = if smtp { target.port == 25 || target.port == 587 } else { target.port == 143 }
+    if !upgrade { secure_socket(s)? }
+    if smtp {
+        if smtp_code(mut s)? != 220 { fail WireError { code: -1 } }
+        if upgrade {
+            command_line(s, "EHLO [127.0.0.1]")?
+            if smtp_code(mut s)? != 250 { fail WireError { code: -8 } }
+            command_line(s, "STARTTLS")?
+            if smtp_code(mut s)? != 220 { fail WireError { code: -7 } }
+        }
+    } else {
+        if !wire_line(mut s, 65536)?.starts_with("* OK") { fail WireError { code: -1 } }
+        if upgrade {
+            command_line(s, "T STARTTLS")?
+            if !wire_line(mut s, 65536)?.starts_with("T OK") { fail WireError { code: -7 } }
+        }
+    }
+    if upgrade { secure_socket(s)? }
+    move s
+}
+
+priv fn imap_response(mut s: WireSocket, max_line: u64) -> Vec<ServerFrame> needs { WireIO } fails { WireError } {
+    let frames: Vec<ServerFrame> = []
+    let total = 0u64
+    loop {
+        let line = wire_line(mut s, max_line)?
+        if line.starts_with("A ") {
+            let code = line.split_whitespace().get_cloned(1) ?? ""
+            if code == "NO" { fail WireError { code: 403 } }
+            if code != "OK" { fail WireError { code: 400 } }
+            if line.contains("[COPYUID ") || line.contains("[APPENDUID ") { frames.push(ServerFrame { line }) }
+            return move frames
+        }
+        if !line.starts_with("* ") || frames.len() >= 10000 { fail WireError { code: -1 } }
+        total += line.len()
+        if total > WIRE_LIMIT { fail WireError { code: -3 } }
+        let data: Vec<u8> = []
+        if line.ends_with("}") && (try line.rfind("{")) is .Ok(at) {
+            let length = std.num.parse_u64(line[at+1..line.len()-1]) ?? fail WireError { code: -1 }
+            if length > WIRE_LIMIT - total { fail WireError { code: -3 } }
+            let literal = std.bytes.Bytes.with_capacity(length)
+            wire_read(mut s, mut literal, length)?
+            total += length
+            if line.starts_with("* LIST ") {
+                let name = std.bytes.Bytes.into_str(move literal) ?? fail WireError { code: 400 }
+                line = "${line[0..at]}${server_quote(name)?}"
+            } else { data = std.bytes.Bytes.into_vec(move literal) }
+            line.push(wire_line(mut s, 65536)?)
+        }
+        frames.push(ServerFrame { line, data })
+    }
+}
+
+priv fn imap_command(mut s: WireSocket, command: str) -> Vec<ServerFrame> needs { WireIO } fails { WireError } {
+    command_line(s, "A $command")?
+    imap_response(mut s, if command.starts_with("UID SEARCH ") { 8388608 } else { 65536 })?
+}
+
+priv fn imap_user(c: Client) -> str { if c.provider == "fastmail" || c.username.is_empty() { c.id.clone() } else { c.username.clone() } }
+
+priv fn imap_connect(r: ProviderCall) -> WireSocket needs { WireIO } fails { WireError } {
+    let s = mail_socket(r, false)?
+    let handle = s.handle
+    errdefer { WireIO.close(handle) }
+    if r.client.provider == "fastmail" {
+        fastmail_imap(mut s,fastmail_payload(r.client.id,r.secret)?)?
+        return move s
+    }
+    let text = "LOGIN ${server_quote(imap_user(r.client))?} ${server_quote(r.secret)?}"
+    let _ = imap_command(mut s, text) catch { WireError { code } => fail WireError { code: if code == 403 { 401 } else { code } } }
+    move s
+}
+
+priv fn wire_number(line: str, key: str) -> Option<u64> {
+    let start = (line.find(key) ?? return .None) + key.len()
+    let end = start
+    while end < line.len() && line.byte(end) >= 48 && line.byte(end) <= 57 { end += 1 }
+    .Some(std.num.parse_u64(line[start..end]) ?? return .None)
+}
+
+priv fn has_flag(line: str, flag: str) -> bool {
+    for v in line.replace("(", " ").replace(")", " ").split_whitespace() {
+        if v.eq_ignore_ascii_case(flag) { return true }
+    }
+    false
+}
+
+priv fn capability(frames: Vec<ServerFrame>, name: str) -> bool {
+    for f in frames { if f.line.starts_with("* CAPABILITY ") && has_flag(f.line, name) { return true } }
+    false
+}
+
+priv fn special_folder(name: str, attrs: Vec<str>) -> str {
+    if name.eq_ignore_ascii_case("INBOX") { return "INBOX" }
+    for (flag, role) in [("\\Sent","SENT"),("\\Junk","SPAM"),("\\Trash","TRASH"),("\\Archive","ARCHIVE"),("\\Drafts","DRAFT")] {
+        for attr in attrs { if attr.eq_ignore_ascii_case(flag) { return role.clone() } }
+    }
+    match name.ascii_lower_str() {
+        "sent" | "sent items" | "sent messages" => "SENT",
+        "trash" | "deleted items" | "deleted messages" => "TRASH",
+        "junk" | "spam" | "junk email" => "SPAM", "drafts" => "DRAFT", "archive" => "ARCHIVE", _ => ""
+    }
+}
+
+priv fn server_folders(mut s: WireSocket) -> Vec<ServerFolder> needs { WireIO } fails { WireError } {
+    let out: Vec<ServerFolder> = []
+    let seen: Set<str> = []
+    let inbox = false
+    for f in imap_command(mut s,"LIST \"\" \"*\"")? {
+        if !f.line.starts_with("* LIST ") { continue }
+        let cursor = ImapCursor { pos: 7 }
+        let attrs = imap_words(f.line, mut cursor) ?? continue
+        let skip = false
+        for attr in attrs {
+            if attr.ascii_lower_str() is "\\noselect" | "\\nonexistent" | "\\all" | "\\flagged" { skip = true; break }
+        }
+        if skip { continue }
+        let _ = imap_word(f.line, mut cursor) ?? continue
+        let name = imap_word(f.line, mut cursor) ?? continue
+        if name.is_empty() || name.len() > 300 || !safe_header(name) || !seen.insert(name.clone()) { continue }
+        let role = special_folder(name, attrs)
+        if role == "INBOX" { inbox = true }
+        out.push(ServerFolder { name, role })
+    }
+    if !inbox { out.push(ServerFolder { name: "INBOX", role: "INBOX" }) }
+    out.sort_by { a,b =>
+        if a.role == "INBOX" && b.role != "INBOX" { .Less }
+        else if b.role == "INBOX" && a.role != "INBOX" { .Greater }
+        else { a.name.cmp(b.name) }
+    }
+    move out
+}
+
+priv fn server_id(f: ServerFolder, uid: u64) -> str {
+    "i${f.epoch}_${uid}_${f.role}_${wire_id(f.name)}"
+}
+
+priv fn checked_uid(s: str) -> u64 fails { WireError } {
+    let uid = std.num.parse_u64(s) ?? 0
+    if uid == 0 || uid > 4294967295 { fail WireError { code: 404 } }
+    uid
+}
+
+priv fn server_identity(id: str) -> (ServerFolder, u64) fails { WireError } {
+    if !id.starts_with("i") || !valid_id(id) { fail WireError { code: 404 } }
+    let a = id[1..].split_once("_") ?? fail WireError { code: 404 }
+    let b = a.after.split_once("_") ?? fail WireError { code: 404 }
+    let c = b.after.split_once("_") ?? fail WireError { code: 404 }
+    let name = wire_decode(c.after)?
+    let _ = server_quote(name)?
+    (ServerFolder { name, role: c.before.clone(), epoch: checked_uid(a.before)? }, checked_uid(b.before)?)
+}
+
+priv fn select_folder(mut s: WireSocket, f: ServerFolder, write: bool) -> SelectionInfo needs { WireIO } fails { WireError } {
+    let verb = if write { "SELECT" } else { "EXAMINE" }
+    let records = imap_command(mut s, "$verb ${server_quote(f.name)?}")?
+    let epoch = 0u64
+    let count: Option<u64> = .None
+    let next = 0u64
+    let modseq = 0u64
+    for rec in records {
+        let line = rec.line
+        if line.ends_with(" EXISTS") { count = wire_number(line,"* ") }
+        if wire_number(line,"[UIDVALIDITY ") is .Some(n) { epoch = n }
+        if wire_number(line,"[UIDNEXT ") is .Some(n) { next = n }
+        if wire_number(line,"[HIGHESTMODSEQ ") is .Some(n) { modseq = n }
+    }
+    if epoch == 0 || epoch > 4294967295 || next > 4294967295 { fail WireError { code: -1 } }
+    if f.epoch != 0 && f.epoch != epoch { fail WireError { code: 404 } }
+    let size = count ?? fail WireError { code: -1 }
+    if size > 4294967295 { fail WireError { code: -1 } }
+    SelectionInfo { folder: ServerFolder { name: f.name.clone(), role: f.role.clone(), epoch }, count: size, next, modseq }
+}
+
+priv fn server_labels(f: ServerFolder, flags: str) -> Vec<str> {
+    let labels: Vec<str> = []
+    if f.role.is_empty() { labels.push("f${wire_id(f.name)}") }
+    else if f.role != "ARCHIVE" { labels.push(f.role.clone()) }
+    if has_flag(flags,"\\Flagged") { labels.push("STARRED") }
+    if has_flag(flags,"$$Important") { labels.push("IMPORTANT") }
+    if !has_flag(flags,"\\Seen") { labels.push("UNREAD") }
+    move labels
+}
+
+priv fn list_items(ids: Vec<str>, next: str, draft: bool) -> str {
+    let out: Vec<str> = []
+    for id in ids {
+        let key = quote(id)
+        out.push(if draft { "{\"id\":$key,\"message\":{\"id\":$key}}" } else { "{\"id\":$key}" })
+    }
+    let name = if draft { "drafts" } else { "messages" }
+    "{\"$name\":[${std.text.join(out,",")}],\"nextPageToken\":${quote(next)},\"resultSizeEstimate\":${out.len()}}"
+}
+
+priv fn search_uids(records: Vec<ServerFrame>, before: u64) -> Vec<u64> {
+    let ids: Vec<u64> = []
+    for row in records {
+        if !row.line.starts_with("* SEARCH ") { continue }
+        for word in row.line[9..].split_whitespace() {
+            let uid = checked_uid(word) ?? continue
+            if before == 0 || uid < before { ids.push(uid) }
+        }
+    }
+    ids.sort_by { a,b => b.cmp(a) }
+    move ids
+}
+
+priv fn imap_listing(mut s: WireSocket, r: ProviderCall) -> str needs { WireIO } fails { WireError } {
+    let drafts = r.path == "drafts"
+    let term = parameter(r.url,"term")
+    let filter = if !term.is_empty() { "" } else if drafts { "DRAFT" } else { folder_role(r.url) }
+    let folders = server_folders(mut s)?
+    if !filter.is_empty() { folders.retain { f => f.role == filter } }
+    let index = 0u64
+    let before = 0u64
+    let page = parameter(r.url,"pageToken")
+    if !page.is_empty() {
+        let pair = page.split_once("_") ?? fail WireError { code: 400 }
+        index = std.num.parse_u64(pair.before) ?? fail WireError { code: 400 }
+        before = std.num.parse_u64(pair.after) ?? fail WireError { code: 400 }
+    }
+    let n = wire_count(r.url)
+    let items: Vec<str> = []
+    let next = ""
+    while index < folders.len() {
+        let sel = select_folder(mut s, folders[index], false)?
+        if !term.is_empty() && sel.count > 0 {
+            let filter_read = if parameter(r.url,"unread") == "1" { "UNSEEN " } else { "" }
+            let data = imap_command(mut s, "UID SEARCH CHARSET UTF-8 UNDELETED ${filter_read}TEXT ${server_quote(term)?}")?
+            let found = search_uids(data, before)
+            let last = 0u64
+            for uid in found {
+                if uid == last { continue }
+                if items.len() == n { next = "${index}_$last"; break }
+                items.push(server_id(sel.folder,uid))
+                last = uid
+            }
+        } else if sel.count > 0 {
+            let end = if before == 0 { sel.count } else { std.num.min(before,sel.count) }
+            let first = end - std.num.min(end,n) + 1
+            let rows = imap_command(mut s,"FETCH $first:$end (UID FLAGS)")?
+            rows.reverse()
+            for row in rows {
+                let uid = wire_number(row.line,"UID ") ?? continue
+                if !has_flag(row.line,"\\Deleted") { items.push(server_id(sel.folder,uid)) }
+            }
+            if first > 1 { next = "${index}_${first-1}" }
+        }
+        if !next.is_empty() { break }
+        index += 1
+        before = 0
+        if !items.is_empty() {
+            if index < folders.len() { next = "${index}_0" }
+            break
+        }
+    }
+    list_items(items,next,drafts)
+}

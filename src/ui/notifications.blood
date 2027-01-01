@@ -1,0 +1,76 @@
+namespace boltmail
+
+priv const POSITIONS: [str; 6] = ["Top left", "Top center", "Top right", "Bottom left", "Bottom center", "Bottom right"]
+
+priv fn banner_position(index: u64) -> u64 { if index < POSITIONS.len() { index } else { 2 } }
+
+// Each miniature is a complete hit target including its label. The six
+// targets mirror the space they control, even on a narrow settings page.
+priv fn position_option(mut f: Frame, area: Rect, i: u64, active: bool) needs { Window } {
+    let p = f.p
+    let action = Action.MailPosition(i)
+    let heat = warmth(f, action)
+    let edge = if active { p.accent } else { blend(p.paper, p.ink, 13) }
+    let body = if active { blend(p.paper, p.accent, 6) } else { hover_color(p.paper, p.hover, heat) }
+    let w = std.num.min(142, area.w - 8)
+    let x = area.x + (area.w - w) / 2
+    let y = area.y + 6 + tween(0, 1, pressure(f, action))
+    box(x, y, w, 62, 10, edge)
+    let d = if active { 2i64 } else { 1i64 }
+    box(x + d, y + d, w - 2 * d, 62 - 2 * d, 10 - d, body)
+    let bar = blend(body, p.ink, 9)
+    box(x + 6, y + 6, w / 5, 50, 5, bar)
+    for k in 0..3 {
+        let cy = y + 16 + k.to_i64() * 15
+        circle(x + w / 5 + 17, cy, 7, bar)
+        box(x + w / 5 + 26, cy - 2, (w - 60) * (if k == 1 { 5 } else { 7 }) / 10, 4, 2, bar)
+    }
+    let tw = std.num.min(w / 2, 55)
+    let left = x + 7 + (w - tw - 14) * (i % 3).to_i64() / 2
+    let top = if i < 3 { y + 7 } else { y + 40 }
+    let bg = if active { p.button } else { hover_color(p.secondary, p.action_ink, heat) }
+    let ink = if active { p.on_button } else { p.paper }
+    tint(rect(left, top + 1, tw, 15), 4, 0, 28)
+    box(left, top, tw, 15, 4, bg)
+    circle(left + 8, top + 7, 7, ink)
+    box(left + 15, top + 5, tw - 27, 2, 1, ink)
+    box(left + 15, top + 9, tw - 21, 2, 1, blend(bg, ink, 64))
+    center(POSITIONS[i], area.x, area.y + 83, area.w, 12, if active { 590 } else { 460 },
+        if active { p.action_ink } else { hover_color(p.secondary, p.ink, heat) })
+    hit(mut f, area, action)
+}
+
+priv fn notification_settings(s: App, mut f: Frame, x: i64, top: i64, end: i64) -> i64 needs { Window } {
+    let y = top
+    toggle_setting(mut f, x, y, end, "bell", "New mail",
+        if s.arrivals.blocked { "In-app only. Check your system notification settings." }
+        else { "Show a banner here or a system alert when you’re away." }, s.prefs.mail_alerts, .MailAlerts)
+    y += 65
+    if s.prefs.mail_alerts {
+        toggle_setting(mut f, x, y, end, "eye", "Show previews",
+            "Show the sender and a short preview of the message.", s.prefs.mail_previews, .MailPreviews)
+        y += 65
+        glyph("monitor", x + 12, y + 32, 17, f.p.icon)
+        label("Banner position", x + 36, y + 23, end - x - 150, 14, 540, f.p.ink)
+        label("Choose where new mail appears in Boltmail.", x + 36, y + 44, end - x - 150, 12, 420, f.p.secondary)
+        button(mut f, rect(end - 86, y + 17, 86, 31), "Preview", .PreviewArrival)
+        y += 66
+        let w = (end - x - 36) / 3
+        let selected = banner_position(s.prefs.mail_position)
+        for i in 0..POSITIONS.len() {
+            let r = rect(x + 36 + w * (i % 3).to_i64(), y + (i / 3).to_i64() * 101, w, 96)
+            position_option(mut f, r, i, i == selected)
+        }
+        y += 211
+        line(x + 36, y, end - x - 36, f.p.line)
+    }
+    toggle_setting(mut f, x, y, end, "calendar", "Calendar reminders",
+        "Show upcoming events while Boltmail is open.", s.prefs.event_alerts, .EventAlerts)
+    y += 65
+    if s.prefs.event_alerts {
+        toggle_setting(mut f, x, y, end, "monitor", "Background reminders",
+            "Get system alerts for events. Meeting details stay private.", s.prefs.desktop_alerts, .DesktopAlerts)
+        y += 65
+    }
+    y
+}

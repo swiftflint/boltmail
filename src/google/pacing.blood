@@ -1,0 +1,146 @@
+namespace boltmail
+
+// https://developers.google.com/workspace/gmail/api/guides/quotas
+// Batching saves round trips, but each enclosed GET still spends quota.
+// Reserve 10% of the default 6,000 units/minute for the person using Mail.
+// Interactive reads can use the reserve. Calendar and OAuth are independent.
+priv const SYNC_ALLOWANCE: u64 = 5400
+priv const FULL_GET: u64 = 60
+priv const HEADER_GET: u64 = 20
+
+@derive(std.Json, Copy)
+priv struct MailSpend { at: i64, units: u64 }
+
+@derive(std.Json)
+priv struct MailBudget {
+    recent: Vec<MailSpend> = [], warm_until: i64 = 0, next_batch: i64 = 0, limited_until: i64 = 0
+}
+
+priv fn gmail_cost(s: App, j: Job) -> u64 {
+    if j.task == .Batch {
+        if thread_index_job(j) { return j.ids.len() * 40 }
+        let full = batch_body_count(s, j)
+        return full * FULL_GET + (j.ids.len() - full) * HEADER_GET
+    }
+    if !j.request.url.starts_with(GMAIL) && !j.request.url.starts_with(UPLOAD) { return 0 }
+    match j.task {
+        .Metadata => if j.request.url.contains("format=full") { FULL_GET } else { HEADER_GET },
+        .Message | .ThreadBody => FULL_GET, .Thread => if j.request.url.contains("?format=metadata") { 40u64 } else { 120u64 }, .Attachment | .DraftPart | .InlineImage | .FilePreview | .InviteFile => 20,
+        .History => 2, .Profile | .Labels | .LabelInfo => 1,
+        .CleanupDelete => if j.folder == .Drafts { 15u64 } else { 50u64 },
+        .Send | .Watch => 100, .Bulk | .MarkRead => 50, .SaveDraft | .SaveLabel | .DeleteLabel => 15,
+        .Modify if j.request.url.ends_with("/trash") => 20,
+        _ => 5
+    }
+}
+
+// One sample per active second, retained in the encrypted checkpoint so
+// quitting and immediately reopening can't produce a second initial burst.
+priv fn spend_mail(mut s: App, j: Job) {
+    if external_client(s.sync.client) { return }
+    let units = gmail_cost(s, j)
+    if units == 0 { return }
+    let now = s.seconds
+    s.library.book.budget.recent.retain { v => v.at > now - 60 && v.at <= now }
+    let n = s.library.book.budget.recent.len()
+    if n > 0 && s.library.book.budget.recent[n - 1].at == now {
+        s.library.book.budget.recent[n - 1].units += units
+    } else { s.library.book.budget.recent.push(MailSpend { at: now, units }) }
+    if !offline_job(j) && !(seed_job(j) && (j.task is .Batch | .Metadata)) { return }
+    // Deliver the first page at once. Smooth the rest into small, short
+    // requests instead of stalling for the remainder of every minute.
+    if !s.seed.background && !offline_job(j) {
+        if units >= 1800 || j.query == "recent" { s.library.book.budget.warm_until = now + 60 }
+        return
+    }
+    let warm = now < s.library.book.budget.warm_until
+    let speed = if !warm { SYNC_ALLOWANCE / 60 } else if index_headers(s) { 40u64 } else { 54u64 }
+    let early = index_headers(s) && warm && recent_units(s) < 2200
+    // Small tails and split retries can share a second. Avoid a second
+    // delay on top of a slow request. The rolling cap always applies.
+    let wait = if early { 0i64 } else if index_headers(s) { std.num.min(6, (units / speed).to_i64()) }
+        else { std.num.max(1, (units / speed).to_i64()) }
+    s.library.book.budget.next_batch = now + wait
+}
+
+priv fn recent_units(s: App) -> u64 {
+    let used = 0u64
+    for v in s.library.book.budget.recent {
+        if v.at > s.seconds - 60 && v.at <= s.seconds { used += v.units }
+    }
+    used
+}
+
+// A 403 can be either a temporary Gmail throttle or an actual missing
+// permission. Only retry documented quota reasons as throttles.
+priv fn gmail_status(code: i32, data: str) -> i32 {
+    if code != 403 || data.len() > 16384 { return code }
+    let error = sub(std.json.Cursor.new(data), "error")
+    if field(error, "status") == "RESOURCE_EXHAUSTED" { return 429 }
+    let reasons = sub(error, "errors")
+    while (reasons.next_elem() ?? .None) is .Some(item) {
+        let reason = field(item, "reason")
+        if reason == "userRateLimitExceeded" || reason == "rateLimitExceeded" || reason == "quotaExceeded" { return 429 }
+    }
+    code
+}
+
+priv fn throttle_delay(job: Job, retry_after: i64) -> i64 {
+    let delays = [15i64, 30i64, 60i64, 120i64, 300i64]
+    std.num.min(86400i64, std.num.max(retry_after, delays[std.num.min(job.throttles, 4u64)]))
+}
+
+priv fn delay_import(mut s: App, seconds: i64) {
+    if seconds <= 0 { return }
+    let until = s.seconds + std.num.min(seconds, 86400i64)
+    s.library.book.budget.limited_until = std.num.max(s.library.book.budget.limited_until, until)
+}
+
+priv fn import_due(s: App, j: Job) -> i64 {
+    let now = s.seconds
+    let budget = s.library.book.budget
+    let due = std.num.max(now, budget.limited_until)
+    if offline_job(j) || seed_job(j) && (j.task is .Batch | .Metadata) { due = std.num.max(due, budget.next_batch) }
+    if external_client(s.sync.client) { return due }
+    // Spend at most half the interactive reserve on lightweight inbox
+    // checks and small deliveries. Bulk history stays on the normal cap.
+    // The metadata read after a send or draft save confirms a user action.
+    let limit = if j.task == .Metadata && j.id.is_empty() { 6000u64 }
+        else if fresh_mail_job(j) && (j.task == .History || j.id == "latest" || j.bodies && j.ids.len() <= RECENT_BODIES) { 5700u64 }
+        else if j.background || seed_job(j) { SYNC_ALLOWANCE } else { 6000u64 }
+    let cost = gmail_cost(s, j) + recent_units(s)
+    for spend in budget.recent {
+        if cost <= limit { break }
+        if spend.at > now - 60 && spend.at <= now {
+            due = std.num.max(due, spend.at + 60)
+            cost -= spend.units
+        }
+    }
+    due
+}
+
+// Keep delayed reads in their original queue so cancellation, pagination
+// and deduplication still see them. Writes must never be replayed blindly.
+priv fn ready_request(s: App, jobs: Vec<Job>, mut wake: i64) -> Option<u64> {
+    for i in 0..jobs.len() {
+        let j = jobs[i]
+        if seed_job(j) || finish_before_switch(j) && j.task != .CleanupDelete || j.task == .Profile && !s.sync.verified { return .Some(i) }
+        let due = if j.request.url.starts_with(CALENDAR) { s.sync.calendar_limit }
+            else if gmail_cost(s, j) > 0 { import_due(s, j) } else { 0i64 }
+        if due <= s.seconds { return .Some(i) }
+        if wake == 0 || due < wake { wake = due }
+    }
+    .None
+}
+
+priv fn import_batch_size(s: App) -> u64 {
+    if !s.seed.background { return std.num.min(s.seed.batch, MAIL_PAGE_SIZE) }
+    if !index_headers(s) && !s.library.transient { return std.num.min(s.seed.batch, 9u64) }
+    let used = recent_units(s)
+    let warm = s.seconds < s.library.book.budget.warm_until
+    // Fill two large batches as soon as the inbox opens. While spending
+    // the remaining first-minute budget, keep individual waits short.
+    let cap = if used < 2200 && (warm || s.seconds >= s.library.book.budget.next_batch + 6) { HEADER_BATCH }
+        else if warm { 10u64 } else { 27u64 }
+    std.num.min(s.seed.batch, cap)
+}

@@ -1,0 +1,153 @@
+namespace boltmail
+
+test "older account rosters use only an explicit saved preference to warm message bodies" {
+    let old = std.json.encode(test_book()).replace(r#""cache_mail":false,"#, "")
+    assert !old.contains("cache_mail")
+    let restored = std.json.decode<AccountBook>(old) ?? return assert_failed()
+    assert valid_book(restored) && !restored.items[0].cache_mail
+    assert saved_mail_cache(std.json.encode(Preferences { keep_cache: true }))
+    assert !saved_mail_cache(std.json.encode(Preferences { keep_cache: false }))
+    assert !saved_mail_cache("") && !saved_mail_cache("{}")
+    assert !saved_mail_cache(r#"{"keep_cache":"true"}"#)
+    assert !saved_mail_cache(r#"{"keep_cache":true}bad"#)
+}
+
+test "a round trip during profile validation keeps the token but never skips validation" {
+    for case in 0..10 {
+        let s = test_standby()
+        let item = s.accounts.book.items[1].clone()
+        s.sync.email = s.bound.clone()
+        s.sync.storage = item.login.storage.clone()
+        s.sync.bucket = item.login.bucket.clone()
+        s.sync.subject = item.subject.clone()
+        s.sync.token = "temporary"
+        s.sync.expires = 1200
+        s.store.history = "201"
+        s.sync.active = .Some(Job { task: .Profile, request: Request { url: "profile" }, id: "resume" })
+        park_mailbox(mut s, 1)
+        assert s.sync.token.is_empty() && !s.accounts.background.boxes[1].verified
+        assert passive_task(s.accounts.background.boxes[1], item, 105000) == .Verify
+        s.sync.active = .None
+        if case != 1 { enqueue(mut s, Job { task: .Profile, request: Request { url: "profile" }, id: "resume" }) }
+        if case == 2 { s.seconds = 1170 }
+        if case == 3 { s.sync.storage = "changed" }
+        if case == 4 { s.sync.subject = "different" }
+        if case == 5 { s.accounts.background.boxes[1].reconnect = true }
+        if case == 6 { s.sync.bucket = "different" }
+        if case == 7 { s.sync.paused = true }
+        if case == 8 { s.sync.email = "a@example.test" }
+        if case == 9 { s.sync.reauthorizing = true }
+        take_standby(mut s)
+        assert !s.sync.verified
+        assert s.sync.token == (if case == 0 { "temporary" } else { "" })
+    }
+}
+
+test "a quiet mailbox refreshes new messages and updated labels before it is selected" {
+    provide { Platform, Network, Window, std.sys.Host } {
+        let s = test_standby()
+        s.accounts.book.items[0].alerts = false
+        s.accounts.book.items[0].cache_mail = true
+        let profile = Reply { status: 200, data: r#"{"emailAddress":"a@example.test","historyId":"202"}"# }
+        assert !accept_passive(mut s, 0, .Verify, profile)
+        assert s.accounts.background.boxes[0].step == .History
+        let delta = Reply { status: 200, data: r#"{"historyId":"202","history":[{"messagesAdded":[{"message":{"id":"a1"}},{"message":{"id":"a1"}}],"labelsAdded":[{"message":{"id":"a1"},"labelIds":["INBOX"]},{"message":{"id":"a2"},"labelIds":["UNREAD"]}]}]}"# }
+        assert !accept_passive(mut s, 0, .History, delta)
+        assert s.accounts.background.boxes[0].step == .Batch && s.accounts.background.boxes[0].headers.is_empty()
+        let req = passive_request(s.accounts, 0, .Batch) ?? return assert_failed()
+        assert req.body.contains("/a1?format=full") && req.body.contains("/a2?format=metadata")
+        let first = multipart_message(server_message("a1", "Private notes"))
+        let second = multipart_message(server_message("a2", "More notes"))
+        let data = first.replace("--batch--", second)
+        assert !passive_batch(mut s, 0, data)
+        assert s.store.mail.is_empty() && s.accounts.background.boxes[0].inbox.ready.len() == 2
+        assert !s.accounts.background.boxes[0].inbox.ready[0].body.is_empty()
+        assert s.accounts.background.boxes[0].inbox.ready[1].body.is_empty()
+        assert !std.json.encode(s.accounts.book).contains("Private notes")
+        assert take_inbox(mut s).is_empty()
+        s.accounts.book.current = 0
+        assert take_inbox(mut s).is_empty()
+        s.bound = "a@example.test"
+        s.store.account = s.bound.clone()
+        s.ai.settings.provider = "openai"
+        s.library.book.complete = true
+        s.library.transient = true
+        s.store.history = "201"
+        let ready = take_inbox(mut s)
+        assert ready.len() == 2 && take_inbox(mut s).is_empty()
+        install_inbox(mut s, move ready)
+        assert s.store.mail.len() == 2 && s.store.mail[0].subject == "Private notes"
+        assert s.counts.inbox == 2 && s.library.entries.len() == 2 && s.library.entries[0].model == AWAITING_MODEL
+        assert s.store.history == "201" && s.ai.queue.is_empty() && s.sync.warmed.len() == 2
+        s.sync.verified = true
+        process_warmed_mail(mut s)
+        assert s.ai.queue.len() == 2 && s.sync.warmed.is_empty()
+    }
+}
+
+test "long gaps and expired history pivot to a recent page without advancing the foreground cursor" {
+    provide { Platform, Network, Window, std.sys.Host } {
+        let s = test_standby()
+        let missing = Reply { status: 404, data: "" }
+        assert !accept_passive(mut s, 0, .History, missing)
+        assert !s.accounts.background.boxes[0].verified
+        let profile = Reply { status: 200, data: r#"{"emailAddress":"a@example.test","historyId":"901"}"# }
+        assert !accept_passive(mut s, 0, .Verify, profile)
+        assert s.accounts.background.boxes[0].step == .Inbox
+        let req = passive_request(s.accounts, 0, .Inbox) ?? return assert_failed()
+        assert req.url.contains("maxResults=35") && req.url.contains("in%3Ainbox")
+        let page = Reply { status: 200, data: r#"{"messages":[{"id":"a1"},{"id":"a1"},{"id":"../unsafe"},{"id":"a2"}]}"# }
+        assert !accept_passive(mut s, 0, .Inbox, page)
+        assert s.accounts.background.boxes[0].inbox.ids.len() == 2
+        assert s.accounts.background.boxes[0].inbox.bodies == 0
+        assert s.accounts.book.items[0].history == "201" && s.accounts.background.boxes[0].history == "901"
+        let gap = Reply { status: 200, data: r#"{"historyId":"902","nextPageToken":"continue","history":[{"messagesAdded":[{"message":{"id":"old"}}]}]}"# }
+        assert !accept_passive(mut s, 0, .History, gap)
+        assert s.accounts.background.boxes[0].step == .Inbox && s.accounts.background.boxes[0].headers.is_empty()
+    }
+}
+
+test "prefetched mail is bounded, deduplicated and invalidated by deletes, moves and identity changes" {
+    let box = PassiveMailbox {}
+    for i in 0u64..80u64 {
+        let m = example_message()
+        m.flags.inbox = true
+        m.id = "id$i"
+        m.when = i.to_i64()
+        cache_passive(mut box.inbox, "a", move m, "data")
+    }
+    assert box.inbox.ready.len() == MAIL_PAGE_SIZE && box.inbox.ready[0].header.id == "id79"
+    assert box.inbox.ready[RECENT_BODIES].body.is_empty()
+    let latest = example_message()
+    latest.id = "id79"
+    latest.flags.inbox = false
+    cache_passive(mut box.inbox, "a", move latest, "")
+    assert box.inbox.ready[0].header.id == "id78"
+    let remove = r#"{"historyId":"82","history":[{"messagesAdded":[{"message":{"id":"id78"}}],"messagesDeleted":[{"message":{"id":"id78"}}]}]}"#
+    passive_changes(mut box, std.json.Cursor.new(remove), test_book().items[0])
+    assert box.inbox.ids.is_empty() && box.inbox.ready[0].header.id == "id77"
+    let other = example_message()
+    other.flags.inbox = true
+    cache_passive(mut box.inbox, "b", move other, "")
+    assert box.inbox.ready.len() == 1 && box.inbox.owner == "b"
+}
+
+test "a failed or mismatched background part cannot leak across accounts or block the next refresh" {
+    provide { Platform, Network, Window, std.sys.Host } {
+        let s = test_standby()
+        s.accounts.book.items[0].alerts = false
+        request_inbox_batch(mut s.accounts.background.boxes[0], ["a1"], 1)
+        let bad = multipart_message(server_message("wrong", "Red herring"))
+        assert !passive_batch(mut s, 0, bad)
+        assert s.accounts.background.boxes[0].inbox.ready.is_empty()
+        request_inbox_batch(mut s.accounts.background.boxes[0], ["a1"], 1)
+        assert !passive_batch(mut s, 0, "")
+        assert s.accounts.background.boxes[0].step == .Batch
+        assert s.accounts.background.boxes[0].inbox.bodies == 0
+        assert !passive_batch(mut s, 0, "")
+        assert s.accounts.background.boxes[0].step == .Count
+        let wrong = Reply { status: 200, data: r#"{"emailAddress":"b@example.test","historyId":"202"}"# }
+        assert accept_passive(mut s, 0, .Verify, wrong)
+        assert s.accounts.background.boxes[0].reconnect
+    }
+}

@@ -1,0 +1,148 @@
+namespace boltmail
+
+@derive(std.Json)
+priv struct Snippet { name: str, text: str }
+
+priv const SNIPPET_LIMIT: u64 = 100
+priv const SNIPPET_BYTES: u64 = 16384
+
+priv fn snippet_key(name: str) -> str { name.trim().lower().replace(" ", "").replace("-", "") }
+
+// An exact name wins. A prefix only counts when it can mean one snippet.
+priv fn find_snippet(list: Vec<Snippet>, typed: str) -> Option<u64> {
+    let key = snippet_key(typed)
+    if key.is_empty() { return .None }
+    let match_at: Option<u64> = .None
+    let several = false
+    for i in 0..list.len() {
+        let name = snippet_key(list[i].name)
+        if name == key { return .Some(i) }
+        if name.starts_with(key) { if match_at.is_some() { several = true }; match_at = .Some(i) }
+    }
+    if several { .None } else { match_at }
+}
+
+priv fn first_name(s: App, recipients: str) -> str {
+    let (typed, address) = parse_sender(first_recipient(recipients))
+    let name = if recipients.contains("<") && !typed.contains("@") { typed.clone() } else { "" }
+    if name.is_empty() && !address.is_empty() {
+        for m in s.store.mail {
+            if m.address.eq_ignore_ascii_case(address) && !m.sender.contains("@") { name = m.sender.clone(); break }
+        }
+    }
+    for word in name.split_whitespace() { return word.trim_matches(",") }
+    ""
+}
+
+priv fn fill_snippet(s: App, text: str) -> str {
+    if !text.contains("{") { return text.clone() }
+    let to = if s.form.fields.len() == 5 { s.form.fields[0].clone() } else { "" }
+    let name = first_name(s, to)
+    text.replace("{first name}", if name.is_empty() { "there" } else { name })
+        .replace("{date}", date_short(day_of(s.now)))
+}
+
+priv fn insert_snippet(mut s: App, index: u64) {
+    if s.page != .Compose || s.saving || index >= s.prefs.snippets.len() || s.form.fields.len() != 5 { return }
+    let text = fill_snippet(s, s.prefs.snippets[index].text)
+    if s.form.focus != 4 {
+        // Land above a signature in a message nobody has typed in yet.
+        focus_field(mut s.form, 4, false)
+        if unwritten(s, s.form.fields[4]) { set_caret(mut s.form, 0, false) }
+    }
+    replace_selection(mut s.form, text)
+    s.form.dirty = true
+    s.form.follow = true
+    s.error = ""
+    s.aid.selecting = false
+    s.recovery_due = s.seconds + 2
+}
+
+priv fn unwritten(s: App, body: str) -> bool { body.trim().is_empty() || body.trim() == s.prefs.signature.trim() }
+
+// Typing ;name and Tab swaps in the snippet. Anything else keeps Tab's usual job.
+priv fn expand_snippet(mut s: App) -> bool {
+    if s.page != .Compose || s.form.fields.len() != 5 || s.form.focus != 4 || s.form.pos != s.form.anchor { return false }
+    let before = s.form.fields[4][0..s.form.pos]
+    let start = 0u64
+    for i in 0..before.len() { if before.byte(i) == 59 { start = i + 1 } }
+    if start == 0 || before.len() - start > 80 || before[start..before.len()].contains("\n") { return false }
+    if start > 1 && !(before.byte(start - 2) is 32 | 10) { return false }
+    let index = find_snippet(s.prefs.snippets, before[start..before.len()]) ?? return false
+    s.form.anchor = start - 1
+    insert_snippet(mut s, index)
+    true
+}
+
+priv fn open_compose_menu(mut s: App, popup: Popup, input: Input, rows: u64) {
+    if s.page != .Compose || s.saving { return }
+    let area = writing_panel(s)
+    s.menu_x = if input.kind == CLICK { input.x } else { area.x + 40 }
+    s.menu_y = (if input.kind == CLICK { input.y } else { area.y + area.h - 30 }) - 36 - 30 * rows.to_i64()
+    s.menu_choice = if input.kind == CLICK { -1 } else { 0 }
+    s.menu_scroll = 0
+    s.popup = popup
+}
+
+priv fn snippet_action(mut s: App, action: Action, input: Input) {
+    match action {
+        .Snippets => { let rows = s.prefs.snippets.len() + 2; open_compose_menu(mut s, .Snippets, input, rows) },
+        .UseSnippet(i) => { dismiss(mut s); insert_snippet(mut s, i) },
+        .KeepSnippet => {
+            if s.page != .Compose || s.form.fields.len() != 5 { return }
+            dismiss(mut s)
+            let text = s.form.fields[4].trim()
+            if !s.prefs.signature.is_empty() && text.ends_with(s.prefs.signature.trim()) {
+                text = text[0..text.len() - s.prefs.signature.trim().len()].trim()
+            }
+            if text.is_empty() { notice(mut s, "Write something first, then save it as a snippet"); return }
+            if text.len() > SNIPPET_BYTES || s.prefs.snippets.len() >= SNIPPET_LIMIT { notice(mut s, "Couldn’t save. Use up to 100 snippets of 16 KB each."); return }
+            let name = bounded(clean_line(text), 36).trim()
+            s.prefs.snippets.push(Snippet { name, text: move text })
+            note_change(mut s)
+            notice(mut s, "Snippet saved. Rename it in Settings → Snippets")
+        },
+        .NewSnippet | .EditSnippet(_) => {
+            if s.page != .Settings || s.popup != .None { return }
+            let at = if action is .EditSnippet(i) { i } else { s.prefs.snippets.len() }
+            if at > s.prefs.snippets.len() { return }
+            if at >= SNIPPET_LIMIT { notice(mut s, "You can keep up to 100 snippets"); return }
+            let old = at < s.prefs.snippets.len()
+            s.form = Form { fields: [if old { s.prefs.snippets[at].name.clone() } else { "" }, if old { s.prefs.snippets[at].text.clone() } else { "" }],
+                multiline: 1, paragraph_weight: mail_weight(400) }
+            focus_field(mut s.form, 0, false)
+            s.snippet_at = at
+            s.error = ""
+            s.popup = .SnippetEditor
+        },
+        .SaveSnippet => {
+            if s.popup != .SnippetEditor || s.form.fields.len() != 2 { return }
+            let name = s.form.fields[0].trim()
+            let text = s.form.fields[1].trim()
+            if name.is_empty() || name.len() > 60 { s.error = "Give it a short name, like “pricing”."; return }
+            if text.is_empty() { s.error = "Write the text to insert."; return }
+            if text.len() > SNIPPET_BYTES { s.error = "Use up to 16 KB of text."; return }
+            for i in 0..s.prefs.snippets.len() {
+                if i != s.snippet_at && snippet_key(s.prefs.snippets[i].name) == snippet_key(name) { s.error = "Another snippet has this name."; return }
+            }
+            let item = Snippet { name: move name, text: move text }
+            if s.snippet_at < s.prefs.snippets.len() { s.prefs.snippets[s.snippet_at] = move item }
+            else { s.prefs.snippets.push(move item) }
+            s.form = Form {}
+            dismiss(mut s)
+            note_change(mut s)
+        },
+        .DropSnippet(i) => {
+            if i >= s.prefs.snippets.len() { return }
+            let _ = s.prefs.snippets.remove(i) ?? return
+            note_change(mut s)
+            notice(mut s, "Snippet deleted")
+        },
+        _ => {}
+    }
+}
+
+priv fn first_recipient(list: str) -> str {
+    for part in list.split(",") { return part.trim() }
+    ""
+}

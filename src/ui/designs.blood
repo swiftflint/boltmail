@@ -1,0 +1,209 @@
+namespace boltmail
+
+// A design sets the sidebar, surfaces, type colors and buttons. The light,
+// dark and accent choices still apply on top. Order is stable: it is saved.
+priv const DESIGN_NAMES: [str; 8] = ["Boltmail", "Paper", "High contrast", "Graphite", "Voltage", "Aurora", "Forest", "Ocean"]
+
+priv fn design_index(i: u64) -> u64 { if i < DESIGN_NAMES.len() { i } else { 0 } }
+
+priv fn design_base(dark: bool, design: u64) -> Palette {
+    match design_index(design) {
+        0 => if dark {
+            Palette { chrome: 0x0f1420, paper: 0x141a26, ink: 0xf2f4f7, secondary: 0xb4bcc9, muted: 0x95a0b2, icon: 0x95a0b2, line: 0x212938, shade: 0x263044,
+                hover: 0x1b2231, selected: 0x23304a, current: 0x1e3158, raised: 0x1b2333, blue: 0x7fb0ff, red: 0xff8088, green: 0x5fd68a, yellow: 0xfbbf4a,
+                ghost: 0x7d889b, button: 0x2b64e3, on_button: 0xffffff, accent: 0x8ab0ff, action_ink: 0xb3ccff, rail: 0x101a38, rail_end: 0x080c1a, rail_ink: 0xeef2fb,
+                rail_dim: 0xa0acc6, rail_on: 0x223463, rail_on_ink: 0xffffff, spark: 0xffc531, flat: true }
+        } else {
+            Palette { chrome: 0xf3f5f9, paper: 0xffffff, ink: 0x101828, secondary: 0x475467, muted: 0x5d6879, icon: 0x5d6879, line: 0xe9ecf1, shade: 0xe9edf3,
+                hover: 0xf5f7fa, selected: 0xe6ecf8, current: 0xdfe9fd, raised: 0xffffff, blue: 0x0c5bd0, red: 0xc62839, green: 0x157f3c, yellow: 0x8a5600,
+                ghost: 0x7a8597, button: 0x1f5fe0, on_button: 0xffffff, accent: 0x1f5fe0, action_ink: 0x1849a9, rail: 0x13224d, rail_end: 0x0a1230, rail_ink: 0xf4f7ff,
+                rail_dim: 0xb4c0de, rail_on: 0x2b3f7c, rail_on_ink: 0xffffff, spark: 0xffc531, flat: true }
+        },
+        1 => if dark {
+            Palette { chrome: 0x1a1613, paper: 0x201b17, ink: 0xf6efe7, secondary: 0xc9bdb0, muted: 0xa89b8e, icon: 0xa89b8e, line: 0x2e2822, shade: 0x3a322b,
+                hover: 0x2a241f, selected: 0x3b2f26, current: 0x4a3323, raised: 0x2a241f, blue: 0x7fb0ff, red: 0xff8088, green: 0x5fd68a, yellow: 0xfbbf4a,
+                ghost: 0x8c8074, button: 0xa85526, on_button: 0xffffff, accent: 0xe8a57a, action_ink: 0xf0bd9b, rail: 0x2a1f17, rail_end: 0x14100d, rail_ink: 0xf6efe7,
+                rail_dim: 0xbfb1a2, rail_on: 0x4a3323, rail_on_ink: 0xf6d3ba, spark: 0xe8a57a, flat: true }
+        } else {
+            Palette { chrome: 0xf5f1ea, paper: 0xfffdf9, ink: 0x2b2420, secondary: 0x5f554d, muted: 0x70655b, icon: 0x70655b, line: 0xeee7dc, shade: 0xf0e9df,
+                hover: 0xf8f4ed, selected: 0xeee3d6, current: 0xf3e2d3, raised: 0xfffefb, blue: 0x0c5bd0, red: 0xc62839, green: 0x157f3c, yellow: 0x8a5600,
+                ghost: 0x8c8074, button: 0x9a4a1f, on_button: 0xffffff, accent: 0x9a4a1f, action_ink: 0x7c3a17, rail: 0xefe5d5, rail_end: 0xe6d9c4, rail_ink: 0x2b2420,
+                rail_dim: 0x64584d, rail_on: 0xfffaf2, rail_on_ink: 0x7c3a17, spark: 0xc8641f, flat: true }
+        },
+        2 => if dark {
+            Palette { chrome: 0x000000, paper: 0x000000, ink: 0xffffff, secondary: 0xe6e6e6, muted: 0xcccccc, icon: 0xcccccc, line: 0x767676, shade: 0x303030,
+                hover: 0x202020, selected: 0x26366b, current: 0x2b4080, raised: 0x121212, blue: 0x7fb0ff, red: 0xff8088, green: 0x5fd68a, yellow: 0xfbbf4a,
+                ghost: 0xb0b0b0, button: 0x2f5cf0, on_button: 0xffffff, accent: 0xa9c2ff, action_ink: 0xc7d7ff, rail: 0x1c1c1c, rail_end: 0x1c1c1c, rail_ink: 0xffffff,
+                rail_dim: 0xe6e6e6, rail_on: 0xffffff, rail_on_ink: 0x000000, spark: 0xffd60a, flat: true }
+        } else {
+            Palette { chrome: 0xffffff, paper: 0xffffff, ink: 0x000000, secondary: 0x262626, muted: 0x404040, icon: 0x404040, line: 0x8a8a8a, shade: 0xe0e0e0,
+                hover: 0xeeeeee, selected: 0xd0dcff, current: 0xc2d2ff, raised: 0xffffff, blue: 0x0033a0, red: 0xa00016, green: 0x00591f, yellow: 0x6b3f00,
+                ghost: 0x595959, button: 0x0033a0, on_button: 0xffffff, accent: 0x0033a0, action_ink: 0x00277a, rail: 0x000000, rail_end: 0x000000, rail_ink: 0xffffff,
+                rail_dim: 0xe6e6e6, rail_on: 0xffffff, rail_on_ink: 0x000000, spark: 0xffd60a, flat: true }
+        },
+        3 => if dark {
+            Palette { chrome: 0x0f0f11, paper: 0x17171a, ink: 0xfafafa, secondary: 0xc2c2ca, muted: 0x9d9da8, icon: 0x9d9da8, line: 0x26262a, shade: 0x303036,
+                hover: 0x1e1e22, selected: 0x2c2c32, current: 0x34343b, raised: 0x1f1f23, blue: 0x7fb0ff, red: 0xff8088, green: 0x5fd68a, yellow: 0xfbbf4a,
+                ghost: 0x85858f, button: 0xe4e4e7, on_button: 0x18181b, accent: 0xe4e4e7, action_ink: 0xffffff, rail: 0x1a1a1d, rail_end: 0x09090a, rail_ink: 0xfafafa,
+                rail_dim: 0xa6a6b0, rail_on: 0x34343b, rail_on_ink: 0xffffff, spark: 0x4ade80, flat: true }
+        } else {
+            Palette { chrome: 0xf4f4f5, paper: 0xffffff, ink: 0x18181b, secondary: 0x52525b, muted: 0x63636d, icon: 0x63636d, line: 0xebebee, shade: 0xececef,
+                hover: 0xf7f7f8, selected: 0xe6e6ea, current: 0xe0e0e5, raised: 0xffffff, blue: 0x0c5bd0, red: 0xc62839, green: 0x157f3c, yellow: 0x8a5600,
+                ghost: 0x7c7c88, button: 0x27272a, on_button: 0xffffff, accent: 0x27272a, action_ink: 0x18181b, rail: 0x26262b, rail_end: 0x141417, rail_ink: 0xfafafa,
+                rail_dim: 0xb4b4bd, rail_on: 0x43434c, rail_on_ink: 0xffffff, spark: 0x4ade80, flat: true }
+        },
+        4 => if dark {
+            Palette { chrome: 0x0a0a08, paper: 0x121210, ink: 0xfafaf0, secondary: 0xc9c9bb, muted: 0xa3a394, icon: 0xa3a394, line: 0x23231d, shade: 0x2f2f26,
+                hover: 0x1b1b16, selected: 0x2f2c14, current: 0x3d3810, raised: 0x1a1a16, blue: 0x7fb0ff, red: 0xff8088, green: 0x5fd68a, yellow: 0xfbbf4a,
+                ghost: 0x8c8c7e, button: 0xffd60a, on_button: 0x14140f, accent: 0xffd60a, action_ink: 0xffe45c, rail: 0x16160f, rail_end: 0x000000, rail_ink: 0xfafaf0,
+                rail_dim: 0xadad9c, rail_on: 0xffd60a, rail_on_ink: 0x14140f, spark: 0xffffff, flat: true }
+        } else {
+            Palette { chrome: 0xf6f6f0, paper: 0xfffffd, ink: 0x14140f, secondary: 0x4d4d44, muted: 0x5f5f55, icon: 0x5f5f55, line: 0xecece1, shade: 0xefefe4,
+                hover: 0xf8f8f0, selected: 0xf5f0c8, current: 0xfbefa0, raised: 0xffffff, blue: 0x0c5bd0, red: 0xc62839, green: 0x157f3c, yellow: 0x8a5600,
+                ghost: 0x7c7c70, button: 0x1a1a14, on_button: 0xffdd2e, accent: 0x6b5600, action_ink: 0x4a3c00, rail: 0xffdb1f, rail_end: 0xffc400, rail_ink: 0x14140f,
+                rail_dim: 0x433b00, rail_on: 0x14140f, rail_on_ink: 0xffdd2e, spark: 0xffffff, flat: true }
+        },
+        5 => if dark {
+            Palette { chrome: 0x0e0b1c, paper: 0x141026, ink: 0xf5f2ff, secondary: 0xc5bee0, muted: 0xa199c0, icon: 0xa199c0, line: 0x231c3c, shade: 0x302850,
+                hover: 0x1c1632, selected: 0x2d2350, current: 0x3a2b6b, raised: 0x1c1633, blue: 0x7fb0ff, red: 0xff8088, green: 0x5fd68a, yellow: 0xfbbf4a,
+                ghost: 0x877ea8, button: 0x7443ea, on_button: 0xffffff, accent: 0xb49bff, action_ink: 0xcdbcff, rail: 0x2f1578, rail_end: 0x07333c, rail_ink: 0xf8f6ff,
+                rail_dim: 0xc9c6e6, rail_on: 0x4b36a6, rail_on_ink: 0xffffff, spark: 0x5eead4, flat: true }
+        } else {
+            Palette { chrome: 0xf6f4fd, paper: 0xffffff, ink: 0x1c1633, secondary: 0x534c6e, muted: 0x665f82, icon: 0x665f82, line: 0xece8f8, shade: 0xefecfa,
+                hover: 0xf9f7fe, selected: 0xebe5fb, current: 0xe2d9fb, raised: 0xffffff, blue: 0x0c5bd0, red: 0xc62839, green: 0x157f3c, yellow: 0x8a5600,
+                ghost: 0x857da3, button: 0x6d3fe0, on_button: 0xffffff, accent: 0x6d3fe0, action_ink: 0x5327b8, rail: 0x4a22ad, rail_end: 0x0a5f6e, rail_ink: 0xffffff,
+                rail_dim: 0xe2e6f8, rail_on: 0x6b4fd0, rail_on_ink: 0xffffff, spark: 0x5eead4, flat: true }
+        },
+        6 => if dark {
+            Palette { chrome: 0x0c1410, paper: 0x111a15, ink: 0xf0f6ef, secondary: 0xbccbbf, muted: 0x95a89a, icon: 0x95a89a, line: 0x1d2922, shade: 0x27372d,
+                hover: 0x17231c, selected: 0x223a2b, current: 0x25482f, raised: 0x18241c, blue: 0x7fb0ff, red: 0xff8088, green: 0x5fd68a, yellow: 0xfbbf4a,
+                ghost: 0x78897d, button: 0x27744b, on_button: 0xffffff, accent: 0x7fd6a0, action_ink: 0xa5e5bd, rail: 0x10291e, rail_end: 0x060f0a, rail_ink: 0xf0f6ef,
+                rail_dim: 0x9db3a5, rail_on: 0x22503b, rail_on_ink: 0xffffff, spark: 0xf2b84b, flat: true }
+        } else {
+            Palette { chrome: 0xf4f7f2, paper: 0xfffffc, ink: 0x16241b, secondary: 0x47574c, muted: 0x596a5e, icon: 0x596a5e, line: 0xe8eee4, shade: 0xebf1e7,
+                hover: 0xf6f9f4, selected: 0xdfebdb, current: 0xcfe7cd, raised: 0xffffff, blue: 0x0c5bd0, red: 0xc62839, green: 0x157f3c, yellow: 0x8a5600,
+                ghost: 0x74857a, button: 0x1f6b43, on_button: 0xffffff, accent: 0x1f6b43, action_ink: 0x17532f, rail: 0x184734, rail_end: 0x0b241a, rail_ink: 0xf3f8f1,
+                rail_dim: 0xb3cbba, rail_on: 0x2a6249, rail_on_ink: 0xffffff, spark: 0xf2b84b, flat: true }
+        },
+        _ => if dark {
+            Palette { chrome: 0x081217, paper: 0x0c181e, ink: 0xecf6f9, secondary: 0xb6cad1, muted: 0x8da5ae, icon: 0x8da5ae, line: 0x18272f, shade: 0x22343d,
+                hover: 0x12212a, selected: 0x1a3641, current: 0x1b4654, raised: 0x132229, blue: 0x7fb0ff, red: 0xff8088, green: 0x5fd68a, yellow: 0xfbbf4a,
+                ghost: 0x738a93, button: 0x0f7087, on_button: 0xffffff, accent: 0x67cfe6, action_ink: 0x98e0f0, rail: 0x0a3040, rail_end: 0x04111c, rail_ink: 0xecf6f9,
+                rail_dim: 0x9cbac5, rail_on: 0x135a6e, rail_on_ink: 0xffffff, spark: 0xffa172, flat: true }
+        } else {
+            Palette { chrome: 0xf1f7f9, paper: 0xffffff, ink: 0x0d2530, secondary: 0x3f5864, muted: 0x526b77, icon: 0x526b77, line: 0xe2ecf0, shade: 0xe5eff2,
+                hover: 0xf4f9fa, selected: 0xd9ecf1, current: 0xc6e5ed, raised: 0xffffff, blue: 0x0c5bd0, red: 0xc62839, green: 0x157f3c, yellow: 0x8a5600,
+                ghost: 0x6f8791, button: 0x0b6a80, on_button: 0xffffff, accent: 0x0b6a80, action_ink: 0x085062, rail: 0x0b5468, rail_end: 0x08263c, rail_ink: 0xf0fafc,
+                rail_dim: 0xb5d5df, rail_on: 0x15728a, rail_on_ink: 0xffffff, spark: 0xffa172, flat: true }
+        }
+    }
+}
+
+priv fn design_palette(dark: bool, accent: u64, design: u64) -> Palette {
+    let base = design_base(dark, design)
+    if accent_index(accent) == 0 { return base }
+    accent_palette(base, dark, accent)
+}
+
+priv fn app_palette(s: App) -> Palette { design_palette(is_dark(s), s.prefs.accent, s.prefs.design) }
+
+priv fn dark_rail(p: Palette) -> bool { paper_luma(p.rail) < 1792 }
+
+// Everything on the sidebar uses the same controls as the page. Swapping the
+// palette while it draws keeps their text readable on the sidebar color.
+priv fn rail_palette(p: Palette) -> Palette {
+    if p.rail == p.rail_ink { return p }
+    let r = p
+    r.chrome = p.rail
+    r.paper = p.rail
+    r.ink = p.rail_ink
+    r.secondary = p.rail_dim
+    r.muted = p.rail_dim
+    r.icon = p.rail_dim
+    r.accent = p.rail_ink
+    r.action_ink = p.rail_on_ink
+    r.line = blend(p.rail, p.rail_ink, 14)
+    r.shade = blend(p.rail, p.rail_ink, 14)
+    r.raised = blend(p.rail, p.rail_ink, 8)
+    r.hover = blend(p.rail, p.rail_ink, 8)
+    r.blue = p.spark
+    r.red = if dark_rail(p) { 0xffb0b4 } else { 0x9c1c26 }
+    // A button close to the sidebar color would disappear into it.
+    if !readable_ink(p.button, paper_luma(p.rail), 22) {
+        r.button = p.rail_ink
+        r.on_button = p.rail
+    }
+    r
+}
+
+priv fn rail_face(r: Rect, radius: i64, p: Palette) needs { Window } {
+    Window.gradient(r.x, r.y, r.w, r.h, radius, p.rail, blend(p.rail, p.rail_end, 17), blend(p.rail, p.rail_end, 50), p.rail_end)
+}
+
+// The sidebar and the page fill the window from edge to edge.
+priv fn draw_surfaces(s: App, f: Frame) needs { Window } {
+    let railed = f.side > 8 && f.p.rail != f.p.rail_ink
+    if railed { rail_face(rect(0, 0, f.side, f.h), 0, f.p) }
+    // The floating writer sits on the window color instead of a page.
+    if s.page == .Compose && !beside_thread(s) && !full_editor(s) { return }
+    let x = if f.side > 8 { f.side } else { 0i64 }
+    tint(rect(x, 0, f.w - x, f.h), 0, f.p.paper, pane_alpha(s.page, f.dark, f.material))
+    line(x, 47, f.w - x, f.p.line)
+}
+
+// Warm paper is not pure white, so compare brightness instead.
+priv fn light_paper(p: Palette) -> bool { p.paper & 0x808080 == 0x808080 }
+
+priv fn accent_title(i: u64) -> str {
+
+    if accent_index(i) > 0 { return ACCENT_NAMES[accent_index(i)].clone() }
+    "Design color"
+}
+
+priv const DESIGN_COLUMNS: i64 = 4
+priv const DESIGN_ROW: i64 = 92
+priv const DESIGN_SPACE: i64 = 62 + 2 * DESIGN_ROW
+
+// Each card is a small live drawing of the design in the current light or
+// dark appearance, so a choice never depends on a name.
+priv fn design_setting(mut f: Frame, x: i64, y: i64, end: i64, accent: u64, chosen: u64) needs { Window } {
+    let p = f.p
+    glyph("palette", x + 12, y + 32, 17, p.icon)
+    label("Design", x + 36, y + 22, end - x - 36, 14, 540, p.ink)
+    label("Pick a style. It works with light, dark and any accent color.", x + 36, y + 43, end - x - 36, 12, 420, p.secondary)
+    line(x + 36, y + DESIGN_SPACE - 1, end - x - 36, p.line)
+    let gap: i64 = 12
+    let w = (end - x - 36 - 3 * gap) / DESIGN_COLUMNS
+    for i in 0..DESIGN_NAMES.len() {
+        let c = design_palette(f.dark, accent, i)
+        let action = Action.Design(i)
+        let active = design_index(chosen) == i
+        let at = i.to_i64()
+        let r = rect(x + 36 + at % DESIGN_COLUMNS * (w + gap), y + 62 + at / DESIGN_COLUMNS * DESIGN_ROW, w, 56)
+        if active { box(r.x - 3, r.y - 3, r.w + 6, r.h + 6, 11, p.accent); box(r.x - 1, r.y - 1, r.w + 2, r.h + 2, 9, p.paper) }
+        else { box(r.x - 1, r.y - 1, r.w + 2, r.h + 2, 9, if warmth(f, action) > 0 { p.muted } else { p.line }) }
+        fill(r, 8, c.paper)
+        let side = w * 32 / 100
+        rail_face(rect(r.x, r.y, side, r.h), 8, c)
+        clip(rect(r.x + side - 9, r.y, 9, r.h))
+        rail_face(rect(r.x, r.y, side, r.h), 0, c)
+        unclip()
+        box(r.x + 7, r.y + 9, side - 14, 7, 3, c.button)
+        box(r.x + 5, r.y + 21, side - 10, 9, 3, c.rail_on)
+        box(r.x + 5, r.y + 23, 2, 5, 1, c.spark)
+        box(r.x + 11, r.y + 24, side - 22, 3, 1, c.rail_on_ink)
+        box(r.x + 11, r.y + 36, side - 24, 3, 1, c.rail_dim)
+        box(r.x + 11, r.y + 44, side - 27, 3, 1, c.rail_dim)
+        let tx = r.x + side + 9
+        let tw = r.w - side - 18
+        box(tx, r.y + 9, tw * 34 / 100, 3, 1, c.ink)
+        box(tx, r.y + 15, tw * 34 / 100, 2, 1, c.accent)
+        for row in 0i64..3 {
+            let at = r.y + 24 + row * 10
+            box(tx, at, tw * 24 / 100, 3, 1, if row == 0 { c.ink } else { c.secondary })
+            box(tx + tw * 32 / 100, at, tw * (64 - 9 * row) / 100, 3, 1, if row == 0 { c.secondary } else { c.line })
+        }
+        center(DESIGN_NAMES[i], r.x - 5, r.y + 72, r.w + 10, 12, if active { 600 } else { 470 }, if active { p.ink } else { p.secondary })
+        hit(mut f, rect(r.x - 4, r.y - 4, r.w + 8, 86), action)
+    }
+}

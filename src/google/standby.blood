@@ -1,0 +1,228 @@
+namespace boltmail
+
+// Inactive mailboxes share one network worker and retain at most an inbox
+// page each. Its cursor never advances the durable Gmail history cursor.
+@derive(Copy, Eq)
+priv enum PassiveTask { Idle, Refresh, Verify, History, Inbox, Batch, Count, Header, Send, Discard }
+
+// Preserve a failed calendar submission for review in just its owner.
+priv struct UnfinishedEvent { editing: Event, original: Option<Event>, form: Form, meet: str }
+
+priv struct PassiveMailbox {
+    index_after: i64 = 0, calendar_limit: i64 = 0, calendar: Option<ParkedCalendar> = .None,
+    edit: Option<UnfinishedEvent> = .None,
+    token: str = "", expires: i64 = 0, verified: bool = false,
+    inbox: PassiveInbox = PassiveInbox {},
+    history: str = "", recent: Vec<Arrival> = [], headers: Vec<str> = [],
+    step: PassiveTask = .Idle, poll_at: i64 = 0, retry_at: i64 = 0,
+    reconnect: bool = false, missed_send: bool = false, writing: bool = false, write_failed: bool = false
+}
+
+priv struct Standby {
+    boxes: Vec<PassiveMailbox> = [], started: i64 = 0, wake: i64 = 0, next: u64 = 0,
+    active: PassiveTask = .Idle, owner: str = "", id: str = "",
+    open: i64 = 0, looking: bool = false, open_until: i64 = 0, other_alerts: bool = false
+}
+
+priv fn account_time(s: App) -> i64 { s.seconds * 1000 + s.fraction }
+
+priv fn next_outgoing(queue: Vec<Queued>) -> i64 {
+    let next = 0i64
+    for item in queue {
+        if item.held { continue }
+        let due = item.when * 1000 + item.fraction
+        if next == 0 || due < next { next = due }
+    }
+    next
+}
+
+priv fn standby_init(mut s: App) {
+    if s.accounts.background.started == 0 { s.accounts.background.started = account_time(s) }
+    while s.accounts.background.boxes.len() < s.accounts.book.items.len() {
+        let i = s.accounts.background.boxes.len()
+        let box = PassiveMailbox { reconnect: !usable_client(s.accounts.book.items[i].login.client), history: s.accounts.book.items[i].history.clone(),
+            poll_at: account_time(s) + 150 + (i % 12).to_i64() * 50 }
+        s.accounts.background.boxes.push(move box)
+    }
+    s.accounts.background.wake = 0
+    s.accounts.background.other_alerts = false
+    for i in 0..s.accounts.book.items.len() {
+        if i != s.accounts.book.current && s.accounts.book.items[i].alerts {
+            s.accounts.background.other_alerts = true
+            break
+        }
+    }
+}
+
+// A fast round trip can interrupt the profile check. Keep its short-lived
+// token in this mailbox only. Both workers still require a matching profile
+// before making any mail request.
+priv fn same_mail_login(s: App, item: AccountProfile) -> bool {
+    !s.sync.detached && !s.sync.paused && !s.sync.reauthorizing && !s.sync.validating &&
+        s.bound == item.login.account && s.sync.email.eq_ignore_ascii_case(s.bound) &&
+        s.sync.storage == item.login.storage && s.sync.bucket == item.login.bucket &&
+        s.sync.subject == item.subject
+}
+
+// Only move an unfinished read and its private staging buffer. A resumed
+// page must match the same mailbox, zone, quarter and archive generation.
+priv struct ParkedCalendar {
+    account: str, bucket: str, subject: str, zone: str, quarter: i64,
+    sources: Vec<Calendar>, archive: CalendarArchive, job: Option<Job> = .None
+}
+
+priv fn park_calendar(mut s: App) -> Option<ParkedCalendar> {
+    if !calendar_disk(s) || s.store.calendars.is_empty() { return .None }
+    let archive = std.mem.replace(mut s.sync.archive, CalendarArchive {})
+    let job: Option<Job> = .None
+    if s.sync.active is .Some(j) && archive_job(j) && j.generation == archive.generation { job = .Some(j.clone()) }
+    for j in s.sync.background {
+        if archive_job(j) && j.generation == archive.generation { job = .Some(j.clone()); break }
+    }
+    archive.first = 0
+    archive.last = 0
+    if job.is_none() {
+        archive.staged.clear()
+        if archive.next == 0 { archive.next = s.seconds }
+    }
+    .Some(ParkedCalendar { account: s.bound.clone(), bucket: s.sync.bucket.clone(), subject: s.sync.subject.clone(),
+        zone: s.zone.clone(), quarter: quarter_start(day_of(s.now)), sources: s.store.calendars.clone(), archive, job })
+}
+
+priv fn resume_calendar(mut s: App, move saved: Option<ParkedCalendar>) {
+    let c = move saved ?? return
+    if !calendar_disk(s) || c.account != s.bound || c.bucket != s.sync.bucket || c.subject != s.sync.subject ||
+        c.zone != s.zone || c.quarter != quarter_start(day_of(s.now)) { return }
+    // Discovery may have finished on the inactive worker after the last
+    // foreground snapshot. It never writes over the foreground Store.
+    s.store.calendars = move c.sources
+    s.sync.archive = move c.archive
+    if c.job is .Some(job) { enqueue(mut s, move job) }
+}
+
+priv fn calendar_write_pending(sync: Sync) -> bool {
+    if sync.active is .Some(j) && finish_before_switch(j) && j.request.url.starts_with(CALENDAR) { return true }
+    for j in sync.pending { if finish_before_switch(j) && j.request.url.starts_with(CALENDAR) { return true } }
+    for j in sync.background { if finish_before_switch(j) && j.request.url.starts_with(CALENDAR) { return true } }
+    false
+}
+
+priv fn park_mailbox(mut s: App, index: u64) {
+    standby_init(mut s)
+    let box = PassiveMailbox { writing: s.sync.detached, history: s.store.history.clone(), recent: std.mem.replace(mut s.arrivals.recent, []),
+        poll_at: account_time(s) + 1800, calendar_limit: s.sync.calendar_limit,
+        reconnect: s.sync.paused && (s.seed.reconnect || s.sync.refresh.is_empty()) }
+    if same_mail_login(s, s.accounts.book.items[index]) && s.seconds < s.sync.expires - 30 &&
+        (s.sync.verified || fetching(s.sync, .Profile, "resume")) {
+        box.token = std.mem.replace(mut s.sync.token, "")
+        box.expires = s.sync.expires
+        box.verified = s.sync.verified && !s.store.history.is_empty()
+    }
+    // A detached calendar edit can invalidate a page already staged in
+    // this range. Resume the range after the edit has settled.
+    if s.sync.detached && s.sync.archive.loading && calendar_write_pending(s.sync) {
+        s.sync.archive.generation += 1
+        s.sync.archive.next = s.seconds
+    }
+    box.calendar = park_calendar(mut s)
+    s.accounts.background.boxes[index] = move box
+}
+
+priv fn take_standby(mut s: App) {
+    standby_init(mut s)
+    let i = s.accounts.book.current
+    let box = std.mem.replace(mut s.accounts.background.boxes[i], PassiveMailbox {})
+    s.sync.calendar_limit = std.num.max(s.sync.calendar_limit, box.calendar_limit)
+    resume_calendar(mut s, move box.calendar)
+    if s.prefs.mail_alerts { s.arrivals.recent = move box.recent }
+    if !box.reconnect && !box.writing && box.expires > s.seconds + 30 && !box.token.is_empty() &&
+        same_mail_login(s, s.accounts.book.items[i]) && s.sync.token.is_empty() &&
+        !s.sync.verified && fetching(s.sync, .Profile, "resume") {
+        s.sync.token = move box.token
+        s.sync.expires = box.expires
+    }
+    if box.edit is .Some(edit) {
+        if s.page == .Compose { park_compose(mut s) }
+        s.editing = move edit.editing
+        s.original = move edit.original
+        s.form = move edit.form
+        s.meet_request = move edit.meet
+        s.day = day_of(s.editing.start)
+        show_page(mut s, .Edit)
+        s.error = "Couldn’t confirm this save. Check Calendar before trying again."
+    }
+    if box.missed_send && s.undo_send.is_empty() { notice(mut s, "A message needs review in Scheduled") }
+    else if box.write_failed { notice(mut s, "Some changes couldn’t be saved. Check this account.") }
+}
+
+priv fn other_account(book: AccountBook, email: str) -> Option<u64> {
+    for i in 0..book.items.len() {
+        if i != book.current && book.items[i].login.account == email { return .Some(i) }
+    }
+    .None
+}
+
+priv fn standby_writing(a: Accounts, i: u64) -> bool {
+    i < a.book.items.len() && (a.background.active is .Send | .Refresh) &&
+        a.book.items[i].login.account == a.background.owner
+}
+
+priv fn stop_standby_read(mut a: Accounts, i: u64) needs { Network } {
+    if i < a.book.items.len() && a.background.owner == a.book.items[i].login.account &&
+        !(a.background.active is .Idle | .Send | .Refresh | .Discard) {
+        Network.standby_cancel()
+        a.background.active = .Discard
+    }
+}
+
+priv fn account_attention(a: Accounts, i: u64) -> str {
+    if i == a.book.current || i >= a.background.boxes.len() { return "" }
+    let box = a.background.boxes[i]
+    if box.reconnect { "Reconnect" } else if box.missed_send { "Check send" } else if box.write_failed { "Check changes" } else { "" }
+}
+
+priv fn standby_wait(s: App, timeout: i64) -> i64 {
+    let wait = timeout
+    if !s.accounts.indexes.is_empty() { wait = std.num.min(wait, std.num.max(0, s.accounts.indexes[0].until - s.seconds) * 1000) }
+    let bg = s.accounts.background
+    if bg.open > 0 { wait = std.num.min(wait, std.num.max(0, bg.open_until - s.seconds) * 1000) }
+    if s.sample || s.accounts.book.items.len() < 2 || bg.active != .Idle { return wait }
+    std.num.min(wait, std.num.max(0, bg.wake - account_time(s)))
+}
+
+// Priority goes to the earliest scheduled send. Rotate the first candidate
+// after each response so a noisy mailbox can't consume every check.
+priv fn standby_due(mut a: Accounts, now: i64) -> Option<u64> {
+    let count = a.book.items.len()
+    let pick: Option<u64> = .None
+    let earliest = now + 300000
+    let send_at = 0i64
+    for n in 0..count {
+        let i = (n + a.background.next) % count
+        if i == a.book.current { continue }
+        let box = a.background.boxes[i]
+        if box.reconnect || box.writing || !a.book.items[i].login.client.personal { continue }
+        let due = a.book.items[i].outgoing
+        let when = if box.step == .Idle && box.headers.is_empty() { box.poll_at } else { now }
+        if due > 0 { when = std.num.min(when, due) }
+        when = std.num.max(when, box.retry_at)
+        if when < earliest { earliest = when }
+        if when > now { continue }
+        if due > 0 && due <= now && (send_at == 0 || due < send_at) {
+            pick = .Some(i)
+            send_at = due
+        } else if pick.is_none() { pick = .Some(i) }
+    }
+    a.background.wake = earliest
+    pick
+}
+
+priv fn passive_task(box: PassiveMailbox, item: AccountProfile, now: i64) -> PassiveTask {
+    if box.token.is_empty() || box.expires * 1000 <= now + 20000 { return .Refresh }
+    if !box.verified { return .Verify }
+    if item.outgoing > 0 && item.outgoing <= now { return .Send }
+    if box.step != .Idle { return box.step }
+    if !box.headers.is_empty() { return .Header }
+    if box.history.is_empty() { return .Inbox }
+    .History
+}

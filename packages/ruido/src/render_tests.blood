@@ -1,0 +1,46 @@
+namespace ruido
+
+priv fn peak_of(samples: [f32]) -> f32 {
+    let peak: f32 = 0.0
+    for x in samples { peak = peak.max(x.abs()) }
+    peak
+}
+
+test "all themes synthesize finite non-silent stereo at every emphasis" {
+    let registry = Registry.new()
+    let levels: Vec<Emphasis> = [.Subtle, .Normal, .Strong]
+    for name in registry.list_themes() {
+        for cue in cues() {
+            for level in levels {
+                let play = Play { theme: name.clone(), emphasis: level }
+                let buf = registry.render(cue, RenderOptions { play: move play, sample_rate: 8000 })?
+                assert buf.all_finite()
+                let peak = peak_of(buf.samples)
+                assert peak > 0.0001 && peak < 1.0
+            }
+        }
+    }
+}
+
+test "the same seed reproduces the waveform and a new seed changes a varied cue" {
+    let themes = Registry.new()
+    let a = themes.render("tap", RenderOptions {})?
+    let b = themes.render("tap", RenderOptions {})?
+    let c = themes.render("tap", RenderOptions { seed: 2 })?
+    assert a.samples == b.samples && a.samples != c.samples
+    assert a.sample_rate == 48000 && a.frames() == 26904
+    assert peak_of(a.samples[18000..24000]) > 0.0000001
+    let wav = audio.encode_wav_i16(a)?
+    let decoded = audio.decode_wav(wav)?
+    assert decoded.frames() == a.frames() && decoded.sample_rate == 48000
+}
+
+test "offline options reject invalid lengths and unknown cues and sanitize nonfinite playback" {
+    let themes = Registry.new()
+    let p = Play { delay: std.f64.INFINITY, pitch: std.f64.NAN, stretch: std.f64.NAN, volume: std.f64.NAN }
+    let buf = themes.render("type", RenderOptions { play: move p })?
+    assert buf.all_finite() && peak_of(buf.samples) > 0.0
+    assert (try themes.render("missing", RenderOptions {})).is_err()
+    assert (try themes.render("tap", RenderOptions { sample_rate: 0 })).is_err()
+    assert (try themes.render("tap", RenderOptions { play: Play { delay: 10000.0 } })).is_err()
+}

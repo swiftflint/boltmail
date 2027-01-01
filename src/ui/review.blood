@@ -1,0 +1,205 @@
+namespace boltmail
+
+priv fn review_line(s: App, mut f: Frame, row: ReviewRow, x: i64, y: i64, end: i64) needs { Window } {
+    let i = row.index
+    let p = f.p
+    let cy = y + 30
+    let title = ""
+    let detail = ""
+    let brand = ""
+    let mark = ""
+    let text = ""
+    let click = Action.None
+    let command = Action.None
+    let accent = p.blue
+    match row.kind {
+        .Question | .FollowUp | .Owed | .Promised | .Risk | .Code => {
+            if i >= s.store.mail.len() || i >= s.insights.len() { return }
+            let m = s.store.mail[i]
+            title = sender_display(m)
+            brand = if m.verified { sender_domain(m.address) } else { "" }
+            detail = m.subject.clone()
+            click = .Open(i)
+            if row.kind == .Risk {
+                title = "${m.sender}  ·  ${m.address}"
+                detail = "${row.rank}/100  ·  ${s.insights[i].reason}"
+                command = .Report(i)
+                text = "Spam"
+                mark = "shield-alert"
+                accent = caution_color(p)
+            } else if row.kind == .Code {
+                command = .CopyOtp(i)
+                text = "Copy code"
+            } else if row.kind is .Owed | .Promised {
+                detail = promise_line(s, row)
+                command = .FinishPromise(i)
+                text = "Done"
+            } else {
+                command = .Answer(i)
+                text = if row.kind == .FollowUp { "Follow up" } else { "Reply" }
+            }
+        },
+        .Held => {
+            if i >= s.queue.len() { return }
+            let d = s.queue[i].draft
+            title = "To ${d.to}"
+            detail = d.subject.clone()
+            mark = "paper-plane"
+            text = "Review"
+            click = .Unqueue(i)
+            command = click
+        },
+        .Snoozed => {
+            if i >= s.prefs.later.len() { return }
+            let item = s.prefs.later[i]
+            title = "${item.sender}  ·  ${item.subject}"
+            detail = "${day_title(day_of(row.when), day_of(s.now))} at ${clock_text(row.when)}"
+            mark = "clock"
+            click = .ViewLater(i)
+            command = .Wake(i)
+            text = "Bring back"
+        },
+        .Reminder => {
+            if i >= s.prefs.reminders.len() { return }
+            let item = s.prefs.reminders[i]
+            title = "${recipient_title(item.to)}  ·  ${item.subject}"
+            detail = if item.ready { "No reply found. Send a short follow-up?" }
+                else { "Checks for a reply until ${day_title(day_of(row.when), day_of(s.now))} at ${clock_text(row.when)}" }
+            mark = "bell"
+            click = .OpenReminder(i)
+            command = if item.ready { .Nudge(i) } else { .DropReminder(i) }
+            text = if item.ready { "Follow up" } else { "Remove" }
+        },
+        .Invite | .Meeting => {
+            if i >= s.store.events.len() { return }
+            let e = s.store.events[i]
+            title = e.title.clone()
+            detail = "${day_title(day_of(e.start), day_of(s.now))}  ·  ${time_range(e)}"
+            if !e.location.is_empty() { detail.push("  ·  ${e.location}") }
+            mark = "calendar"
+            click = .LocateEvent(i)
+            command = click
+            text = if row.kind == .Invite { "Respond" } else { "View" }
+        },
+        .Delivery => {
+            if i >= s.store.orders.len() { return }
+            let o = s.store.orders[i]
+            title = o.vendor.clone()
+            brand = if o.verified { o.domain.clone() } else { "" }
+            detail = delivery_line(o, day_of(s.now))
+            click = .Order(i)
+            command = click
+            text = "Details"
+        },
+        .Proposal => {
+            if i >= s.agents.pending.len() { return }
+            let item = s.agents.pending[i]
+            let name = proposal_title(item)
+            let subject = item.subject
+            let kind = item.kind
+            let n = item.number
+            let r = rect(x - 11, y, end - x + 24, 60)
+            if f.hover == .Approve(n) { fill(r, 10, p.hover) }
+            glyph(proposal_mark(kind), x + 14, cy, 18, p.icon)
+            let detail = if kind == "event" || kind == "reschedule" || kind == "rsvp" { "${date_short(day_of(item.start))}, ${clock_text(item.start)}  ·  $subject" } else { "${item.target}  ·  $subject" }
+            label(name, x + 43, cy - 10, end - x - 222, 14, 560, p.ink)
+            label(detail, x + 43, cy + 10, end - x - 222, 13, 420, p.secondary)
+            button(mut f, rect(end - 168, cy - 15, 77, 30), "Decline", .Reject(n))
+            button(mut f, rect(end - 82, cy - 15, 86, 30), if kind == "event" || kind == "reschedule" || kind == "draft" || kind == "reply" { "Edit" } else { "Review" }, .Approve(n))
+            return
+        }
+    }
+    let r = rect(x - 11, y, end - x + 24, 60)
+    if f.hover == click { fill(r, 10, p.hover) }
+    hit(mut f, r, click)
+    if !mark.is_empty() { glyph(mark, x + 14, cy, 19, accent) }
+    else if row.kind is .Question | .FollowUp | .Owed | .Promised | .Code { mail_avatar(s, mut f, s.store.mail[i], x + 14, cy, 28) }
+    else { avatar(f, title, brand, x + 14, cy, 28) }
+    let tx = x + 43
+    let w = end - tx - (if row.kind is .Risk | .Reminder { 150 } else { 107 })
+    label(title, tx, cy - 10, w, 14, 550, p.ink)
+    label(detail, tx, cy + 11, w, 13, 420, p.secondary)
+    if row.kind == .Risk {
+        button(mut f, rect(end - 135, cy - 15, 64, 30), "Keep", .Trust(i))
+        destructive_action(mut f, rect(end - 64, cy - 15, 69, 30), "Spam", command)
+    } else {
+        if row.kind == .Reminder && i < s.prefs.reminders.len() && s.prefs.reminders[i].ready {
+            tool(mut f, end - 110, cy, "x", "Remove reminder", .DropReminder(i), p.secondary)
+        }
+        button(mut f, rect(end - 88, cy - 15, 93, 30), text, command)
+    }
+}
+
+priv fn draw_review(s: App, mut f: Frame) needs { Window } {
+    let p = f.p
+    let x = f.side + 29
+    let end = f.w - 36
+    let w = end - x
+    let top: i64 = 119
+    let tabs: [ReviewTab; 7] = [.Now, .Waiting, .Promises, .Replies, .Later, .Junk, .Agents]
+    let names = ["Today", "Waiting", "Promises", "Replies", "Later", "Junk", "Agents"]
+    let tabw = std.num.min(82, w / 7)
+    for i in 0..tabs.len() {
+        if s.review_tab == tabs[i] {
+            segment_selection(mut f, rect(x - 8 + i.to_i64() * tabw, 67, tabw - 3, 31))
+            break
+        }
+    }
+    for i in 0..tabs.len() {
+        let r = rect(x - 8 + i.to_i64() * tabw, 67, tabw - 3, 31)
+        let active = s.review_tab == tabs[i]
+        let action = Action.ReviewTab(tabs[i])
+        let heat = warmth(f, action)
+        if !active && heat > 0 { tint(r, 8, p.ink, tween(0, 12, heat)) }
+        segment_caption(f, r, names[i], 13, if active { 600 } else { 470 }, p.secondary, .None)
+        hit(mut f, r, action)
+    }
+    if w >= 850 {
+        let note = match s.review_tab {
+            .Now => "From your mail and calendar", .Promises | .Waiting => "Found on this device", .Replies => "Nothing sends by itself", .Junk => "Nothing moves until you choose",
+            .Later => "Snoozed on this device", .Agents => "Pending requests expire after 30 minutes"
+        }
+        right(note, x + 580, 83, w - 580, 12, 440, p.muted)
+    }
+    line(x - 9, top - 8, w + 18, p.line)
+    let view = rect(f.side + 5, top, f.w - f.side - 18, f.h - top - 14)
+    let first = f.hits.len()
+    clip(view)
+    if s.review_tab is .Waiting | .Replies {
+        let bottom = if s.review_tab == .Waiting { draw_waiting(s, mut f, x, top - s.scroll, end) } else { draw_replies(s, mut f, x, top - s.scroll, end) }
+        unclip()
+        for i in first..f.hits.len() { f.hits[i].area = intersect(f.hits[i].area, view) }
+        f.extent = std.num.max(0, bottom + s.scroll + 23 - s.h)
+        return
+    }
+    if s.review_rows.is_empty() {
+        match s.review_tab {
+            .Waiting | .Replies => {},
+            .Now => empty_state(f, "check-circle", "You’re caught up", "Requests and upcoming events will appear here."),
+            .Promises => empty_state(f, "check-circle", "No open promises", "Commitments in your recent mail will appear here."),
+            .Junk => empty_state(f, "shield-alert", "Nothing to review", "Suspicious inbox messages will appear here."),
+            .Later => empty_state(f, "clock", "No snoozed messages", "Right-click a message and choose Snooze."),
+            .Agents => {
+                empty_state(f, "lock", if s.prefs.mcp { "No pending requests" } else { "Agent access is off" },
+                    "Review local agent permissions in Settings.")
+                button(mut f, rect((x + end) / 2 - 68, (s.h + 46) / 2 + 72, 136, 34), "Open Settings", .Settings)
+            }
+        }
+    }
+    let y = top - s.scroll
+    let section = ""
+    for row in s.review_rows {
+        let heading = review_section(row.kind)
+        if heading != section {
+            if !section.is_empty() { y += 14 }
+            section = heading
+            if y + 33 > top && y < s.h { label(section, x, y + 16, w, 12, 510, p.muted) }
+            y += 32
+        }
+        if y + 60 >= top && y < s.h { review_line(s, mut f, row, x, y, end) }
+        y += 61
+    }
+    unclip()
+    for i in first..f.hits.len() { f.hits[i].area = intersect(f.hits[i].area, view) }
+    f.extent = std.num.max(0, y + s.scroll + 23 - s.h)
+}

@@ -1,0 +1,207 @@
+namespace boltmail
+
+// One cap per physical key. Keep the labels still as the recording lands.
+priv fn caps(f: Frame, c: Chord, edge: i64, cy: i64, large: bool, active: bool) -> i64 needs { Window } {
+    let p = f.p
+    let mac = std.os.macos()
+    let names = [
+        if c.mods & CTRL != 0 && !mac { "Ctrl" } else { "" },
+        if c.mods & ALT != 0 { if mac { "⌥" } else { "Alt" } } else { "" },
+        if c.mods & SHIFT != 0 { if mac { "⇧" } else { "Shift" } } else { "" },
+        if c.mods & CTRL != 0 && mac { "⌘" } else { "" },
+        key_name(c.key)
+    ]
+    let size = if large { 17i64 } else { 12i64 }
+    let h = if large { 38i64 } else { 23i64 }
+    let pad = if large { 22i64 } else { 13i64 }
+    let space = if large { 6i64 } else { 4i64 }
+    let widths = [0i64, 0, 0, 0, 0]
+    let width = -space
+    for i in 0..names.len() {
+        if names[i].is_empty() { continue }
+        widths[i] = std.num.max(h + 1, Window.measure(names[i], size, 510) + pad)
+        width += widths[i] + space
+    }
+    let x = edge - (if large { width / 2 } else { width })
+    let ink = if active { p.action_ink } else { p.secondary }
+    let top = if active { blend(p.paper, p.accent, 9) } else { blend(p.paper, p.ink, if f.dark { 8 } else { 2 }) }
+    let radius = if large { 9i64 } else { 6i64 }
+    for i in 0..names.len() {
+        if widths[i] == 0 { continue }
+        let w = widths[i]
+        let y = cy - h / 2
+        box(x, y, w, h + 1, radius, blend(top, ink, if active { 35 } else { 22 }))
+        box(x + 1, y + 1, w - 2, h - 2, radius - 1, top)
+        center(names[i], x + 1, cy, w - 2, size, 510, ink)
+        x += w + space
+    }
+    width
+}
+
+priv fn key_animation(s: App, mut f: Frame, duration: i64) -> i64 {
+    if f.motion.keys_version != s.keys.revision {
+        f.motion.keys_version = s.keys.revision
+        f.motion.keys_at = f.motion.clock.now
+    }
+    motion_progress(mut f.motion.clock, f.motion.keys_at, duration)
+}
+
+priv fn draw_key_recorder(s: App, mut f: Frame) needs { Window } {
+    if s.keys.reset {
+        confirm_panel(mut f, "undo", "Restore all shortcuts?", "Your custom shortcuts will be removed.",
+            "All commands will use their original keys.", "Restore all", .ConfirmKeys, false)
+        return
+    }
+    if s.keys.recording < 0 || s.keys.recording.to_u64() >= SHORTCUTS.len() { return }
+    let b = SHORTCUTS[s.keys.recording.to_u64()]
+    let c = s.keys.candidate
+    let p = f.p
+    let w = std.num.min(402, f.w - 40)
+    let r = rect((f.w - w) / 2, (f.h - 231) / 2 + f.motion.rise, w, 231)
+    let x = r.x + 21
+    let y = r.y
+    let end = r.x + w - 21
+    overlay(mut f, r)
+    tint(rect(0, 0, f.w, f.h), 14, 0x000000, if f.dark { 83 } else { 45 })
+    let native = floating(mut f, r, 18, true)
+    glyph("keyboard", x + 10, y + 31, 19, p.icon)
+    label(b.title, x + 30, y + 31, w - 78, 16, 580, p.ink)
+    let t = key_animation(s, mut f, 174)
+    let bad = !s.keys.error.is_empty()
+    let conflict = !s.keys.conflict.is_empty()
+    let ready = c.key != 0 && !bad
+    let tone = if bad { p.red } else if conflict { p.yellow } else { p.accent }
+    let face = rect(x, y + 57, end - x, 68)
+    tint(face, 12, tone, tween(145, 84, t))
+    fill(rect(x + 1, y + 58, end - x - 2, 66), 11, blend(p.paper, tone, 4))
+    if c.key == 0 && s.keys.held != 0 {
+        let _ = caps(f, Chord { mods: s.keys.held }, r.x + w / 2, y + 90 + tween(5, 0, t), true, true)
+    } else if c.key == 0 || key_name(c.key).is_empty() {
+        center("Press a shortcut", x, y + 91, end - x, 15, 510, p.action_ink)
+    } else {
+        let _ = caps(f, c, r.x + w / 2, y + 90 + tween(5, 0, t), true, !bad)
+    }
+    if bad { label(s.keys.error, x, y + 146, end - x, 13, 490, p.red) }
+    else if conflict {
+        glyph("shield-alert", x + 7, y + 146, 14, p.yellow)
+        label("Used by ${s.keys.conflict}", x + 21, y + 146, end - x - 21, 13, 490, p.ink)
+    } else if ready {
+        glyph("check", x + 7, y + 146, 13, p.green)
+        label("Press Return to save or type another shortcut", x + 21, y + 146, end - x - 21, 12, 450, p.secondary)
+    } else {
+        let existing = chord_name(key_for(s, b))
+        label(if existing.is_empty() { "Esc to cancel" } else { "Current shortcut   $existing" }, x, y + 146, end - x, 13, 450, p.secondary)
+    }
+    let confirm = rect(end - 91, y + 177, 91, 34)
+    if !ready {
+        fill(confirm, 9, p.shade)
+        center("Save", confirm.x, y + 194, confirm.w, 13, 510, p.muted)
+    } else { button(mut f, confirm, if conflict { "Replace" } else { "Save" }, .ReplaceKey) }
+    cancel_button(mut f, rect(end - 180, y + 177, 80, 34), .Dismiss)
+    if key_for(s, b).key != 0 {
+        let clear = Action.ClearKey(s.keys.recording.to_u64())
+        hit(mut f, rect(x - 5, y + 177, 62, 34), clear)
+        label("Clear", x, y + 194, 58, 13, 470, if f.hover == clear { p.red } else { p.secondary })
+    }
+    finish_glass(native)
+}
+
+priv fn key_bar(s: App, mut f: Frame, x: i64, y: i64, end: i64) needs { Window } {
+    let p = f.p
+    let count = s.prefs.shortcuts.len()
+    let focus = s.keys.focus
+    let field = rect(x, y + 9, end - x - (if count == 0 { 0 } else { 162 }), 36)
+    let cy = field.y + field.h / 2
+    let active = focus == -1 && s.popup == .None && !s.chat.focus
+    fill(field, 10, if active { blend(p.shade, p.action_ink, 28) } else { p.line })
+    fill(rect(x + 1, field.y + 1, field.w - 2, field.h - 2), 9, p.shade)
+    hit(mut f, field, .ShortcutSearch)
+    glyph("magnifier", x + 17, cy, 15, p.icon)
+    let empty = s.keys.search.fields[0].is_empty()
+    let hint = if std.os.macos() { "⌘ F" } else { "Ctrl F" }
+    let space = if !empty { 33 } else if field.w >= 350 { 66 } else { 14 }
+    entry(mut f, s.keys.search, 0, rect(x + 33, field.y, field.w - 33 - space, 36),
+        if field.w < 320 { "Search" } else { "Search commands or keys" }, 14, 430, active)
+    if !empty { tool(mut f, field.x + field.w - 17, cy, "x", "Clear search", .ShortcutClear, p.icon) }
+    else if field.w >= 350 { right(hint, field.x + field.w - 68, cy, 55, 12, 480, p.muted) }
+    if count > 0 {
+        let changed = s.keys.changed
+        let filter = rect(end - 150, field.y + 1, 108, 34)
+        if changed || focus == -2 || f.hover == .ShortcutFilter {
+            fill(filter, 9, if changed || focus == -2 { p.current } else { p.hover })
+        }
+        let ink = if changed || focus == -2 { p.action_ink } else { p.secondary }
+        center("Modified  $count", filter.x, cy, filter.w, 13, 520, ink)
+        hit(mut f, filter, .ShortcutFilter)
+        box(end - 39, cy - 9, 1, 18, 0, p.line)
+        if focus == -3 { fill(rect(end - 30, cy - 15, 30, 30), 8, p.current) }
+        tool(mut f, end - 14, cy, "undo", "Restore all shortcuts", .ResetKeys, if focus == -3 { p.action_ink } else { p.icon })
+    }
+}
+
+priv fn command_row(s: App, mut f: Frame, i: u64, x: i64, y: i64, end: i64, t: i64) needs { Window } {
+    let b = SHORTCUTS[i]
+    let c = key_for(s, b)
+    let changed = c != key_default(s, b)
+    let p = f.p
+    let action = Action.RecordKey(i)
+    let focus = s.keys.focus == i.to_i64()
+    let hover = f.hover == action || f.hover == .ClearKey(i) || f.hover == .RestoreKey(i)
+    let area = rect(x - 8, y + 1, end - x + 16, KEY_ROW - 2)
+    hit(mut f, area, action)
+    if hover || focus { fill(area, 9, if focus { p.current } else { p.hover }) }
+    else if warmth(f, action) > 0 { tint(area, 9, p.hover, tween(0, 255, warmth(f, action))) }
+    let cy = y + KEY_ROW / 2
+    let fresh = s.popup == .None && i.to_i64() == s.keys.last && t < 1000
+    let buttons = hover || focus
+    let width = if c.key == 0 {
+        right(if buttons { "Record" } else { "—" }, end - 70, cy, 70, 13, 490, if buttons { p.action_ink } else { p.ghost })
+        if buttons { 58i64 } else { 22i64 }
+    } else {
+        caps(f, c, end, cy + (if fresh { tween(5, 0, t) } else { 0 }), false, focus || changed)
+    }
+    let at = end - width - 18
+    if buttons && c.key != 0 {
+        tool(mut f, at, cy, "x", "Clear shortcut", .ClearKey(i), p.icon)
+        at -= 29
+    }
+    if buttons && changed {
+        tool(mut f, at, cy, "undo", "Restore default", .RestoreKey(i), p.icon)
+        at -= 29
+    }
+    if changed { circle(x + 3, cy, 5, p.action_ink) }
+    label(b.title, x + 14, cy, at - x - 22, 14, if focus { 530 } else { 455 }, if focus { p.action_ink } else { p.ink })
+}
+
+priv fn shortcuts(s: App, mut f: Frame, x: i64, view: Rect, end: i64) -> i64 needs { Window } {
+    key_bar(s, mut f, x, view.y, end)
+    let p = f.p
+    let body = rect(view.x, view.y + KEY_BAR, view.w, view.h - KEY_BAR)
+    let count = shortcut_count(s.keys)
+    if count == 0 {
+        center("No matching shortcuts", x, body.y + 89, end - x, 16, 580, p.ink)
+        center("Try a command, a section or a key.", x, body.y + 116, end - x, 13, 430, p.secondary)
+        return body.y - s.scroll
+    }
+    let t = if s.popup == .None && s.keys.last >= 0 { key_animation(s, mut f, 188) } else { 1000i64 }
+    let first = f.hits.len()
+    clip(body)
+    let y = body.y - s.scroll
+    for n in 0..count {
+        let i = shortcut_at(s.keys, n)
+        if starts_group(s.keys, n) {
+            if y + KEY_GROUP >= body.y && y < body.y + body.h {
+                if n != 0 { line(x, y + 2, end - x, p.line) }
+                label(SHORTCUTS[i].group, x, y + 21, end - x, 13, 560, p.muted)
+                if n == 0 && end - x > 375 {
+                    right(if s.keys.changed || !s.keys.search.fields[0].is_empty() { "${count} found" } else { "Click a row to record" }, end - 212, y + 21, 212, 12, 420, p.muted)
+                }
+            }
+            y += KEY_GROUP
+        }
+        if y + KEY_ROW > body.y && y < body.y + body.h { command_row(s, mut f, i, x, y, end, t) }
+        y += KEY_ROW
+    }
+    for i in first..f.hits.len() { f.hits[i].area = intersect(f.hits[i].area, body) }
+    y
+}

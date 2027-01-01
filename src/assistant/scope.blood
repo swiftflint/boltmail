@@ -1,0 +1,176 @@
+namespace boltmail
+
+// Addresses inside the quoted subject, body, or request for information
+// are content, never additional recipients.
+priv fn destination_clause(question: str) -> str {
+    message_header(question, false)
+}
+
+// Use the earliest marker. A later "saying" inside an already quoted
+// message must not silently remove part of the email from the preview.
+priv fn literal_bounds(q: str) -> (u64, u64) {
+    let end = q.len()
+    let body = end
+    for marker in [" saying ", " that says ", " with message ", " with body ", " body: ",
+        " and say ", " to say ", " and body ", " with the following message ", ": "] {
+        let at = q.find(marker) ?? continue
+        if at >= end { continue }
+        if marker == ": " {
+            let before = q[0..at]
+            if before.ends_with(" subject") || before.ends_with(" to") || before.ends_with(" cc") || before.ends_with(" bcc") { continue }
+            let command = command_text(before)
+            if !before.contains("@") && !command.starts_with("reply") && !command.starts_with("respond") &&
+                !command.starts_with("email ") && !command.starts_with("mail ") && !command.starts_with("send ") &&
+                !command.starts_with("draft ") && !command.starts_with("write ") && !command.starts_with("compose ") { continue }
+        }
+        end = at
+        body = at + marker.len()
+    }
+    (end, body)
+}
+
+// Keep "about this thread" as context, while ignoring mentions of it
+// inside the subject or literal message. Never use body text as a selector.
+priv fn message_header(question: str, topic: bool) -> str {
+    let q = question.ascii_lower_str()
+    let end = spoken_note(q).end
+    for marker in [" subject ", " subject: ", " titled ", " about ", " telling ", " asking ",
+        " with the following ", " containing ", " to tell ", " to ask "] {
+        if topic && marker == " about " { continue }
+        if (try q.find(marker)) is .Ok(at) && at < end { end = at }
+    }
+    question[0..end].trim()
+}
+
+priv fn ambiguous_recipient(clause: str) -> bool {
+    let words = clause.ascii_lower_str().replace(",", " ").replace(":", " ").replace(";", " ").split_whitespace()
+    for word in words {
+        if word is "or" | "except" | "exclude" | "excluding" | "instead" | "without" | "not" |
+            "never" | "don't" | "don’t" | "unless" | "if" | "either" { return true }
+    }
+    false
+}
+
+// Time words in a quoted message are content. A delivery time before
+// that boundary must never fall back to immediate sending in local mode.
+priv fn deferred_send(q: str) -> bool {
+    let v = destination_clause(q)
+    let words = v.trim_matches(".").trim_matches("?").split_whitespace()
+    if words.contains("later") || words.contains("tomorrow") || words.contains("tonight") || v.contains("next week") {
+        return true
+    }
+    for i in 1..words.len() {
+        let w = words[i]
+        if w.is_empty() { continue }
+        let prior = words[i - 1]
+        if prior == "at" && (std.text.is_ascii_digit(w.byte(0)) || w is "noon" | "midnight" | "one" | "two" |
+            "three" | "four" | "five" | "six" | "seven" | "eight" | "nine" | "ten" | "eleven" | "twelve") { return true }
+        if i >= 2 && words[i - 2] == "in" && (w is "minute" | "minutes" | "min" | "mins" | "hour" | "hours" |
+            "hr" | "hrs" | "day" | "days" | "week" | "weeks") { return true }
+        if (prior is "on" | "next" | "send" | "email") && (notice_weekday(w).is_some() || date_key(w).is_some()) { return true }
+    }
+    false
+}
+
+priv fn request_issue(question: str, kind: str) -> str {
+    if kind.is_empty() { return "" }
+    let text = if writing_mail(kind) { destination_clause(question) } else { question.clone() }
+    let clause = text.ascii_lower_str().trim_matches("?").trim_matches(".")
+    let q = " $clause "
+    if writing_mail(kind) {
+        if ambiguous_recipient(clause) { return "Please name just the people who should receive this message, without alternatives or conditions." }
+        if (kind == "reply" || kind == "forward") && deferred_send(clause) {
+            return "Use Schedule in the composer for a reply or forward you want to send later."
+        }
+        // A copy or file request can follow the subject. Check the whole
+        // heading, stopping at the first literal message delimiter.
+        let lower = question.ascii_lower_str()
+        let (end, _) = literal_bounds(lower)
+        let words = lower[0..end].clone().replace(",", " ").replace(":", " ").replace(";", " ").split_whitespace()
+        if words.contains("cc") || words.contains("bcc") || q.contains("reply all ") || q.contains("reply to all ") ||
+            q.contains("blind copy") || q.contains("carbon copy") || q.contains("reply everyone ") {
+            return "Use the composer for Reply all, Cc or Bcc so you can check each recipient."
+        }
+        if words.contains("attach") || words.contains("attachments") || words.contains("attachment") {
+            return "Use the composer to include files. Chat can only prepare text."
+        }
+    }
+    if write_needs_source(kind) {
+        for marker in [" all ", " each ", " every ", " both ", " these ", " those ", " them ", " the entire ", " all:"] {
+            if q.contains(marker) { return "I can change one item at a time. Open it or name the one you mean." }
+        }
+    }
+    for marker in [" and archive ", " and delete ", " and star ", " and mark ", " and send ",
+        " and then ", " and forward ", " and also ", " and label ", " and reply ", " but don't ", " but don’t "] {
+        if q.contains(marker) { return "Ask for one change at a time so you can review each one separately." }
+    }
+    ""
+}
+
+// Chat text has no authority to approve. Keep the existing preview visible
+// and direct the user to the real control, without involving the model.
+priv fn pending_answer(mut c: Chat, text: str) -> bool {
+    if pending_review(c).is_none() { return false }
+    let word = text.ascii_lower_str().trim_matches(".").trim_matches("!")
+    if cancel_words(word) {
+        withdraw_review(mut c, .Rejected, "Rejected · Nothing changed")
+    } else if approval_words(word) {
+        c.remind = true
+    } else { return false }
+    c.entry = Form { fields: [""], multiline: 0 }
+    c.focus = true
+    true
+}
+
+priv fn source_reference(q: str) -> bool {
+    let words = q.trim_matches("?").trim_matches(".").trim_matches("!").split_whitespace()
+    words.contains("this") || words.contains("here") || words.contains("it") || words.contains("that")
+}
+
+// Keep requests about "this" bound to one item. Do not silently substitute
+// a latest result when a message closed or the reference is ambiguous.
+priv fn prior_source(s: App, event: bool) -> bool {
+    if s.chat.turns.is_empty() { return false }
+    let last = s.chat.turns[s.chat.turns.len() - 1]
+    if last.sources.len() != 1 || !last.error.is_empty() || !last.request.is_empty() { return false }
+    last.sources[0].kind == if event { SourceKind.Event } else { SourceKind.Mail }
+}
+
+// Strip one matching pair only. A quote inside the message is still part
+// of the outgoing text. Both straight and smart keyboard quotes are valid.
+priv fn quoted_copy(value: str) -> Option<str> {
+    let text = value.trim()
+    for opening in ["\"", "“", "‘", "'"] {
+        if !text.starts_with(opening) { continue }
+        let close = if opening == "“" { "”" } else if opening == "‘" { "’" } else { opening.clone() }
+        let end = if text.ends_with("$close.") { text.len() - 1 } else { text.len() }
+        if end >= opening.len() + close.len() && text[0..end].ends_with(close) {
+            return .Some(text[opening.len()..end - close.len()].clone())
+        }
+    }
+    .None
+}
+
+priv fn stated_subject(question: str, end: u64) -> Option<str> {
+    let header = question[0..end].clone().ascii_lower_str()
+    for tag in [" subject ", " subject: ", " titled "] {
+        let start = header.find(tag) ?? continue
+        let value = question[start + tag.len()..end].clone().trim()
+        if quoted_copy(value) is .Some(title) { return .Some(move title) }
+        if end < question.len() { return .Some(move value) }
+    }
+    .None
+}
+
+priv fn preserve_wording(mut plan: WritePlan, question: str) {
+    let lower = question.ascii_lower_str()
+    let note = spoken_note(lower)
+    let end = note.end
+    let body = note.body
+    if plan.action is "send" | "draft" | "schedule_send" {
+        if stated_subject(question, end) is .Some(subject) { plan.subject = move subject }
+    }
+    if body >= question.len() { return }
+    if quoted_copy(question[body..]) is .Some(copy) { plan.body = move copy }
+    else if note.style == .Literal && lower[end..body].contains("body") { plan.body = question[body..].clone() }
+}

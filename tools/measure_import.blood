@@ -1,0 +1,251 @@
+namespace boltmail
+
+// This entry runs in an isolated copy of the package. One message per
+// conversation exercises the most expensive path through the header index.
+priv fn import_message(id: str, serial: u64) -> str {
+    let stamp = (50000000 - serial) * 60000
+    let data = "{\"id\":\"$id\",\"threadId\":\"t$serial\",\"internalDate\":\"$stamp\",\"labelIds\":[\"INBOX\",\"UNREAD\"],"
+    data.push("\"snippet\":\"Hello\",\"payload\":{\"mimeType\":\"text/plain\",\"body\":{\"size\":5,\"data\":\"SGVsbG8\"},")
+    data.push("\"headers\":[{\"name\":\"From\",\"value\":\"Sam <sam@example.test>\"},{\"name\":\"Subject\",\"value\":\"Message $id\"}]}}")
+    move data
+}
+
+priv fn import_account(account: str, key: str, seconds: i64) -> App {
+    let a = App { sample: false, bound: account.clone(), store: Store { account: account.clone() }, seconds }
+    a.sync.storage = key.clone()
+    a.prefs.keep_cache = true
+    a.prefs.auto_orders = false
+    a.prefs.auto_events = false
+    move a
+}
+
+priv fn import_failed(context: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("Import replay failed · $context")
+    1
+}
+
+// Append two adjacent conversations after the single-message workload.
+// The first arrives in reverse order. The second omits a middle reply,
+// then the app quits before the retry. Check the encrypted bytes by ID.
+priv fn replay_conversations(mut s: App) -> bool needs { Platform, std.sys.Stdio } {
+    let base = s.library.entries.len()
+    let block = MailBlock {}
+    let data = "{\"id\":\"t77777\",\"messages\":["
+    for i in 0..12 {
+        let raw = import_message("r$i", if i < 9 { 77777 } else { 77778 })
+        let parsed = parse_gmail(std.json.Cursor.new(raw), 0, false) ?? return false
+        if !pack_mail(mut block, parsed.mail, .All, "") { return false }
+        if i >= 9 { continue }
+        if i != 0 { data.push(",") }
+        data.push(import_message("r${8u64 - i}", 77777))
+    }
+    data.push("]}")
+    if !publish_block(mut s.library, move block) { return false }
+    s.sync.verified = true
+    s.library.book.offline = base + 1
+    let job = offline_request(mut s) ?? return false
+    if job.task != .Thread || job.ids.len() != 9 || gmail_cost(s, job) != 120 { return false }
+    spend_mail(mut s, job)
+    store_offline(mut s, job, data)
+    if s.library.book.offline != base + 10 || offline_request(mut s).is_some() { return false }
+    s.seconds = s.sync.offline_at
+    let next = offline_request(mut s) ?? return false
+    if next.task != .Thread || next.ids != ["r9", "r10", "r11"] { return false }
+    let one = import_message("r9", 77778)
+    let three = import_message("r11", 77778)
+    spend_mail(mut s, next)
+    store_offline(mut s, next, "{\"id\":\"t77778\",\"messages\":[$three,$one]}")
+    if s.library.book.offline != base + 10 || s.sync.offline_plain_until != base + 13 { return false }
+    let restored = import_account(s.bound, s.sync.storage, s.seconds + 65)
+    if !restore_library(mut restored) || restored.library.book.offline != base + 10 { return false }
+    restored.sync.verified = true
+    let retry = offline_request(mut restored) ?? return false
+    if retry.task != .Batch || retry.ids != ["r10"] { return false }
+    let raw = import_message("r10", 77778)
+    spend_mail(mut restored, retry)
+    store_offline(mut restored, retry, "--batch\r\nContent-Type: application/http\r\n\r\nHTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n$raw\r\n--batch--")
+    if !restore_library(mut restored) || restored.library.book.offline != base + 13 { return false }
+    for i in 0..12 {
+        let row = restored.library.entries[base + i]
+        let bytes = library_read(restored.library, MAIL_BODIES + row.file.to_i32())
+        let body = cached_payload(bytes, row.body.to_u64()) ?? return false
+        if body != import_message("r$i", if i < 9 { 77777 } else { 77778 }) { return false }
+    }
+    std.sys.Stdio.eprintln("Verified 9 replies in 120 vs 540 quota units. Reopened a partial thread and fetched only its missing reply.")
+    true
+}
+
+priv fn measure_import() -> u8 needs { std.sys.Stdio, Platform } {
+    let key = random_key() ?? return import_failed("random cache key")
+    if !open_storage(key) { return import_failed("open encrypted cache") }
+    let account = "reader@example.test"
+    let s = import_account(account, key, 100000)
+    let started = Platform.millis()
+    let max_batch = 0i64
+    let total = 27922u64
+    // The clock jumps over quota waits. Normal parsing, storage and
+    // layout selection run on the wall clock, without a desktop window.
+    start_import(mut s, "100", total, true)
+    let expected = 0u64
+    let batches = 0u64
+    let lists = 0u64
+    let resumed = false
+    let forecast = 0i64
+    let halfway = 0i64
+    while !s.library.book.complete {
+        s.sync.background.retain { j => seed_job(j) }
+        s.sync.pending.retain { j => seed_job(j) }
+        if s.seed.wake != 0 {
+            advance_index_time(mut s, s.seed.tick + (s.seed.wake - s.seconds) * 1000)
+            s.seconds = s.seed.wake
+            wake_import(mut s)
+        }
+        if !s.seed.issue.is_empty() { return import_failed(s.seed.issue) }
+        let job = next_request(mut s) ?? {
+            if s.seed.wake > s.seconds { continue }
+            return import_failed("stalled at $expected")
+        }
+        spend_mail(mut s, job)
+        if job.task == .Labels { import_response(mut s, job, r#"{"labels":[]}"#); continue }
+        if job.task == .Folder {
+            if job.folder == .Drafts { import_response(mut s, job, "{}"); continue }
+            let first = s.seed.inbox_first
+            let base = if first { 0u64 } else { std.num.parse_u64(s.library.book.page) ?? 0 }
+            let hi = if first { 35u64 } else { std.num.min(total, base + 500) }
+            let data = "{\"messages\":["
+            for i in base..hi {
+                if i != base { data.push(",") }
+                data.push("{\"id\":\"m$i\"}")
+            }
+            data.push("]")
+            if !first && hi < total { data.push(",\"nextPageToken\":\"$hi\"") }
+            data.push("}")
+            import_response(mut s, job, data)
+            lists += 1
+            continue
+        }
+        if job.task != .Batch { return import_failed("unexpected import request") }
+        let data = ""
+        for id in job.ids {
+            data.push("--batch\r\nContent-Type: application/http\r\n\r\nHTTP/1.1 ")
+            if !resumed && expected == 210 {
+                data.push("429 Busy\r\nRetry-After: 34\r\n\r\n{}\r\n")
+                continue
+            }
+            if id != "m$expected" { return import_failed("wanted m$expected, received $id") }
+            data.push("200 OK\r\nContent-Type: application/json\r\n\r\n")
+            data.push(import_message(id, expected))
+            data.push("\r\n")
+            expected += 1
+        }
+        data.push("--batch--")
+        let now = Platform.millis()
+        import_response(mut s, job, data)
+        max_batch = std.num.max(max_batch, Platform.millis() - now)
+        if s.library.book.count != expected || s.rows.len() != 35 || !local_mail(s) || onboarding(s) { return import_failed("first inbox page or saved count at $expected") }
+        batches += 1
+        if expected == 35 { std.sys.Stdio.eprintln("Inbox open at 35 with ${s.rows.len()} visible rows") }
+        if halfway == 0 && expected >= total / 2 {
+            halfway = s.seconds
+            forecast = index_seconds_left(s)
+            if forecast <= 0 { return import_failed("missing forecast during quota waits") }
+        }
+        // Simulate a quit during a retry period, then reload from the
+        // on-disk checkpoint with the same per-account storage key.
+        if expected == 210 && !resumed && data.contains("429 Busy") {
+            if s.seed.wake != s.seconds + 34 { return import_failed("Retry-After deadline") }
+            let wake = s.seed.wake
+            let before = s.seconds
+            s = import_account(account, key, before)
+            if !restore_library(mut s) || s.library.book.count != 210 || s.library.book.remaining.len() != 290 {
+                return import_failed("restoring a partial index")
+            }
+            if !open_imported_mail(mut s) { return import_failed("reopening the first page") }
+            if !read_local_body(mut s, Job { task: .Message, id: "m0", request: message_get("m0", true) }) { return import_failed("offline first message") }
+            start_import(mut s, "100", total, false)
+            if s.library.book.budget.limited_until != wake || s.rows.len() != 35 { return import_failed("persisted quota deadline or inbox size") }
+            std.sys.Stdio.eprintln("Reopened at 210, read m0 offline. Resuming at m210, 290 IDs remain on list.")
+            resumed = true
+        }
+    }
+    let created = Platform.millis()
+    if expected != total || !resumed || s.seed.background { return import_failed("unfinished first pass") }
+    if s.counts.inbox != total || mail_page_count(s.pager) != 798 || lists != 57 { return import_failed("inbox, page or listing count") }
+    std.sys.Stdio.eprintln("Completed $expected using $lists listings and $batches batches. ${created - started}ms local, slowest batch ${max_batch}ms.")
+    std.sys.Stdio.eprintln("Quota clock advanced ${s.seconds - 100000}s including a throttle at message 210.")
+    std.sys.Stdio.eprintln("Halfway through indexing, forecast ${forecast}s, observed ${s.seconds - halfway}s on the quota clock.")
+    if s.library.book.offline == 0 { return import_failed("missing background body cursor") }
+    let seconds = s.seconds
+    s = import_account(account, key, seconds)
+    if !restore_library(mut s) { return import_failed("restoring the header index") }
+    rebuild_mail(mut s)
+    if !read_local_page(mut s) { return import_failed("first page before body downloads") }
+    s.sync.verified = true
+    let hydrated = 0u64
+    let background = Platform.millis()
+    let checkpoint = read_slot(MAIL_BOOK)
+    if checkpoint.is_empty() { return import_failed("reading the header checkpoint") }
+    let interrupted = false
+    while s.library.book.offline != 0 {
+        if s.sync.offline_at > s.seconds { s.seconds = s.sync.offline_at }
+        let job = offline_request(mut s) ?? {
+            if s.sync.offline_at <= s.seconds && s.library.book.offline != 0 { return import_failed("missing background wakeup") }
+            continue
+        }
+        spend_mail(mut s, job)
+        let data = ""
+        for id in job.ids {
+            data.push("--batch\r\nContent-Type: application/http\r\n\r\nHTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n")
+            let serial = std.num.parse_u64(id[1..]) ?? return import_failed("invalid fixture ID")
+            data.push(import_message(id, serial))
+            data.push("\r\n")
+            hydrated += 1
+        }
+        data.push("--batch--")
+        store_offline(mut s, job, data)
+        if !interrupted {
+            // Recreate a force-quit between writing updated index segments
+            // and publishing the manifest. Only the old cursor is durable.
+            if s.library.entries[RECENT_BODIES].body == 0 || !save_slot(MAIL_BOOK, checkpoint) {
+                return import_failed("simulating interruption during body download")
+            }
+            s = import_account(account, key, s.seconds)
+            if !restore_library(mut s) || s.library.book.count != total ||
+                s.library.entries[RECENT_BODIES].body != 0 || s.library.entries[0].body == 0 {
+                return import_failed("old index after an interrupted commit")
+            }
+            rebuild_mail(mut s)
+            if !read_local_page(mut s) { return import_failed("opening prior index") }
+            s.sync.verified = true
+            interrupted = true
+            hydrated = 0
+            std.sys.Stdio.eprintln("Recovered the prior index after an interrupted body update.")
+        }
+        if hydrated > total { return import_failed("duplicate background downloads") }
+    }
+    if !interrupted || hydrated != total - RECENT_BODIES || !commit_library(mut s.library) { return import_failed("saving downloaded bodies") }
+    std.sys.Stdio.eprintln("Saved another $hydrated bodies on idle in ${Platform.millis() - background}ms of local processing.")
+    // Recreate state instead of leaving any warmed application caches.
+    let when = Platform.millis()
+    s = import_account(account, key, 200000)
+    if !restore_library(mut s) || s.library.book.count != total || !s.library.book.complete { return import_failed("restoring the completed library") }
+    rebuild_mail(mut s)
+    if !read_local_page(mut s) { return import_failed("opening saved inbox") }
+    let reopened = Platform.millis()
+    std.sys.Stdio.eprintln("Restored the finished 28k account in ${reopened - when}ms")
+    for p in 0..798 {
+        go_to_mail_page(mut s, p)
+        if !read_local_page(mut s) || s.rows.len() != std.num.min(35u64, total - p * 35) || s.store.mail.len() > HEADER_LIMIT {
+            return import_failed("invalid page $p or oversized working set")
+        }
+        for i in 0..s.rows.len() {
+            if s.store.mail[s.rows[i]].id != "m${p * 35 + i}" { return import_failed("out-of-order message on page $p") }
+        }
+    }
+    if !read_local_body(mut s, Job { task: .Message, id: "m27921", request: message_get("m27921", true) }) {
+        return import_failed("final message body")
+    }
+    std.sys.Stdio.eprintln("All 798 pages and m27921 verified from disk in ${Platform.millis() - reopened}ms")
+    if !replay_conversations(mut s) { return import_failed("grouped offline replies") }
+    return 0
+}

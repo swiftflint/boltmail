@@ -1,0 +1,71 @@
+namespace ruido
+
+priv fn frequency(hz: f64, rate: f64) -> f64 { hz.clamp(10.0, rate * 0.475) }
+
+@derive(Copy)
+priv struct Sweep { start: f64 = 0.0, end: f64 = 0.0, duration: f64 = 0.0, slope: f64 = 0.0 }
+
+priv fn sweep(hz: f64, to: f64, time: f64, scale: f64, env: Envelope, rc: RenderContext) -> Sweep {
+    let a = frequency(hz * scale, rc.rate)
+    if to <= 0.0 { return Sweep { start: a, end: a } }
+    let b = frequency(to * scale, rc.rate)
+    let duration = if time < 0.0 { env.attack + env.decay } else { (time * rc.stretch).max(0.001) }
+    Sweep { start: a, end: b, duration, slope: (b / a).ln() / duration }
+}
+
+priv fn sweep_at(s: Sweep, t: f64) -> f64 {
+    if t >= s.duration { s.end } else { s.start * (t * s.slope).exp() }
+}
+
+// Transposed direct form II. The same coefficient set can drive both channels.
+@derive(Copy)
+priv struct Biquad {
+    b0: f64 = 1.0, b1: f64 = 0.0, b2: f64 = 0.0
+    a1: f64 = 0.0, a2: f64 = 0.0
+}
+
+@derive(Copy)
+priv struct FilterState { z1: f64 = 0.0, z2: f64 = 0.0 }
+
+priv fn filter_sample(mut state: FilterState, f: Biquad, input: f64) -> f64 {
+    let y = f.b0 * input + state.z1
+    state.z1 = f.b1 * input - f.a1 * y + state.z2
+    state.z2 = f.b2 * input - f.a2 * y
+    y
+}
+
+priv fn biquad(kind: FilterType, hz: f64, q: f64, rate: f64) -> Biquad {
+    let (s, c) = (std.f64.TAU * frequency(hz, rate) / rate).sin_cos()
+    // Web Audio uses dB for resonance on its low- and high-pass nodes.
+    let resonance = if kind == .Lowpass || kind == .Highpass {
+        std.f64.pow(10.0, q.clamp(-60.0, 60.0) / 20.0)
+    } else { q.max(0.0001) }
+    let alpha = s / (2.0 * resonance)
+    let k = 1.0 / (1.0 + alpha)
+    let a1 = -2.0 * c * k
+    let a2 = (1.0 - alpha) * k
+    match kind {
+        .Lowpass => {
+            let b = (1.0 - c) * 0.5 * k
+            Biquad { b0: b, b1: 2.0 * b, b2: b, a1, a2 }
+        }
+        .Highpass => {
+            let b = (1.0 + c) * 0.5 * k
+            Biquad { b0: b, b1: -2.0 * b, b2: b, a1, a2 }
+        }
+        .Bandpass => Biquad { b0: alpha * k, b2: -alpha * k, a1, a2 }
+        .Notch => Biquad { b0: k, b1: a1, b2: k, a1, a2 }
+        .Allpass => Biquad { b0: a2, b1: a1, b2: 1.0, a1, a2 }
+        // Ruido exposes no EQ gain. A 0 dB shelf or peaking node is unity.
+        .Lowshelf | .Highshelf | .Peaking => Biquad {}
+    }
+}
+
+priv struct StereoFilter { coeff: Biquad, left: FilterState = FilterState {}, right: FilterState = FilterState {} }
+
+priv fn filter_stereo(mut filter: StereoFilter, input: Stereo) -> Stereo {
+    Stereo {
+        left: filter_sample(mut filter.left, filter.coeff, input.left)
+        right: filter_sample(mut filter.right, filter.coeff, input.right)
+    }
+}

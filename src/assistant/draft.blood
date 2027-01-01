@@ -1,0 +1,165 @@
+namespace boltmail
+
+// Only an explicit Reply or Reply all can own a suggestion. The serial belongs
+// to this editor instance, even if several tabs reply to the same message.
+priv struct ReplyWriter {
+    pending: bool = false, serial: u64 = 0, engine: Engine = .Rules,
+    step: u64 = 0, wait_until: i64 = 0
+}
+
+priv fn empty_reply(s: App) -> bool {
+    if s.page != .Compose || s.tab >= s.tabs.len() || s.saving || s.tabs[s.tab].request != 0 ||
+        s.tabs[s.tab].reply_for.is_empty() || s.form.fields.len() != 5 || compose_stage(s) != .Body { return false }
+    let body = s.form.fields[4]
+    body.is_empty() || body.len() == s.prefs.signature.len() + 2 && !s.prefs.signature.is_empty() &&
+        body.starts_with("\n\n") && body.ends_with(s.prefs.signature)
+}
+
+priv fn reply_current(s: App) -> bool {
+    s.writer.pending && empty_reply(s) && s.tabs[s.tab].assist_id == s.writer.serial &&
+        s.writer.step == s.form.step && s.writer.engine == active_engine(s.ai) && assistant_ready(s)
+}
+
+priv fn cancel_reply(mut s: App) needs { Network } {
+    if s.ai.running is .Some(job) && job.purpose == .DraftReply && !job.unattended { halt_model(mut s.ai) }
+    s.writer.pending = false
+}
+
+priv fn request_reply(mut s: App) {
+    if s.writer.pending || !empty_reply(s) || s.popup != .None { return }
+    if !assistant_ready(s) { notice(mut s, "Choose a model in Settings → Intelligence to draft replies"); return }
+    let serial = s.writer.serial + 1
+    s.writer = ReplyWriter { pending: true, serial, engine: active_engine(s.ai), step: s.form.step, wait_until: s.seconds + 3 }
+    s.tabs[s.tab].assist_id = serial
+    s.error = ""
+    // Reply can start in a list or a saved tab without opening the reader.
+    // Ask Gmail only for missing thread metadata, never the other bodies.
+    if !s.draft.thread.is_empty() && (s.conversation.id != s.draft.thread ||
+        !s.conversation.indexed && !fetching(s.sync, .Thread, s.draft.thread)) {
+        if reply_source(s) is .Some(i) { prepare_conversation(mut s, i, false) }
+    }
+}
+
+// For a first exchange, infer broad style locally. Never send text, contacts
+// or subjects from unrelated conversations to a model for tone matching.
+priv struct WritingHabits {
+    n: u64 = 0, brief: u64 = 0, greeting: u64 = 0, casual: u64 = 0, emphasis: u64 = 0
+}
+
+priv fn observe_style(mut habits: WritingHabits, m: Mail) {
+    if !m.flags.sent || !can_read_part(m) || m.auth_failed { return }
+    let body = if m.loaded { bounded(m.body, 400) } else { bounded(m.snippet, 400) }
+    let line = clean_line(body).ascii_lower_str()
+    if line.len() < 4 || private_topic(line) || sensitive_excerpt(line) || line.starts_with("on ") && line.contains("wrote:") { return }
+    habits.n += 1
+    if line.len() < 135 { habits.brief += 1 }
+    if line.starts_with("hi ") || line.starts_with("hi,") || line.starts_with("hello") || line.starts_with("dear ") ||
+        line.starts_with("hey") { habits.greeting += 1 }
+    if line.starts_with("hey") || line.starts_with("yep") || line.starts_with("yeah") || line.starts_with("sure") ||
+        line.contains("cheers") || line.contains("sounds good") { habits.casual += 1 }
+    if line.contains("!") { habits.emphasis += 1 }
+}
+
+priv fn writing_habits(s: App) -> str needs { Platform } {
+    let habits = WritingHabits {}
+    for m in s.store.mail {
+        observe_style(mut habits, m)
+        if habits.n >= 12 { break }
+    }
+    if habits.n < 5 {
+        let file = 0u32
+        let block = ""
+        let budget = 4u64
+        let ids = s.library.lookup
+        for i in 0..std.num.min(ids.len(), std.num.min(s.library.entries.len(), 8192u64)) {
+            let row = s.library.entries[i]
+            if !row.flags.sent || row.removed || row.file == 0 || row.flags.spam || row.flags.trash ||
+                row.flags.draft || row.flags.scheduled || find_mail(s.store.mail, ids.at(i)).is_some() { continue }
+            if row.file != file {
+                if budget == 0 { break }
+                budget -= 1
+                file = row.file
+                block = library_read(s.library, MAIL_HEADERS + file.to_i32())
+            }
+            if cached_header(block, expand_ref(s.library, i)) is .Some(m) { observe_style(mut habits, m) }
+            if habits.n >= 12 { break }
+        }
+    }
+    if habits.n < 3 { return "null" }
+    "{\"shortReplies\":${habits.brief * 2 > habits.n},\"greeting\":${habits.greeting * 2 >= habits.n},\"casual\":${habits.casual * 3 >= habits.n},\"exclamations\":${habits.emphasis * 2 >= habits.n}}"
+}
+
+priv fn reply_source(s: App) -> Option<u64> {
+    if !reply_current(s) { return .None }
+    let i = find_mail(s.store.mail, s.tabs[s.tab].reply_for)?
+    let m = s.store.mail[i]
+    if m.thread != s.draft.thread || m.message_id != s.draft.in_reply_to || !allowed_excerpt(s, m, mail_insight(s, m)) { return .None }
+    .Some(i)
+}
+
+priv fn reply_request(s: App, i: u64) -> Option<AnalysisRequest> needs { Platform } {
+    reply_context(s, i, s.writer.engine, s.writer.serial)
+}
+
+priv fn reply_context(s: App, i: u64, engine: Engine, serial: u64) -> Option<AnalysisRequest> needs { Platform } {
+    let lookup = Lookup { plan: AskPlan { thread: true } }
+    collect_conversation(s, mut lookup, i)
+    let selected = lookup.hits.remove(0) ?? return .None
+    let limit = if engine == .Automatic { 5000u64 } else { 7900u64 }
+    let data = "{\"selected\":${selected.input},\"conversation\":["
+    let items: Vec<str> = []
+    let size = data.len() + 160
+    if size > limit { return .None }
+    // Prefer recent messages when space is limited, then present the retained
+    // turns oldest first so a corrected plan isn't mistaken for a prior one.
+    let mine = s.store.mail[i].flags.sent
+    for hit in lookup.hits {
+        if size + hit.input.len() + 1 > limit { continue }
+        size += hit.input.len() + 1
+        if hit.mine { mine = true }
+        items.push(hit.input.clone())
+    }
+    let count = items.len()
+    while count > 0 {
+        if count < items.len() { data.push(",") }
+        count -= 1
+        data.push(items[count])
+    }
+    data.push("],\"writingHabits\":")
+    data.push(if mine { "null" } else { writing_habits(s) })
+    data.push("}")
+    .Some(AnalysisRequest { id: selected.id, engine, serial, purpose: .DraftReply, data: move data })
+}
+
+priv fn reply_step(mut s: App) -> bool needs { Platform, Network } {
+    if !s.writer.pending || s.ai.cancelled || s.ai.running.is_some() || s.ai.testing { return false }
+    let i = reply_source(s) ?? {
+        s.writer.pending = false
+        notice(mut s, "This message isn’t available for drafting")
+        return true
+    }
+    if s.seconds < s.writer.wait_until && (thread_work(s) || fetching(s.sync, .Thread, s.draft.thread)) { return false }
+    if reply_request(s, i) is .Some(job) && start_analysis(job, s.ai.settings) { s.ai.running = .Some(move job) }
+    else { s.writer.pending = false; notice(mut s, "Couldn’t start a draft. Check Intelligence settings.") }
+    true
+}
+
+priv fn reply_result(mut s: App, job: AnalysisRequest, result: Reply) -> bool {
+    if job.purpose != .DraftReply || job.serial != s.writer.serial || job.engine != s.writer.engine || !s.writer.pending { return false }
+    let source = reply_source(s)
+    s.writer.pending = false
+    if source.is_none() || job.id != s.tabs[s.tab].reply_for { return false }
+    let text = if result.status == 200 { assistant_text(job, result.data) } else { "" }
+    if text.is_empty() {
+        notice(mut s, if result.status == 200 { "Couldn’t draft this reply. Try again." } else { assistant_failure(job.engine, result.status) })
+        return true
+    }
+    // A single, undoable insertion above the untouched signature. No send,
+    // recipient edits, clipboard writes or automatic follow-up actions.
+    focus_field(mut s.form, 4, false)
+    set_caret(mut s.form, 0, false)
+    replace_selection(mut s.form, text)
+    s.recovery_due = s.seconds + 2
+    s.error = ""
+    true
+}

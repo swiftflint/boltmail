@@ -1,0 +1,169 @@
+namespace boltmail
+
+// Read the pending card once and consume it before touching any queue.
+// Even a failed validation requires a fresh request and another approval.
+priv fn decide_chat(mut s: App, number: u64, action: Action) needs { Platform } {
+    if !s.chat.open || !s.foreground || s.popup != .None || onboarding(s) || s.chat.turns.is_empty() ||
+        s.saving || s.chat.serial != number || pending_review(s.chat).is_none() { return }
+    let i = s.chat.turns.len() - 1
+    if number != s.chat.turns[i].number || expire_review(mut s) { return }
+    if action == .ChatReject(number) {
+        withdraw_review(mut s.chat, .Rejected, "Rejected · Nothing changed")
+        s.chat.focus = true
+        return
+    }
+    let edit = action == .ChatEdit(number)
+    if !edit && action != .ChatApprove(number) { return }
+    if !s.chat.entry.fields.is_empty() && !s.chat.entry.fields[0].trim().is_empty() {
+        notice(mut s, "Submit or clear your new message first")
+        return
+    }
+    let card = std.mem.replace(mut s.chat.turns[i].review, .None) ?? return
+    let engine = s.chat.turns[i].engine
+    s.chat.revealed = -1
+    s.chat.follow = true
+    let error = if card.item.number != number || card.item.kind != s.chat.turns[i].request ||
+        s.accounts.serial != card.mailbox || card.account.is_empty() || card.account != s.store.account ||
+        s.accounts.target.is_some() || s.accounts.adding.active || s.sync.validating || s.sync.login.is_some() ||
+        !s.sample && (!can_process(s) || !s.bound.eq_ignore_ascii_case(card.account)) ||
+        (if assistant_ready(s) { active_engine(s.ai) } else { Engine.Rules }) != engine {
+        "The account or connection changed. Ask again."
+    } else if card.person is .Some(person) && (!live_contact(s, person) ||
+        (if card.mail is .Some(d) { d.to != person.email } else { true })) {
+        "The contact changed. Check the recipient and ask again."
+    } else if card.zone != s.zone && (card.event.is_some() || card.item.start > 0) {
+        "Your time zone changed. Ask again."
+    } else if edit && card.mail.is_none() { "This action can’t be edited here." }
+    else if card.event.is_some() { approve_calendar(mut s, move card, i) }
+    else { approve_mail(mut s, move card, i, edit) }
+    if !error.is_empty() { chat_receipt(mut s.chat.turns[i], .Failed, error) }
+}
+
+priv fn approve_mail(mut s: App, move card: ChatReview, turn: u64, edit: bool) -> str needs { Platform } {
+    let p = card.item
+    let kind = p.kind
+    let i = 0u64
+    if write_needs_source(kind) {
+        i = local_message(mut s, p.message, false) ?? return "Message no longer available."
+        let m = s.store.mail[i]
+        if m.flags != p.before || m.address != p.target || m.subject != p.subject || m.flags.sent ||
+            !allowed_excerpt(s, m, mail_insight(s, m)) {
+            return "The message changed. Review it and ask again."
+        }
+        if (kind == "reply" || kind == "draft_reply") && (p.reply.is_none() || reply_target(m) != p.reply) {
+            return "The reply address or thread changed. Ask again."
+        }
+        if kind == "forward" && (!m.loaded || !m.opened || m.body.is_empty() || m.body.len() > 12000) {
+            return "Open the original email before forwarding."
+        }
+    }
+    if kind == "snooze" || kind == "schedule_send" {
+        if p.end <= s.seconds || local_instant(p.start, s.offset) != .Some(p.end) { return "The selected time is no longer available." }
+    }
+    if writing_mail(kind) {
+        let d = card.mail ?? return "The email preview is no longer available."
+        if kind == "forward" && !d.text.ends_with(reply_draft(s.store.mail[i], true).text) { return "The original message changed." }
+        if edit || kind == "draft" || kind == "draft_reply" {
+            if s.page == .Edit || s.writer.pending || s.sheet.open { return "Finish the open editor and ask again." }
+            begin_compose(mut s, move d, "", 4)
+            s.form.dirty = true
+            s.recovery_due = s.seconds + 2
+            s.chat.focus = false
+            if floating_chat(s) { s.chat.open = false }
+            chat_receipt(mut s.chat.turns[turn], .Editing, "Opened in composer · Not sent")
+            return ""
+        }
+        let scheduled = kind == "schedule_send"
+        if scheduled && s.sync.session_only { return "Unlock the system credential store to schedule mail." }
+        let when = if scheduled { p.end } else { s.seconds + SEND_UNDO_SECONDS }
+        let attempt = queue_outgoing(mut s, move d, when, scheduled)
+        if !attempt.error.is_empty() { return "Couldn’t queue the email. Nothing was sent." }
+        s.chat.turns[turn].outbox = attempt.id.clone()
+        announce_queue(mut s, move attempt.id, scheduled, when)
+        chat_receipt(mut s.chat.turns[turn], .Queued, if scheduled { "Scheduled · ${review_time(p.start)}" } else { "Queued for sending" })
+        return ""
+    }
+    if p.message.is_empty() { return "Choose one received message." }
+    let first = s.sync.pending.len()
+    let moved = ""
+    if kind == "move_folder" {
+        let label = label_index(s.store.labels, p.value) ?? return "This folder is no longer available."
+        if !valid_id(p.value) || s.store.labels[label].name != p.caption { return "The folder changed. Ask again." }
+        moved = move_to_label(mut s, i, label)
+        if moved.is_empty() { return "This message can’t be moved." }
+    } else if kind == "tag" || kind == "untag" {
+        let label = label_index(s.store.labels, p.value) ?? return "This label is no longer available."
+        if !valid_id(p.value) || s.store.labels[label].name != p.caption || s.store.mail[i].labels.contains(p.value) != (kind == "untag") {
+            return "The label changed. Ask again."
+        }
+        tag_one(mut s, i, label)
+    } else if kind == "category" {
+        if choice_for(s.prefs.choices, p.message) != p.previous { return "The category changed. Ask again." }
+        categorize_message(mut s, i, p.value)
+    } else if kind == "snooze" { snooze_at(mut s, i, p.end) }
+    else {
+        let op = proposed_change(kind) ?? return "That action isn’t available."
+        apply_change(mut s, i, op, true)
+    }
+    if s.sync.pending.len() > first {
+        s.sync.pending[first].chat_turn = p.number
+        chat_receipt(mut s.chat.turns[turn], .Approved, "Approved · Syncing mail")
+    } else {
+        let result = if kind == "move_folder" { move moved } else if proposed_change(kind) is .Some(op) { change_notice(op) } else { s.toast.clone() }
+        chat_receipt(mut s.chat.turns[turn], .Done, result)
+    }
+    ""
+}
+
+priv fn approve_calendar(mut s: App, move card: ChatReview, turn: u64) -> str needs { Platform } {
+    let kind = card.item.kind
+    let event = card.event ?? return "The event preview is no longer available."
+    let ci = calendar_index(s.store.calendars, event.calendar) ?? return "Calendar unavailable."
+    let cal = s.store.calendars[ci]
+    if !cal.visible || cal.name != card.calendar || s.prefs.hidden.contains(event.calendar) ||
+        kind != "rsvp" && !cal.writable || s.page == .Edit || (!s.sample && s.zone.is_empty()) {
+        return "Check your active calendar and ask again."
+    }
+    if kind != "rsvp" && (event.start <= s.now || local_instant(event.start, s.offset).is_none() ||
+        local_instant(event.end, s.offset).is_none()) { return "The event time has passed or changed." }
+    if kind == "event" {
+        if s.sample {
+            s.revision += 1
+            event.id = "local${s.revision}"
+            put_event(mut s.store, move event)
+            rebuild_calendar(mut s)
+        } else {
+            let meet = ""
+            if card.item.value == "meet" {
+                if !cal.meet_allowed { return "Meet is no longer available on this calendar." }
+                meet = random_key() ?? return "Couldn’t create the meeting link."
+            }
+            let request = save_event_request(event, .None, s.zone, meet) ?? return "Please review the event details again."
+            enqueue(mut s, Job { task: .SaveEvent, request, aux: event.calendar, chat_turn: card.item.number })
+        }
+    } else {
+        let token = card.original ?? return "Original event unavailable."
+        let i = event_index(s.store.events, token.calendar, token.id) ?? return "Event no longer available."
+        let current = s.store.events[i]
+        if !same_appointment(token, current) || !share_event(s, current) || current.organizer != card.item.target ||
+            event_index(s.sync.shifted, token.calendar, token.id).is_some() ||
+            fetching(s.sync, .Respond, token.id) || fetching(s.sync, .DeleteEvent, token.id) ||
+            fetching(s.sync, .SaveEvent, token.id) { return "The event changed. Check Calendar and ask again." }
+        let first = s.sync.pending.len()
+        if kind == "rsvp" {
+            if current.end <= s.now || rsvp_request(current, s.store.account, card.item.value).is_none() { return "Check the invitation in Calendar." }
+            send_response(mut s, move event, card.item.value)
+        } else {
+            if !draggable(current) || !current.recurring.is_empty() { return "This event can no longer be moved." }
+            let original = current.clone()
+            change_time(mut s, move original, event.start, event.end, false)
+        }
+        if !s.sample {
+            if first >= s.sync.pending.len() { return "Please check the event in Calendar." }
+            s.sync.pending[first].chat_turn = card.item.number
+        }
+    }
+    if s.sample { chat_receipt(mut s.chat.turns[turn], .Done, "Updated the sample calendar") }
+    else { chat_receipt(mut s.chat.turns[turn], .Approved, "Approved · Updating Calendar") }
+    ""
+}

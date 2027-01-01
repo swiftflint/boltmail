@@ -1,0 +1,341 @@
+namespace boltmail
+
+@derive(Copy)
+priv struct Palette {
+    chrome: u32, paper: u32, ink: u32, secondary: u32, muted: u32, icon: u32,
+    line: u32, shade: u32, hover: u32, selected: u32, current: u32, raised: u32,
+    blue: u32, red: u32, green: u32, yellow: u32, ghost: u32, button: u32, on_button: u32, accent: u32,
+    action_ink: u32, flat: bool = false,
+    rail: u32 = 0, rail_end: u32 = 0, rail_ink: u32 = 0, rail_dim: u32 = 0, rail_on: u32 = 0, rail_on_ink: u32 = 0, spark: u32 = 0
+}
+
+priv fn palette(dark: bool) -> Palette {
+    if dark {
+        // The design uses 5%, 8%, 10% and 50% white on a #1A1A1A surface.
+        // Precompose shared colors once to avoid extra translucent draw passes.
+        Palette { chrome: 0x141414, paper: 0x1a1a1a, ink: 0xffffff, secondary: 0xbababa,
+            muted: 0x8d8d8d, icon: 0x8d8d8d, line: 0x252525, shade: 0x313131, hover: 0x252525,
+            selected: 0x2c2c2c, current: 0x1c2a41, raised: 0x222222, blue: 0x3b82f6,
+            red: 0xf43f5e, green: 0x39ae4a, yellow: 0xf59e0b, ghost: 0x797979, button: 0xf9f9fa, on_button: 0x171719, accent: 0xf9f9fa,
+            action_ink: 0xffffff }
+    } else {
+        Palette { chrome: 0xfafafa, paper: 0xffffff, ink: 0x000000, secondary: 0x6d6d6d,
+            muted: 0x6d6d6d, icon: 0x888888, line: 0xe7e7e7, shade: 0xf0f0f0, hover: 0xf6f6f6,
+            selected: 0xe7e7e7, current: 0xd8e6fd, raised: 0xffffff, blue: 0x437dfb,
+            red: 0xd22d49, green: 0x198443, yellow: 0xa86807, ghost: 0x888888, button: 0x1d1d1f, on_button: 0xffffff, accent: 0x1d1d1f,
+            action_ink: 0x000000 }
+    }
+}
+
+priv struct Frame {
+    swipe: AccountSwipe = AccountSwipe {},
+    update_anchor: Rect = Rect { x: 0, y: 0, w: 0, h: 0 },
+    control: Action = .None, control_at: i64 = -1, host_w: i64 = 0, content_start: u64 = 0,
+    recording_keys: bool = false, menu_page: Page = .Mail, fonts: FontHost = FontHost {},
+    chat_extent: i64 = 0, chat_input: Rect = Rect { x: 0, y: 0, w: 0, h: 0 },
+    motion: Motion = Motion {}, material: bool = false, header_y: i64 = 25,
+    p: Palette, dark: bool, w: i64, h: i64, side: i64, hover: Action = .None,
+    strip: Vec<TabFace> = [], photos: Vec<PhotoNeed> = [], hits: Vec<Hit> = [], extent: i64 = 0, selected_y: i64 = 0, reader_y: i64 = 0, agenda_y: i64 = 0,
+    captions: Vec<AccountCaption> = [],
+    tooltip: str = "", tip_x: i64 = 0, tip_y: i64 = 0, modal_start: u64 = 0,
+    text_spots: Vec<TextSpot> = [], text_scroll: Rect = Rect { x: 0, y: 0, w: 0, h: 0 },
+    text_extent: i64 = 0, reference_view: Rect = Rect { x: 0, y: 0, w: 0, h: 0 },
+    reference_extent: i64 = 0
+}
+
+priv fn hit(mut f: Frame, area: Rect, action: Action) {
+    if area.w > 0 && area.h > 0 { f.hits.push(Hit { area, action }) }
+}
+
+priv fn target(f: Frame, x: i64, y: i64) -> Action {
+    let n = f.hits.len()
+    while n > 0 {
+        n -= 1
+        let area = f.hits[n].area
+        if !contains(area, x, y) { continue }
+        return f.hits[n].action
+    }
+    .None
+}
+
+priv fn blend(a: u32, b: u32, amount: u32) -> u32 {
+    let inverse = 100 - amount
+    let r = (((a >> 16) & 255) * inverse + ((b >> 16) & 255) * amount) / 100
+    let g = (((a >> 8) & 255) * inverse + ((b >> 8) & 255) * amount) / 100
+    let blue = ((a & 255) * inverse + (b & 255) * amount) / 100
+    (r << 16) | (g << 8) | blue
+}
+
+priv fn hover_color(a: u32, b: u32, level: i64) -> u32 {
+    if level <= 0 { return a }
+    if level >= 1000 { return b }
+    blend(a, b, (level / 10).to_u32())
+}
+
+priv fn fill(r: Rect, radius: i64, color: u32) needs { Window } {
+    if r.w > 0 && r.h > 0 { Window.rect(r.x, r.y, r.w, r.h, radius, color, 255) }
+}
+
+priv fn box(x: i64, y: i64, w: i64, h: i64, radius: i64, color: u32) needs { Window } {
+    if w > 0 && h > 0 { Window.rect(x, y, w, h, radius, color, 255) }
+}
+
+priv fn tint(r: Rect, radius: i64, color: u32, alpha: i64) needs { Window } {
+    if r.w > 0 && r.h > 0 { Window.rect(r.x, r.y, r.w, r.h, radius, color, alpha) }
+}
+
+priv fn line(x: i64, y: i64, w: i64, color: u32) needs { Window } { box(x, y, w, 1, 0, color) }
+
+// The native hosts reserve weight zero for the embedded Geist Mono face.
+priv const MONO: i64 = 0
+
+// Boltmail Sans and Segoe UI digits already share one width, so counts and times need no code font.
+priv fn numerals() -> i64 { if std.os.windows() { 440 } else { MONO } }
+
+priv fn label(text: str, x: i64, cy: i64, width: i64, size: i64, weight: i64, color: u32) needs { Window } {
+    if width > 0 && !text.is_empty() { Window.text(text, x, cy, width, size, weight, color, 0) }
+}
+
+priv fn center(text: str, x: i64, cy: i64, width: i64, size: i64, weight: i64, color: u32) needs { Window } {
+    if width > 0 && !text.is_empty() { Window.text(text, x, cy, width, size, weight, color, 1) }
+}
+
+priv fn right(text: str, x: i64, cy: i64, width: i64, size: i64, weight: i64, color: u32) needs { Window } {
+    if width > 0 && !text.is_empty() { Window.text(text, x, cy, width, size, weight, color, 2) }
+}
+
+priv fn glyph(name: str, cx: i64, cy: i64, size: i64, color: u32) needs { Window } {
+    Window.icon(name, cx - size / 2, cy - size / 2, size, color, 1.0, 0.0)
+}
+
+priv fn disclosure(expanded: bool, x: i64, y: i64, color: u32) needs { Window } {
+    glyph(if expanded { "minus" } else { "chevron-down" }, x, y, 11, color)
+}
+
+priv fn clip(r: Rect) needs { Window } { Window.clip(r.x, r.y, r.w, r.h) }
+priv fn unclip() needs { Window } { Window.clip(0, 0, -1, -1) }
+
+priv fn hint(mut f: Frame, text: str, x: i64, y: i64) {
+    f.tooltip = text.clone()
+    f.tip_x = x
+    f.tip_y = y
+}
+
+priv fn tool(mut f: Frame, x: i64, y: i64, name: str, tooltip: str, action: Action, color: u32) needs { Window } {
+    let r = rect(x - 15, y - 15, 30, 30)
+    hit(mut f, r, action)
+    let heat = warmth(f, action)
+    let target = if color == f.p.red || color == f.p.yellow { color } else { f.p.action_ink }
+    if heat > 0 { tint(r, 8, target, tween(0, 18, heat)) }
+    if f.hover == action { hint(mut f, tooltip, x, y) }
+    let ink = if color == f.p.icon || color == f.p.secondary { hover_color(color, target, heat) } else { color }
+    glyph(name, x, y, tween(16, 14, pressure(f, action)), ink)
+}
+
+priv fn button_face(mut f: Frame, r: Rect, action: Action) needs { Window } {
+    action_face(mut f, r, 10, f.p.button, warmth(f, action), pressure(f, action), action)
+    hit(mut f, r, action)
+}
+
+priv fn button(mut f: Frame, r: Rect, title: str, action: Action) needs { Window } {
+    button_face(mut f, r, action)
+    center(title, r.x + 5, r.y + r.h / 2, r.w - 10, 13, 520, f.p.on_button)
+}
+
+// In a set of alternatives the accent identifies the selected option.
+priv fn choice_button(mut f: Frame, r: Rect, title: str, action: Action, selected: bool, size: i64) needs { Window } {
+    let base = if selected { f.p.button } else { f.p.shade }
+    action_face(mut f, r, 10, base, warmth(f, action), pressure(f, action), action)
+    center(title, r.x + 5, r.y + r.h / 2, r.w - 10, size, 500, if selected { f.p.on_button } else { f.p.ink })
+    hit(mut f, r, action)
+}
+
+priv fn cancel_button(mut f: Frame, r: Rect, action: Action) needs { Window } {
+    choice_button(mut f, r, "Cancel", action, false, 13)
+}
+
+priv fn destructive_action(mut f: Frame, r: Rect, title: str, action: Action) needs { Window } {
+    action_face(mut f, r, 10, 0xcc2d40, warmth(f, action), pressure(f, action), action)
+    center(title, r.x + 3, r.y + r.h / 2, r.w - 6, 13, 520, 0xffffff)
+    hit(mut f, r, action)
+}
+
+priv fn sheet_link(mut f: Frame, end: i64, cy: i64, text: str, action: Action) needs { Window } {
+    let w = Window.measure(text, 12, 500) + 20
+    let target = rect(end - w + 9, cy - 15, w, 30)
+    let heat = warmth(f, action)
+    if heat > 0 { tint(target, 7, f.p.accent, tween(0, 20, heat)) }
+    center(text, target.x, cy, w, 12, 500, hover_color(f.p.action_ink, f.p.ink, pressure(f, action)))
+    hit(mut f, target, action)
+}
+
+priv fn circle(cx: i64, cy: i64, diameter: i64, color: u32) needs { Window } {
+    box(cx - diameter / 2, cy - diameter / 2, diameter, diameter, diameter / 2, color)
+}
+
+priv fn rounded_shadow(r: Rect, radius: i64, offset: i64, step: i64, ink: i64) needs { Window } {
+    let n: i64 = 10
+    while n > 0 {
+        tint(rect(r.x - n, r.y + offset - n, r.w + 2 * n, r.h + 2 * n), radius + n, 0, ink)
+        n -= step
+    }
+}
+
+// Only the rounded ends and two narrow sides survive the opaque face.
+// Clipping those ends avoids blending every hidden pixel five to ten times.
+priv fn panel_shadow(r: Rect, radius: i64, offset: i64, step: i64, dark: bool) needs { Window } {
+    let ink = if dark { 11i64 } else { 4i64 }
+    let top = r.y + radius + offset
+    let bottom = r.y + r.h - radius
+    if bottom <= top || r.w < radius * 2 || r.w * r.h < 24000 {
+        rounded_shadow(r, radius, offset, step, ink)
+        return
+    }
+    clip(rect(r.x - 10, r.y + offset - 10, r.w + 20, radius + 10))
+    rounded_shadow(r, radius, offset, step, ink)
+    clip(rect(r.x - 10, bottom, r.w + 20, radius + offset + 10))
+    rounded_shadow(r, radius, offset, step, ink)
+    unclip()
+    let n: i64 = 10
+    while n > 0 {
+        tint(rect(r.x - n, top, n, bottom - top), 0, 0, ink)
+        tint(rect(r.x + r.w, top, n, bottom - top), 0, 0, ink)
+        n -= step
+    }
+}
+
+priv fn floating(mut f: Frame, r: Rect, radius: i64, glass: bool) -> bool needs { Window } {
+    if glass && Window.glass(r.x, r.y, r.w, r.h, radius) == 1 {
+        return true
+    }
+    panel_shadow(r, radius, 5, 1, f.dark)
+    box(r.x - 1, r.y - 1, r.w + 2, r.h + 2, radius + 1, blend(f.p.raised, f.p.ink, 13))
+    fill(r, radius, f.p.raised)
+    false
+}
+
+priv fn finish_glass(native: bool) needs { Window } { if native { Window.seal() } }
+
+// Match DNS labels, never arbitrary substrings or a sender's display name.
+priv fn mark_for(domain: str) -> str {
+    if domain.is_empty() || domain.len() > 253 { return "" }
+    let start: u64 = 0
+    for _ in 0..4 {
+        let suffix = domain[start..domain.len()]
+        let mark = brand_mark(suffix)
+        if !mark.is_empty() { return mark }
+        let at = suffix.find(".") ?? break
+        if at == 0 { break }
+        start += at + 1
+        if !domain[start..domain.len()].contains(".") { break }
+    }
+    ""
+}
+
+priv fn brand_mark(domain: str) -> str {
+    match domain {
+        "amazon.nl" | "amazon.com" | "amazon.in" | "amazon.co.uk" | "amazon.de" | "amazon.ca" |
+        "amazon.fr" | "amazon.it" | "amazon.es" | "amazon.com.au" | "amazon.co.jp" |
+        "amazon.com.br" | "amazon.com.mx" | "amazon.ae" | "amazon.sg" | "amazon.se" |
+        "amazon.pl" | "amazon.com.tr" => "brand-amazon",
+        "google.com" | "accounts.google.com" => "brand-google", "ah.nl" => "brand-albertheijn",
+        "github.com" | "githubsupport.com" => "brand-github", "arc.net" | "thebrowser.company" => "brand-arc",
+        "linear.app" => "brand-linear", "1password.com" => "brand-1password", "openai.com" => "brand-openai",
+        "vercel.com" => "brand-vercel", "figma.com" => "brand-figma", "linkedin.com" => "brand-linkedin",
+        "airbnb.com" => "brand-airbnb", "notion.so" | "notion.com" => "brand-notion", "shopify.com" => "brand-shopify",
+        "apple.com" => "brand-apple", "spotify.com" => "brand-spotify", "dropbox.com" => "brand-dropbox",
+        "dodopayments.com" => "brand-dodopayments",
+        "stripe.com" => "brand-stripe", "uber.com" => "brand-uber", "slack.com" => "brand-slack",
+        "adobe.com" | "adobe.net" => "brand-adobe",
+        "airtable.com" => "brand-airtable",
+        "anthropic.com" => "brand-anthropic",
+        "asana.com" => "brand-asana",
+        "atlassian.com" => "brand-atlassian",
+        "bsky.app" => "brand-bluesky",
+        "bookmyshow.com" => "brand-bookmyshow",
+        "claude.ai" => "brand-claude",
+        "cloudflare.com" => "brand-cloudflare",
+        "coursera.org" => "brand-coursera",
+        "deliveroo.co.uk" | "deliveroo.com" => "brand-deliveroo",
+        "dhl.com" | "dhl.de" => "brand-dhl",
+        "discord.com" | "discordapp.com" => "brand-discord",
+        "docker.com" => "brand-docker",
+        "doordash.com" => "brand-doordash",
+        "dribbble.com" => "brand-dribbble",
+        "ebay.com" | "ebay.co.uk" => "brand-ebay",
+        "facebook.com" | "facebookmail.com" => "brand-facebook",
+        "fedex.com" => "brand-fedex",
+        "flipkart.com" => "brand-flipkart",
+        "framer.com" => "brand-framer",
+        "gitlab.com" => "brand-gitlab",
+        "goindigo.in" => "brand-indigo",
+        "instagram.com" | "instagrammail.com" => "brand-instagram",
+        "loom.com" => "brand-loom",
+        "medium.com" => "brand-medium",
+        "meta.com" => "brand-meta",
+        "microsoft.com" | "microsoftonline.com" | "accountprotection.microsoft.com" => "brand-microsoft",
+        "miro.com" => "brand-miro",
+        "netflix.com" => "brand-netflix",
+        "netlify.com" => "brand-netlify",
+        "nike.com" => "brand-nike",
+        "npmjs.com" | "npmjs.org" => "brand-npm",
+        "paypal.com" | "paypal.co.uk" => "brand-paypal",
+        "paytm.com" => "brand-paytm",
+        "perplexity.ai" => "brand-perplexity",
+        "pinterest.com" | "pinterestmail.com" => "brand-pinterest",
+        "producthunt.com" => "brand-producthunt",
+        "quora.com" => "brand-quora",
+        "razorpay.com" => "brand-razorpay",
+        "reddit.com" | "redditmail.com" => "brand-reddit",
+        "resend.com" => "brand-resend",
+        "stackoverflow.com" | "stackoverflow.email" => "brand-stackoverflow",
+        "substack.com" => "brand-substack",
+        "supabase.com" => "brand-supabase",
+        "swiggy.in" | "swiggy.com" => "brand-swiggy",
+        "trello.com" => "brand-trello",
+        "udemy.com" => "brand-udemy",
+        "ups.com" => "brand-ups",
+        "usps.com" | "usps.gov" => "brand-usps",
+        "whatsapp.com" => "brand-whatsapp",
+        "wise.com" => "brand-wise",
+        "x.com" | "twitter.com" => "brand-x", "mastodon.social" => "brand-mastodon",
+        "ycombinator.com" => "brand-ycombinator",
+        "youtube.com" => "brand-youtube",
+        "zerodha.com" => "brand-zerodha",
+        "zomato.com" => "brand-zomato",
+        "zoom.us" | "zoom.com" => "brand-zoom",
+        _ => ""
+    }
+}
+
+priv fn brand_tile(f: Frame, mark: str, cx: i64, cy: i64, size: i64) needs { Window } {
+    let r = size / 4
+    let x = cx - size / 2
+    let y = cy - size / 2
+    let black = mark == "brand-arc"
+    let edge = if f.dark { 0x393939u32 } else { 0xe7e7e7u32 }
+    box(x - 1, y - 1, size + 2, size + 2, r + 1, edge)
+    box(x, y, size, size, r, if black { 0x28252c } else { 0xffffff })
+    glyph(mark, cx, cy, size, 0x16181a)
+}
+
+priv fn avatar(f: Frame, name: str, domain: str, cx: i64, cy: i64, size: i64) needs { Window } {
+    let mark = mark_for(domain)
+    if !mark.is_empty() { brand_tile(f, mark, cx, cy, size); return }
+    let palette: [u32; 7] = [0x8460ab, 0x368875, 0xae674c, 0x4c79b6, 0xb25e85, 0x6974ac, 0x8e783a]
+    let k = if name.is_empty() { 0u64 } else { name.byte(0).to_u64() % 7 }
+    let tone = palette[k]
+    let bg = blend(f.p.paper, tone, if f.dark { 34 } else { 18 })
+    let ink = if f.dark { blend(tone, 0xffffff, 57) } else { blend(tone, 0x000000, 13) }
+    circle(cx, cy, size, bg)
+    center(initials(name), cx - size / 2, cy, size, std.num.max(10, size * 2 / 5), 550, ink)
+}
+
+priv fn empty_state(f: Frame, icon: str, title: str, detail: str) needs { Window } {
+    let w = f.w - f.side - 8
+    let cx = f.side + w / 2
+    let cy = f.h / 2
+    glyph(icon, cx, cy - 25, 30, f.p.ghost)
+    center(title, f.side + 12, cy + 10, w - 24, 16, 600, f.p.ink)
+    center(detail, f.side + 12, cy + 35, w - 24, 13, 400, f.p.muted)
+}

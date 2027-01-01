@@ -1,0 +1,57 @@
+namespace boltmail
+
+// AppKit and Win32 can run a nested event loop inside the native wait. Only
+// that synchronous call owns this state. No mailbox worker or timer sees it.
+priv struct LiveScene { app: App, frame: Frame }
+
+priv fn size_workspace(mut s: App, input: Input) {
+    // Retain whichever row the user could see before the resize. Do not
+    // jump back to the signed-in row if they deliberately scrolled away.
+    let anchor = -1i64
+    if s.popup == .Account {
+        let start = account_top(s)
+        let end = std.num.min(start + account_slots(s), s.account_menu.rows.len().to_i64())
+        for i in start..end {
+            if s.menu_choice == i || s.menu_choice < 0 && s.account_menu.rows[i.to_u64()] == s.accounts.book.current {
+                anchor = i
+                break
+            }
+        }
+    }
+    s.chat.dragging = false
+    s.window_w = input.width
+    fit_workspace(mut s)
+    s.h = input.height
+    if anchor >= 0 { show_account_row(mut s, anchor) }
+    if std.os.macos() { fit_titlebar(mut s, input.x, input.y) }
+    if s.popup == .Find { move_result(mut s, 0) }
+    if s.popup == .Fonts {
+        let menu = font_layout(s)
+        let at = s.typefaces.focus * FONT_ROW
+        s.typefaces.top = std.num.clamp(menu.top, at - (menu.rows - 1) * FONT_ROW, at)
+    }
+}
+
+priv fn resize_frame(mut s: App, mut frame: Frame, size: Input) needs { Window, Platform } {
+    frame.control = .None
+    frame.hover = .None
+    frame.swipe = AccountSwipe {}
+    s.selecting = false
+    s.conversation.flow.index.held = false
+    if s.grid.mode != .Idle { s.grid = GridDrag {} }
+    clear_tip(mut s, 0)
+    size_workspace(mut s, size)
+    prepare_layout(mut s)
+    paint(mut s, mut frame, false)
+}
+
+// Run the ordinary layout in the native resize transaction, even if the
+// outer loop won't receive another input event until the pointer is released.
+@c_fn("bm_live_reflow")
+pub fn live_reflow(owner: u64, width: i64, height: i64, right: i64, center_y: i64) -> i32 needs { Window, Platform } {
+    if owner == 0 || width < 1 || height < 1 { return 0 }
+    let scene = std.hot.try_box_take<LiveScene>(owner) ?? return 0
+    resize_frame(mut scene.app, mut scene.frame, Input { kind: RESIZE, width, height, x: right, y: center_y })
+    std.hot.box_put<LiveScene>(owner, move scene)
+    1
+}

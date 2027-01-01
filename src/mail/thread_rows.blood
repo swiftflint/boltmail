@@ -1,0 +1,54 @@
+namespace boltmail
+
+// Computed only when a page changes. Even long conversations cost nothing
+// during hover, scrolling, motion or window resize.
+@derive(Copy)
+priv struct ThreadRow {
+    count: u64 = 1, unread: bool = false, answered: bool = false, latest: bool = true
+}
+
+priv fn member_id(s: App, i: u64) -> view str {
+    if s.library.threads.indexed { return s.library.lookup.at(i) }
+    s.store.mail[i].id
+}
+
+priv fn thread_row(s: App, i: u64) -> ThreadRow {
+    let m = s.store.mail[i]
+    let summary = ThreadRow { unread: m.flags.unread, answered: m.flags.sent }
+    let pos = thread_position(s, i) ?? return summary
+    let index = s.library.threads
+    let at = index.nodes[pos].next.to_u64()
+    let when = m.when
+    let millis = m.millis
+    let last = m.id.clone()
+    while at != pos {
+        let j = at
+        at = index.nodes[j].next.to_u64()
+        let id = member_id(s, j)
+        if is_snoozed(s.prefs.later, id, s.seconds) { continue }
+        let flags = if index.indexed { s.library.entries[j].flags } else { s.store.mail[j].flags }
+        let time = if index.indexed { s.library.entries[j].when } else { s.store.mail[j].when }
+        let ms = if index.indexed { s.library.entries[j].links.millis } else { s.store.mail[j].millis }
+        if time > when || time == when && (ms > millis || ms == millis && id > last) {
+            summary.latest = false
+            summary.answered = flags.sent
+            when = time
+            millis = ms
+            last = id.to_owned()
+        }
+        summary.count += 1
+        if flags.unread && (if index.indexed { belongs(s, j, active_folder(s)) }
+            else { in_folder(s.store.mail[j], active_folder(s)) }) { summary.unread = true }
+    }
+    summary
+}
+
+priv fn thread_anchor(s: App, index: u64, id: str) -> bool {
+    if id.is_empty() || index >= s.store.mail.len() { return false }
+    if s.store.mail[index].id == id { return true }
+    if !threaded_folder(active_folder(s)) { return false }
+    let a = thread_position(s, index) ?? return false
+    let b = if s.library.threads.indexed { s.library.lookup.get_str(id) ?? return false }
+        else { find_mail(s.store.mail, id) ?? return false }
+    b < s.library.threads.nodes.len() && s.library.threads.nodes[a].group == s.library.threads.nodes[b].group
+}

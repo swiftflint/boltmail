@@ -1,0 +1,135 @@
+namespace boltmail
+
+// The dark chip fills and labels are paired in the design. Keep the same
+// hues on white paper with a deeper foreground for small text.
+priv fn chip_tone(dark: bool, slot: u64) -> (u32, u32) {
+    if dark {
+        return match slot % 5 {
+            0 => (0x1c2a41, 0xd8e6fd), 1 => (0x413012, 0xfdecce), 2 => (0x2c2241, 0xe8defd),
+            3 => (0x12341d, 0xd1f0d9), _ => (0x411d23, 0xfbb2bf)
+        }
+    }
+    match slot % 5 {
+        0 => (0xd8e6fd, 0x214c91), 1 => (0xfdecce, 0x795108), 2 => (0xe8defd, 0x563596),
+        3 => (0xd1f0d9, 0x175c2c), _ => (0xfde0e6, 0x9c1937)
+    }
+}
+
+priv fn reader_context(s: App, mut f: Frame, m: Mail, x: i64, y: i64, w: i64) -> i64 needs { Window } {
+    let at = x
+    let cy = y + 11
+    let cap = x + w - 40
+    for name in m.labels {
+        let i = label_index(s.store.labels, name) ?? continue
+        let text = s.store.labels[i].name
+        let span = std.num.min(130, Window.measure(text, 12, 510) + 18)
+        if at + span > cap { break }
+        let action = Action.PickLabel(i)
+        let (bg, fg) = chip_tone(f.dark, label_slot(s.store.labels[i]))
+        let r = rect(at, y, span, 23)
+        fill(r, 6, if f.hover == action { blend(bg, fg, 12) } else { bg })
+        center(text, at + 6, cy, span - 12, 12, 510, fg)
+        hit(mut f, r, action)
+        if f.hover == action { hint(mut f, "Show $text", at + span / 2, cy) }
+        at += span + 6
+    }
+    let answered = !s.conversation.parts.is_empty() && s.conversation.parts[s.conversation.parts.len() - 1].sent
+    if s.current < s.insights.len() && show_category(m) && s.insights[s.current].group != .Review &&
+        (!answered || s.insights[s.current].group != .Reply) {
+        let local = s.insights[s.current]
+        let category = category_title(m, local.group)
+        let width = Window.measure(category, 12, 480) + 18
+        if at + width <= cap {
+            badge(f, at, cy, category, insight_color(f.p, local.group))
+            hit(mut f, rect(at, y, width, 23), .Focus(local.group))
+            if f.hover == .Focus(local.group) { hint(mut f, local.reason, at + width / 2, cy) }
+            at += width + 6
+        }
+    }
+    if at == x { return y }
+    if can_read_part(m) {
+        let r = rect(at, y, 24, 23)
+        if f.hover == .Tags { fill(r, 6, f.p.hover); hint(mut f, "Edit labels", at + 12, cy) }
+        glyph("tag", at + 12, cy, 14, f.p.icon)
+        hit(mut f, r, .Tags)
+    }
+    y + 38
+}
+
+priv fn visible_recipient(value: str, account: str) -> str {
+    if value == account { return "me" }
+    if value.contains("<") && value.ends_with(">") && !value.contains(",") {
+        let (name, email) = parse_sender(value)
+        if email == account { return "me" }
+        if !name.is_empty() && email_address(email) && !value.starts_with("<") { return move name }
+    }
+    value.clone()
+}
+
+priv fn header_details(s: App, mut f: Frame, m: Mail, x: i64, y: i64, width: i64) -> i64 needs { Window } {
+    let p = f.p
+    let recipient = visible_recipient(m.recipient, s.store.account)
+    let cc = if m.cc.is_empty() { "" } else { "    Cc ${m.cc}" }
+    let text = "To $recipient$cc"
+    let sent = m.flags.sent && !s.sample && can_read_part(m)
+    let reserve = if sent { sent_toggle(s, mut f, m.id, x + width, y + 11, .SentStatus) } else { 0i64 }
+    let len = std.num.min(std.num.max(width - reserve - 72, 0), Window.measure(text, 13, 410) + 1)
+    label(text, x + 48, y + 11, len, 13, 410, p.secondary)
+    disclosure(s.reader.details, x + 59 + len, y + 11, p.icon)
+    hit(mut f, rect(x + 46, y, len + 26, 24), .ShowDetails)
+    if f.hover == .ShowDetails { hint(mut f, "Sender and recipients", x + 56 + len, y + 10) }
+    if !s.reader.details { return y + 29 }
+    let fields = ["From", "To", "Cc", "Bcc", "Reply to", "Sent", "Security"]
+    let status = if m.auth_failed { "Sender authentication failed" } else if m.verified { "Sender domain verified" }
+        else { "Sender verification unavailable" }
+    let when = "${iso(day_of(m.when))}  ${clock_text(m.when)}  ${s.zone}"
+    let values = [m.address.clone(), m.recipient.clone(), m.cc.clone(), m.bcc.clone(), m.reply_to.clone(), when, status]
+    let row = y + 33
+    line(x + 48, row, width - 48, p.line)
+    row += 9
+    for i in 0..7 {
+        if values[i].is_empty() { continue }
+        right(fields[i], x + 47, row + 12, 56, 12, 460, p.muted)
+        label(values[i], x + 117, row + 12, width - 120, 12, 470, if i == 6 && m.auth_failed { p.red } else { p.ink })
+        row += 24
+    }
+    line(x + 48, row + 8, width - 48, p.line)
+    row + 20
+}
+
+priv fn inline_part(m: Mail, index: u64) -> bool {
+    if m.attachments[index].cid.is_empty() { return false }
+    for pic in m.pictures {
+        if pic.part == index + 1 && pic.link == 0 && pic.source.starts_with("cid:") { return true }
+    }
+    false
+}
+
+priv fn reader_files(s: App, mut f: Frame, m: Mail, x: i64, y: i64, width: i64) -> i64 needs { Window } {
+    if m.attachments.is_empty() { return y }
+    let p = f.p
+    let count: u64 = 0
+    for i in 0..m.attachments.len() { if !inline_part(m, i) { count += 1 } }
+    if count == 0 { return y }
+    let row = y
+    if count > 2 {
+        let head = rect(x - 4, y - 3, 163, 28)
+        label("Attachments  ($count)", x, y + 10, 124, 13, 540, p.ink)
+        glyph(if s.reader.hide_files { "chevron-right" } else { "chevron-down" }, x + 121, y + 10, 11, p.icon)
+        hit(mut f, head, .ShowFiles)
+        if s.reader.hide_files { return y + 36 }
+        row += 30
+    }
+    let at = x
+    for i in 0..m.attachments.len() {
+        if inline_part(m, i) { continue }
+        let a = m.attachments[i]
+        let w = std.num.min(234, width)
+        if at + w > x + width { row += 60; at = x }
+        if row + 54 >= 106 && row < s.h {
+            file_card(s, mut f, a, i, rect(at, row, w, 52), false)
+        }
+        at += w + 8
+    }
+    row + 70
+}

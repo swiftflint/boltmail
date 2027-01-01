@@ -1,0 +1,110 @@
+namespace boltmail
+
+priv fn directs_mail(kind: str) -> bool {
+    kind is "send" | "schedule_send" | "draft" | "forward"
+}
+
+// Read names only from the user's destination clause, never a message,
+// attachment, model clarification or quoted content.
+priv fn recipient_hint(question: str) -> str {
+    let clause = command_text(destination_clause(question))
+    if clause.contains("@") || ambiguous_recipient(clause) { return "" }
+    let split = clause.find(" ") ?? return ""
+    let name = clause[split+1..].trim().trim_matches(",")
+    if (try name.rsplit_once(" to ")) is .Ok(pair) { name = pair.after.trim() }
+    for lead in ["to ", "an email to ", "a message to ", "an email ", "a mail ", "a message ", "email ", "mail ", "someone named ", "someone called "] {
+        if name.starts_with(lead) { name = name[lead.len()..].trim() }
+    }
+    let end = name.len()
+    for stop in [" a message", " an email", " a mail", " a note", " and tell ", " and ask ", " that ",
+        " to confirm ", " with ", " regarding ", " tomorrow", " tonight", " next ", " at ", " on ", " in ", ": ", ", "] {
+        if (try name.find(stop)) is .Ok(i) { end = std.num.min(end, i) }
+    }
+    name = name[0..end].trim().trim_matches(",").trim_matches("?").trim_matches(".").trim_matches("!").trim_matches("\"")
+    if name.is_empty() || name.len() > 120 || name.split_whitespace().len() > 6 ||
+        name is "someone" | "somebody" | "them" | "him" | "her" | "me" | "that" | "this" | "it" |
+            "that email" | "email" | "an email" | "a message" | "a mail" | "a note" | "an e-mail" | "mail" | "a draft" ||
+        name.contains(" and ") || name.contains(";") || name.contains(",") || !clean_preview(name, false) { return "" }
+    name.lower()
+}
+
+priv fn wants_recipient(kind: str, question: str) -> bool {
+    if !directs_mail(kind) || destination_clause(question).contains("@") { return false }
+    if kind != "draft" { return true }
+    let q = command_text(destination_clause(question))
+    q.contains(" to ") || q.contains(" an email") && !q.starts_with("draft an email") && !q.starts_with("write an email")
+}
+
+priv fn needs_wording(question: str, kind: str) -> bool {
+    if kind == "forward" || !writing_mail(kind) { return false }
+    let q = command_text(question)
+    if spoken_note(q).body < q.len() { return false }
+    for marker in [" about ", " asking ", " telling ", " to tell ", " to ask ", " to arrange ", " to confirm ",
+        " and ask ", " and tell ", " with ", " regarding ", " that ", " thanking ", " congratulating ", " apologizing ",
+        " a thank you ", " a thank-you ", " an update ", " summary of ", " introduction ", " following up "] {
+        if q.contains(marker) { return false }
+    }
+    if kind == "reply" || kind == "draft_reply" { return false }
+    if kind == "draft" && !wants_recipient(kind, q) && !q.contains("@") { return false }
+    true
+}
+
+priv fn pick_number(text: str) -> Option<u64> {
+    let word = text.lower().trim_matches(".").trim_matches("!")
+    if word.starts_with("the ") { word = word[4..].trim() }
+    if word.ends_with(" one") { word = word[0..word.len() - 4].trim() }
+    match word {
+        "1" | "one" | "first" | "1st" | "#1" => .Some(0),
+        "2" | "two" | "second" | "2nd" | "#2" => .Some(1),
+        "3" | "three" | "third" | "3rd" | "#3" => .Some(2),
+        "4" | "four" | "fourth" | "4th" | "#4" => .Some(3),
+        _ => .None
+    }
+}
+
+priv fn named_pick(list: Vec<PersonMatch>, text: str) -> Option<u64> {
+    if pick_number(text) is .Some(n) { return if n < list.len() { .Some(n) } else { .None } }
+    let choice: Option<u64> = .None
+    let word = text.lower().trim_matches(".")
+    for i in 0..list.len() {
+        let p = list[i]
+        let domain = p.email.split_once("@") ?? continue
+        if p.name.lower() != word && !p.email.eq_ignore_ascii_case(word) &&
+            !domain.after.eq_ignore_ascii_case(word) && !p.name.lower().split_whitespace().contains(word) { continue }
+        if choice.is_some() { return .None }
+        choice = .Some(i)
+    }
+    choice
+}
+
+priv fn cancel_words(q: str) -> bool {
+    q is "no" | "nope" | "reject" | "cancel" | "cancel it" | "never mind" | "nevermind" | "stop" |
+        "discard" | "cancel that" | "don't send" | "don’t send" | "don’t send it" | "don't send it" | "start over"
+}
+
+priv fn approval_words(q: str) -> bool {
+    q is "yes" | "yep" | "yeah" | "ok" | "okay" | "approve" | "approve it" | "accept" | "send" | "send it" | "go ahead" |
+        "do it" | "confirm" | "yes please" | "yes, please" | "yes send it" | "yes, send it" | "that's him" | "that's her"
+}
+
+// A question is often the entire body of a message. While collecting
+// wording, keep "How are you?" and "What time works?" as written. Explicit
+// mailbox and calendar questions can still start a fresh read-only turn.
+priv fn new_topic(text: str, step: Need) -> bool {
+    let q = command_text(text)
+    if step == .Wording {
+        let first = q.split_once(" ") ?? return false
+        if first.before is "what" | "what’s" | "what's" | "why" | "where" | "how" | "who" | "when" | "which" {
+            for scope in ["inbox", "calendar", "schedule", "unread", "email", "my mail", "my messages",
+                "this message", "this thread", "my orders", "my deliveries", "needs a reply", "did i ", "do i "] {
+                if q.contains(scope) { return true }
+            }
+            return false
+        }
+    }
+    for lead in ["what ", "what’s ", "what's ", "why ", "where ", "how ", "who ", "when ", "which ", "find ", "search ",
+        "list ", "show ", "summarize ", "summarise ", "read ", "check my ", "look up ", "do i ", "did i ", "do we ", "is there "] {
+        if q.starts_with(lead) { return true }
+    }
+    false
+}

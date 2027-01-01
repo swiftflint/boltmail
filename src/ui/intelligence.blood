@@ -1,0 +1,192 @@
+namespace boltmail
+
+priv fn model_mark(f: Frame, source: Engine, x: i64, y: i64) needs { Window } {
+    let domain = match source { .OpenAI => "openai.com", .Gemini => "google.com", .Anthropic => "anthropic.com", _ => "" }
+    if !domain.is_empty() { avatar(f, "", domain, x, y, 24) }
+    else { glyph(if source == .Automatic { "sparkles" } else { "lock" }, x, y, 17, f.p.secondary) }
+}
+
+priv fn model_row(s: App, mut f: Frame, x: i64, y: i64, end: i64, source: Engine, note: str) needs { Window } {
+    let current = engine_for(s.ai.settings.provider)
+    let active = current == source || (!std.os.macos() && current == .Automatic && source == .Rules)
+    let local = source is .Rules | .Automatic
+    let action = Action.UseModel(source)
+    model_mark(f, source, x + 12, y + 32)
+    let name = if source == .Automatic { "Apple Intelligence" } else { engine_name(source) }
+    let right_edge = end - 102
+    let title_end = x + 36 + Window.measure(name, 14, 540)
+    label(name, x + 36, y + 22, right_edge - x - 36, 14, 540, f.p.ink)
+    if active && !local && title_end + 61 < right_edge {
+        circle(title_end + 13, y + 22, 6, f.p.green)
+        label("Active", title_end + 21, y + 22, 42, 12, 500, f.p.green)
+    }
+    label(note, x + 36, y + 43, right_edge - x - 36, 12, 420, f.p.secondary)
+    line(x + 36, y + 64, end - x - 36, f.p.line)
+    if active && local { glyph("check", end - 19, y + 32, 16, f.p.accent); return }
+    let text = if local { "Use" } else if active || provider_ready(s.ai, source) { "Manage" } else { "Connect" }
+    let width = Window.measure(text, 13, 520) + 32
+    button(mut f, rect(end - width, y + 16, width, 32), text, action)
+}
+
+priv fn intelligence_settings(s: App, mut f: Frame, x: i64, top: i64, end: i64) -> i64 needs { Window } {
+    let p = f.p
+    let y = top + 23
+    label_progress(s, mut f, x, y, end)
+    y += 44
+    if std.os.macos() {
+        model_row(s, mut f, x, y, end, .Automatic, automatic_caption(s.ai.apple))
+        y += 64
+    }
+    model_row(s, mut f, x, y, end, .Rules, "Use only sender preferences and built-in filters.")
+    y += 104
+    label("API providers", x, y, end - x, 14, 560, p.ink)
+    y += 12
+    for source in API_PROVIDERS {
+        let model = saved_model(s.ai, source)
+        let display = if model.is_empty() { model_name(provider_model(source)) } else { model_name(model) }
+        model_row(s, mut f, x, y, end, source, display)
+        y += 64
+    }
+    y = inference_sources(s, mut f, x, y + 35, end) + 28
+    let info = if s.ai.status.is_empty() { "Only the selected source receives eligible mail excerpts." } else { s.ai.status.clone() }
+    glyph("lock", x + 12, y, 14, p.icon)
+    label(info, x + 32, y, end - x - 32, 12, 420, if s.ai.status.is_empty() { p.secondary } else { p.red })
+    y += 22
+    toggle_setting(mut f, x, y, end, "shield-alert", "Move high-confidence spam in Gmail",
+        "New mail only. Requires a score of 90 or higher and safety checks.", s.prefs.auto_spam, .SpamRouting)
+    y + 68
+}
+
+priv fn model_input_frame(f: Frame, r: Rect, active: bool) needs { Window } {
+    let edge = if active { f.p.accent } else { blend(f.p.raised, f.p.ink, 13) }
+    fill(rect(r.x - 1, r.y - 1, r.w + 2, r.h + 2), 10, edge)
+    fill(r, 9, if f.dark { blend(f.p.raised, f.p.ink, 4) } else { f.p.paper })
+}
+
+// Concealed credentials never enter the text renderer. Draw only the mask,
+// selection and insertion point until the user explicitly reveals the key.
+priv fn model_key_field(s: App, mut f: Frame, r: Rect) needs { Window } {
+    secret_field(mut f, r, s.ai.entry, "Paste API key", .RevealKey, s.ai.reveal_until > s.seconds && s.foreground, s.ai.testing)
+}
+
+priv fn secret_field(mut f: Frame, r: Rect, form: Form, placeholder: str, action: Action, revealed: bool, busy: bool) needs { Window } {
+    let active = form.focus == 0 && !busy && (action != .ClientReveal || f.control == .None)
+    let visible = revealed && !busy
+    model_input_frame(f, r, active)
+    hit(mut f, r, .Field(0))
+    let x = r.x + 12
+    let cy = r.y + r.h / 2
+    let text_area = rect(x, r.y, r.w - 57, r.h)
+    let n = form.fields[0].len()
+    if visible {
+        entry(mut f, form, 0, text_area, placeholder, 13, 440, true)
+    } else {
+        let span = selection(form)
+        let window = (text_area.w / 8 - 1).to_u64()
+        let end = if active { std.num.min(n, std.num.max(window, form.pos)) } else { std.num.min(n, window) }
+        let start = if end > window { end - window } else { 0u64 }
+        if n == 0 { label(placeholder, x + 2, cy, text_area.w - 2, 13, 430, f.p.ghost) }
+        if active && span.start < span.end && span.start < end && span.end > start {
+            let from = std.num.max(start, span.start)
+            let to = std.num.min(end, span.end)
+            fill(rect(x + 8 * (from - start).to_i64() - 1, cy - 10, 8 * (to - from).to_i64() + 2, 20), 4, f.p.current)
+        }
+        for i in start..end { circle(x + 4 + 8 * (i - start).to_i64(), cy, 5, f.p.ink) }
+        if active && form.anchor == form.pos {
+            fill(rect(x + 8 * (form.pos - start).to_i64(), cy - 8, 1, 16), 0, f.p.accent)
+        }
+    }
+    if !busy && (action != .ClientReveal || n > 0) {
+        tool(mut f, r.x + r.w - 21, cy, if visible { "eye-off" } else { "eye" },
+            if visible { "Hide key" } else { "Show key" }, action, if visible { f.p.accent } else { f.p.icon })
+    }
+}
+
+priv fn draw_remove_key(s: App, mut f: Frame) needs { Window } {
+    let p = f.p
+    let name = engine_name(s.ai.selected)
+    let r = rect((s.w - 408) / 2, (s.h - 179) / 2 + f.motion.rise, 408, 179)
+    overlay(mut f, r)
+    let native = floating(mut f, r, 16, true)
+    let x = r.x + 22
+    let y = r.y
+    model_mark(f, s.ai.selected, x + 12, y + 32)
+    label("Remove $name key?", x + 37, y + 32, 326, 16, 580, p.ink)
+    label("This removes the saved key from this device.", x, y + 69, 366, 13, 440, p.secondary)
+    label("You can still manage it with $name.", x, y + 89, 366, 13, 440, p.secondary)
+    if !s.error.is_empty() { label(s.error, x, y + 109, 366, 12, 460, p.red) }
+    cancel_button(mut f, rect(x + 167, y + 126, 85, 33), .ForgetModel)
+    let danger = rect(x + 258, y + 126, 106, 33)
+    destructive_action(mut f, danger, "Remove key", .ConfirmRemoveKey)
+    finish_glass(native)
+}
+
+priv fn draw_model_list(s: App, mut f: Frame, field: Rect) needs { Window } {
+    let ai = s.ai
+    let p = f.p
+    let at = model_index(ai.selected, ai.entry.fields[1]) % MODEL_COUNT
+    // On macOS the native glass view sits above the window canvas. Keep
+    // both the picker and its hit targets in the form until Window.seal.
+    let r = rect(field.x, field.y, field.w, MODEL_COUNT.to_i64() * 35 + 8)
+    hit(mut f, rect(0, 0, f.w, f.h), .ChooseModel)
+    model_input_frame(f, r, false)
+    let hover = f.hover is .SelectModel(_)
+    for i in 0..MODEL_COUNT {
+        let row = rect(r.x + 4, r.y + 4 + i.to_i64() * 35, r.w - 8, 35)
+        let action = Action.SelectModel(i)
+        let hot = if hover { f.hover == action } else { i == ai.option }
+        let cy = row.y + 18
+        if hot { fill(row, 7, p.current) }
+        if i == at { glyph("check", row.x + 15, cy, 14, p.accent) }
+        let title = model_name(model_id(ai.selected, i))
+        label(title, row.x + 31, cy, 154, 13, if i == at { 560 } else { 460 }, p.ink)
+        right(model_description(i), row.x + 185, cy, row.w - 196, 12, 430, p.secondary)
+        hit(mut f, row, action)
+    }
+}
+
+priv fn draw_model_form(s: App, mut f: Frame) needs { Window } {
+    tint(rect(0, 0, f.w, f.h), 14, 0x000000, if f.dark { 88 } else { 42 })
+    if agent_source(s.ai.selected) { draw_agent_form(s, mut f); return }
+    if s.ai.removing { draw_remove_key(s, mut f); return }
+    let p = f.p
+    let source = s.ai.selected
+    let saved = provider_ready(s.ai, source)
+    let name = engine_name(source)
+    let r = rect((s.w - 432) / 2, (s.h - 288) / 2 + f.motion.rise, 432, 288)
+    overlay(mut f, r)
+    let native = floating(mut f, r, 18, true)
+    let x = r.x + 22
+    let y = r.y
+    let end = x + 388
+    let domain = match source { .OpenAI => "openai.com", .Gemini => "google.com", _ => "anthropic.com" }
+    avatar(f, "", domain, x + 16, y + 36, 32)
+    label(name, x + 44, y + 26, 210, 16, 590, p.ink)
+    if s.error.is_empty() {
+        glyph("lock", x + 49, y + 46, 11, p.icon)
+        label("Key encrypted on this device", x + 60, y + 46, 207, 12, 430, p.secondary)
+    } else { label(s.error, x + 44, y + 47, 344, 12, 480, p.red) }
+    if !s.ai.testing {
+        sheet_link(mut f, end, y + 26, "Get API key", .GetKey)
+    }
+    model_key_field(s, mut f, rect(x, y + 72, 388, 38))
+    let picker = rect(x, y + 122, 388, 38)
+    if s.ai.choosing {
+        draw_model_list(s, mut f, picker)
+        finish_glass(native)
+        return
+    }
+    model_input_frame(f, picker, s.ai.entry.focus == 1 && !s.ai.testing)
+    if f.hover == .ChooseModel { tint(picker, 9, p.ink, 8) }
+    label("Model", x + 12, y + 141, 103, 13, 440, p.secondary)
+    right(model_name(s.ai.entry.fields[1]), x + 115, y + 141, 234, 13, 510, p.ink)
+    glyph("chevron-down", end - 21, y + 141, 14, p.icon)
+    hit(mut f, picker, .ChooseModel)
+    label("$name receives new sender names, subjects, previews", x, y + 184, 389, 12, 420, p.secondary)
+    label("and up to 2 KB of opened mail. API rates apply.", x, y + 203, 389, 12, 420, p.secondary)
+    if saved && !s.ai.testing { destructive_action(mut f, rect(x - 9, y + 233, 96, 34), "Remove key", .ForgetModel) }
+    cancel_button(mut f, rect(end - 219, y + 233, 78, 34), .Dismiss)
+    let action = if s.ai.testing { "Testing…" } else if saved { "Test & use" } else { "Test & connect" }
+    button(mut f, rect(end - 132, y + 233, 132, 34), action, .TestModel)
+    finish_glass(native)
+}

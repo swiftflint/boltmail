@@ -1,0 +1,44 @@
+namespace boltmail
+
+test "tooltips open promptly, stay warm across neighbors and reset on dismissal" {
+    let s = App {}
+    arm_tip(mut s, 1000)
+    arm_tip(mut s, 1150)
+    assert !reveal_tip(mut s, 1229)
+    assert reveal_tip(mut s, 1230) && !reveal_tip(mut s, 1240)
+    clear_tip(mut s, 1300)
+    clear_tip(mut s, 1330)
+    arm_tip(mut s, 1400)
+    assert !reveal_tip(mut s, 1454) && reveal_tip(mut s, 1455)
+    clear_tip(mut s, 1460)
+    arm_tip(mut s, 1801)
+    assert s.tip_at == 2031 && reveal_tip(mut s, 2040)
+    clear_tip(mut s, 0)
+    arm_tip(mut s, 2041)
+    assert s.tip_at == 2271
+    clear_tip(mut s, 2050)
+    assert !reveal_tip(mut s, 2500) && !s.tip_display
+}
+
+test "a pass over icons never warms a tooltip that did not appear" {
+    let s = App {}
+    for i in 0i64..9i64 {
+        arm_tip(mut s, 1000 + 80 * i)
+        assert !reveal_tip(mut s, 1079 + 80 * i)
+        clear_tip(mut s, 1080 + 80 * i)
+    }
+    arm_tip(mut s, 1800)
+    assert s.tip_at == 2030
+}
+
+test "tooltips settle away from the pointer inside the window and respect reduced motion" {
+    let f = Frame { p: palette(true), dark: true, w: 300, h: 400, side: 0, tip_x: 3, tip_y: 24 }
+    assert tip_bounds(f, 401, 0) == rect(8, 42, 284, 26)
+    assert tip_bounds(f, 401, 1000) == rect(8, 46, 284, 26)
+    f.tip_y = 380
+    f.tip_x = 299
+    assert tip_bounds(f, 80, 0) == rect(212, 336, 80, 26)
+    assert tip_bounds(f, 80, 1000) == rect(212, 332, 80, 26)
+    assert motion_progress(mut f.motion.clock, 0, 124) == 1000
+    assert f.motion.clock.next == 0
+}

@@ -1,0 +1,85 @@
+namespace boltmail
+
+// Only opaque click tokens and Gmail IDs survive a profile switch. Never
+// resolve an inactive notification against the visible mailbox's IDs.
+priv fn other_arrival(a: Accounts, token: i64) -> Option<u64> {
+    if token <= 0 { return .None }
+    for i in 0..a.background.boxes.len() {
+        if i == a.book.current || i >= a.book.items.len() || !a.book.items[i].alerts { continue }
+        for item in a.background.boxes[i].recent { if item.token == token { return .Some(i) } }
+    }
+    .None
+}
+
+priv fn known_arrival(s: App, token: i64) -> bool {
+    !arrival_id(s.arrivals, token).is_empty() || other_arrival(s.accounts, token).is_some()
+}
+
+priv fn passive_header(mut s: App, i: u64, root: std.json.Cursor) -> bool needs { Platform, Window } {
+    let item = s.accounts.book.items[i]
+    if !item.alerts { return false }
+    let parsed = parse_gmail(root, s.offset, false) ?? return false
+    if parsed.mail.id != s.accounts.background.id || !parsed.mail.flags.inbox || !parsed.mail.flags.unread { return false }
+    let prefs: Option<Preferences> = .None
+    if select_profile(item) {
+        if (try std.json.decode<Preferences>(read_slot(SETTINGS))) is .Ok(saved) { prefs = .Some(move saved) }
+    }
+    let _ = resume_profile(s.accounts.book.items[s.accounts.book.current])
+    let settings = prefs ?? return false
+    if !settings.mail_alerts { return false }
+    let local = App { sample: false, welcome: .Off, prefs: move settings, seconds: s.seconds, now: s.now,
+        store: Store { account: item.login.account.clone(), mail: [move parsed.mail] },
+        alert_serial: s.alert_serial, foreground: s.foreground }
+    local.arrivals.blocked = s.arrivals.blocked
+    local.arrivals.recent = std.mem.replace(mut s.accounts.background.boxes[i].recent, [])
+    local.insights.push(mail_insight(local, local.store.mail[0]))
+    let index = issue_arrival(mut local, s.accounts.background.id)
+    s.accounts.background.boxes[i].recent = std.mem.replace(mut local.arrivals.recent, [])
+    if index.is_none() { return false }
+    s.alert_serial = local.alert_serial
+    if !desktop_arrival(local, 0) { queue_banner(mut s.arrivals, s.alert_serial) }
+    true
+}
+
+priv fn select_arrival(mut s: App, i: u64, token: i64) {
+    choose_account(mut s, i)
+    if s.accounts.target.is_none() { return }
+    s.accounts.background.looking = false
+    s.accounts.background.open = token
+    s.accounts.background.open_until = s.seconds + 40
+}
+
+// A new message may not be in the local index yet. Resolve the exact header
+// after validating the destination rather than waiting on the entire delta.
+priv fn resume_arrival(mut s: App) -> bool needs { Platform } {
+    let token = s.accounts.background.open
+    if token == 0 { return false }
+    if s.seconds >= s.accounts.background.open_until {
+        s.accounts.background.open = 0
+        notice(mut s, "Couldn’t open this message")
+        return true
+    }
+    if s.accounts.target.is_some() || s.saving || onboarding(s) { return false }
+    let id = arrival_id(s.arrivals, token)
+    if id.is_empty() || !s.prefs.mail_alerts || s.page == .Edit { s.accounts.background.open = 0; return false }
+    if s.popup != .None { return false }
+    if local_message(mut s, id, false) is .Some(i) {
+        s.accounts.background.open = 0
+        if s.page == .Compose { park_compose(mut s) }
+        read_message(mut s, i)
+        return true
+    }
+    if !s.sync.verified || s.sync.paused { return false }
+    if !fetching(s.sync, .Metadata, "notification") {
+        if s.accounts.background.looking {
+            s.accounts.background.open = 0
+            notice(mut s, "This message is no longer available")
+            return true
+        }
+        let job = Job { task: .Metadata, id: "notification", request: message_get(id, false), aux: id }
+        s.sync.pending.insert(0, move job) ?? return false
+        s.accounts.background.looking = true
+        return true
+    }
+    false
+}

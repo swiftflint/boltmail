@@ -1,0 +1,449 @@
+namespace boltmail
+
+priv fn people_fixture() -> App {
+    let s = approval_fixture()
+    s.photos.scopes = FACE_CONTACTS | FACE_OTHERS
+    directory_address(mut s.photos.directory, "Sam Rivers", "sam@rivers.test", 3)
+    directory_address(mut s.photos.directory, "Sam Wells", "sam@wells.test", 2)
+    directory_address(mut s.photos.directory, "Nora West", "nora@west.test", 3)
+    s.photos.directory_ready = true
+    move s
+}
+
+priv fn finish_local(mut s: App) needs { Platform, Network } {
+    for _ in 0..400 {
+        if !chat_busy(s.chat) || s.ai.running.is_some() { return }
+        let _ = chat_step(mut s)
+    }
+}
+
+priv fn ask_in_chat(mut s: App, text: str) needs { Platform, Network } {
+    ask_question(mut s, text)
+    finish_local(mut s)
+}
+
+test "Named recipients come only from the user's destination clause" {
+    for (input, name) in [("Email Sam saying Send it to Nora", "sam"),
+        ("Could you send a message to Sam Rivers about the deck?", "sam rivers"),
+        ("Send a mail to Sam tomorrow at 9 saying Hi", "sam"),
+        ("Email Sam subject Meet Nora saying Hello", "sam"),
+        ("Send it to Sam saying Reply to Alex", "sam"),
+        ("Send Sam an email asking him to print proofs", "sam"),
+        ("Forward this to Sam", "sam"), ("Email him", ""),
+        ("Send someone an email", ""), ("Email Sam or Alex", ""),
+        ("Email bob@example.test about Sam", "")] {
+        assert recipient_hint(input) == name
+    }
+}
+
+test "One saved match becomes the exact reviewed destination, never a silent send" {
+    provide { Platform, Network } {
+        let s = people_fixture()
+        ask_in_chat(mut s, "Email Nora subject Design review saying Friday works.")
+        let card = s.chat.turns[0].review ?? return assert_failed()
+        let mail = card.mail ?? return assert_failed()
+        assert mail.to == "nora@west.test" && mail.subject == "Design review" && mail.text == "Friday works."
+        assert card.details[1].text == "Nora West <nora@west.test>"
+        assert s.queue.is_empty() && s.sync.pending.is_empty() && s.chat.task.is_none()
+        let id = s.chat.serial
+        ask_question(mut s, "yes")
+        assert s.queue.is_empty() && pending_review(s.chat).is_some()
+        decide_chat(mut s, id, .ChatApprove(id))
+        decide_chat(mut s, id, .ChatApprove(id))
+        assert s.queue.len() == 1 && s.chat.turns[0].outcome == .Queued
+    }
+}
+
+test "Two people with the same first name require a choice and carry it into the next reply" {
+    provide { Platform, Network } {
+        for mouse in [false, true] {
+            let s = people_fixture()
+            ask_in_chat(mut s, "Send an email to Sam")
+            let task = s.chat.task ?? return assert_failed()
+            assert task.step == .Pick && task.options.len() == 2 && task.options[0].name == "Sam Rivers"
+            let id = s.chat.serial
+            assert pending_review(s.chat).is_none() && s.queue.is_empty()
+            if mouse {
+                choose_person(mut s, id, 1)
+                choose_person(mut s, id, 0)
+                finish_local(mut s)
+            } else { ask_in_chat(mut s, "the second one") }
+            let second = s.chat.task ?? return assert_failed()
+            assert second.step == .Wording && s.chat.turns[1].answer.contains("Sam Wells")
+            ask_in_chat(mut s, "Friday works. I'll bring the proofs.")
+            let card = s.chat.turns[2].review ?? return assert_failed()
+            let draft = card.mail ?? return assert_failed()
+            assert draft.to == "sam@wells.test" && draft.text == "Friday works. I'll bring the proofs."
+            decide_chat(mut s, id, .ChatApprove(id))
+            assert s.queue.is_empty() && pending_review(s.chat).is_some()
+        }
+    }
+}
+
+test "Clarifying a first name by surname or an address keeps subject and literal body" {
+    provide { Platform, Network } {
+        for answer in ["Wells", "Sam Wells", "sam@wells.test", "2"] {
+            let s = people_fixture()
+            ask_in_chat(mut s, "Send an email to Sam subject Proofs saying “The copy says hello.”")
+            ask_in_chat(mut s, answer)
+            let card = s.chat.turns[1].review ?? return assert_failed()
+            let draft = card.mail ?? return assert_failed()
+            assert draft.to == "sam@wells.test" && draft.subject == "Proofs" && draft.text == "The copy says hello."
+            assert s.queue.is_empty()
+        }
+    }
+}
+
+test "Missing contacts, abbreviated names and unknown choices never guess a mailbox" {
+    provide { Platform, Network } {
+        let s = people_fixture()
+        ask_in_chat(mut s, "Email Sam saying Please call.")
+        ask_in_chat(mut s, "yes")
+        ask_in_chat(mut s, "4")
+        assert pending_review(s.chat).is_none() && session_wait(s.chat).is_some()
+        ask_in_chat(mut s, "cancel")
+        assert s.chat.task.is_none()
+        ask_in_chat(mut s, "Send a message to Nobody saying Yes.")
+        assert pending_review(s.chat).is_none() && session_wait(s.chat).is_some()
+        ask_in_chat(mut s, "Nowhere")
+        ask_in_chat(mut s, "person@outside.test")
+        let card = s.chat.turns[6].review ?? return assert_failed()
+        let d = card.mail ?? return assert_failed()
+        assert d.to == "person@outside.test" && d.text == "Yes."
+        ask_in_chat(mut s, "Email Nor saying Thank you!")
+        assert pending_review(s.chat).is_none()
+        let task = s.chat.task ?? return assert_failed()
+        assert task.step == .Pick && task.options.len() == 1
+        ask_in_chat(mut s, "yes")
+        assert pending_review(s.chat).is_some() && s.queue.is_empty()
+    }
+}
+
+test "Existing personal correspondents work without contact grant and unsafe sources never qualify" {
+    provide { Platform, Network } {
+        let s = people_fixture()
+        s.prefs.contact_photos = false
+        ask_in_chat(mut s, "Email Nora saying Hello")
+        assert pending_review(s.chat).is_none()
+        ask_in_chat(mut s, "Email Priya saying Please call me.")
+        let card = s.chat.turns[1].review ?? return assert_failed()
+        assert (card.mail ?? return assert_failed()).to == "priya@example.com"
+        for i in 0..8 {
+            let m = example_message()
+            m.verified = true
+            m.sender = "Untrusted Person"
+            m.address = "untrusted@example.test"
+            if i == 0 { m.flags.trash = true }
+            if i == 1 { m.flags.spam = true }
+            if i == 2 { m.auth_failed = true }
+            if i == 3 { m.bulk = true }
+            if i == 4 { m.list_id = "list" }
+            if i == 5 { m.verified = false }
+            if i == 6 { m.flags.draft = true }
+            if i == 7 { m.automated = true }
+            let search = PersonSearch { query: "untrusted" }
+            contact_header(s, mut search, m)
+            assert search.matches.is_empty()
+        }
+    }
+}
+
+test "Directory, account or history changes invalidate a pending recipient" {
+    provide { Platform, Network } {
+        for j in 0..4 {
+            let s = people_fixture()
+            ask_in_chat(mut s, "Send Nora an email saying Hello!")
+            assert pending_review(s.chat).is_some()
+            let id = s.chat.serial
+            if j == 0 { s.photos.directory = ContactDirectory {} }
+            if j == 1 { s.photos.scopes = FACE_OTHERS }
+            if j == 2 { s.photos.directory.people[2] = directory_entry("Different", "nora@west.test", "nora@west.test", 3) }
+            if j == 3 { s.accounts.serial += 1 }
+            decide_chat(mut s, id, .ChatApprove(id))
+            assert s.queue.is_empty() && s.chat.turns[0].outcome == .Failed
+        }
+        let s = people_fixture()
+        ask_in_chat(mut s, "Send an email to Sam saying Hi!")
+        let id = s.chat.serial
+        s.seconds += 601
+        choose_person(mut s, id, 0)
+        assert s.chat.serial == id && expire_review(mut s) && s.chat.task.is_none()
+        ask_in_chat(mut s, "the first one")
+        assert pending_review(s.chat).is_none() && s.queue.is_empty()
+        ask_in_chat(mut s, "Send an email to Sam saying Hi!")
+        s.accounts.serial += 1
+        ask_in_chat(mut s, "Sam Wells")
+        assert s.chat.task.is_none() && pending_review(s.chat).is_none()
+    }
+}
+
+test "Cold sent contacts stay local and revalidate their original header at approval" {
+    provide { Platform, Network } {
+        let s = people_fixture()
+        s.library.transient = true
+        let block = MailBlock {}
+        let m = example_message()
+        m.flags.sent = true
+        m.recipient = "Vikram Shah <v@example.test>"
+        assert pack_received(mut s.library, mut block, m, .Personal, "")
+        assert publish_block(mut s.library, move block)
+        let count = s.store.mail.len()
+        ask_in_chat(mut s, "Email Vikram saying Please call.")
+        let card = s.chat.turns[0].review ?? return assert_failed()
+        assert (card.mail ?? return assert_failed()).to == "v@example.test"
+        assert s.store.mail.len() == count && !s.library.entries[0].opened && s.sync.pending.is_empty()
+        s.library.entries[0].removed = true
+        let id = s.chat.serial
+        decide_chat(mut s, id, .ChatApprove(id))
+        assert s.queue.is_empty() && s.chat.turns[0].outcome == .Failed
+    }
+}
+
+// The same boundary as chat_step, stopping just before the provider call.
+priv fn next_preview(mut s: App, value: str) -> Option<AnalysisRequest> needs { Platform } {
+    ask_question(mut s, value)
+    let lookup = std.mem.replace(mut s.chat.lookup, .None) ?? return .None
+    if !lookup.people.query.is_empty() { while !search_people(s, mut lookup) {} }
+    if lookup.related && s.chat.turns.len() >= 2 {
+        for item in s.chat.turns[s.chat.turns.len() - 2].sources { refresh_evidence(s, mut lookup, item) }
+    }
+    if !resolve_person(mut s, mut lookup) { return .None }
+    .Some(chat_request(mut s, move lookup))
+}
+
+test "A model clarification retains the original action and selected local recipient but not the directory" {
+    provide { Platform } {
+        let s = model_review_fixture()
+        s.photos.scopes = FACE_CONTACTS
+        directory_address(mut s.photos.directory, "Sam Rivers", "sam@rivers.test", 3)
+        directory_address(mut s.photos.directory, "Sam Wells", "sam@wells.test", 3)
+        let q = "Email Sam asking for the status of the proofs"
+        assert next_preview(mut s, q).is_none()
+        let first = next_preview(mut s, "The second one") ?? return assert_failed()
+        assert first.purpose == .PlanWrite && first.data.contains("\"recipient\":\"selected\"")
+        assert !first.data.contains("@") && !first.data.contains("Wells") && !first.data.contains("Rivers")
+        assert first.data.contains("\"excerpts\":[]")
+        let clarify = WritePlan { action: "clarify", body: "Which proofs?" }
+        assert plan_result(mut s, first, approval_wire(clarify))
+        let second = next_preview(mut s, "Summer prints.") ?? return assert_failed()
+        assert second.data.contains(q) && second.data.contains("Summer prints.") && second.data.contains("Which proofs?")
+        assert second.data.contains("\"recipient\":\"selected\"") && !second.data.contains("@")
+        assert !plan_result(mut s, first, approval_wire(clarify))
+        let reply = WritePlan { action: "send", to: "selected", subject: "Proofs", body: "How are the summer proofs?" }
+        assert plan_result(mut s, second, approval_wire(reply))
+        let card = s.chat.turns[2].review ?? return assert_failed()
+        let draft = card.mail ?? return assert_failed()
+        assert draft.to == "sam@wells.test" && draft.text == reply.body && s.queue.is_empty()
+    }
+}
+
+test "A selected recipient cannot be overridden by a provider or a change to the directory" {
+    provide { Platform } {
+        for attempt in 0..3 {
+            let s = model_review_fixture()
+            s.photos.scopes = FACE_CONTACTS
+            directory_address(mut s.photos.directory, "Sam Rivers", "sam@rivers.test", 3)
+            let first = next_preview(mut s, "Send an email to Sam about the proofs") ?? return assert_failed()
+            let reply = WritePlan { action: "send", to: "selected", subject: "Proofs", body: "Hi!" }
+            if attempt == 0 { reply.to = "wrong@outside.test" }
+            if attempt == 1 { s.prefs.contact_photos = false }
+            if attempt == 2 { s.accounts.serial += 1 }
+            assert plan_result(mut s, first, approval_wire(reply))
+            assert pending_review(s.chat).is_none() && s.queue.is_empty() && s.chat.task.is_none()
+        }
+    }
+}
+
+test "Bounded details survive a second model question for a calendar request" {
+    provide { Platform } {
+        let s = review_fixture_calendar()
+        let q = "Schedule a meeting with jo@example.test tomorrow"
+        let first = next_preview(mut s, q) ?? return assert_failed()
+        assert plan_result(mut s, first, approval_wire(WritePlan { action: "clarify", body: "What time?" }))
+        let second = next_preview(mut s, "At 3 PM") ?? return assert_failed()
+        assert second.data.contains("What time?") && second.data.contains("At 3 PM")
+        assert plan_result(mut s, second, approval_wire(WritePlan { action: "clarify", body: "For how long?" }))
+        let third = next_preview(mut s, "45 minutes") ?? return assert_failed()
+        assert third.data.contains("45 minutes") && third.data.contains("For how long?") && third.data.contains("At 3 PM")
+        assert third.data.len() < 500 && !third.data.contains("Summer prints")
+        let plan = WritePlan { action: "event", to: "jo@example.test", subject: "Check in",
+            date: iso(s.day + 1), time: "15:00", minutes: "45" }
+        assert plan_result(mut s, third, approval_wire(plan))
+        assert pending_review(s.chat).is_some() && s.sync.pending.is_empty()
+    }
+}
+
+test "A standalone reference reuses only the immediately requested answer and preserves its wording" {
+    provide { Platform, Network } {
+        let s = model_review_fixture()
+        s.chat.turns.push(ChatTurn { number: 1, engine: .OpenAI, question: "Summarize the prints", answer: "The proofs are ready.", pending: false })
+        s.chat.serial = 1
+        s.photos.scopes = FACE_CONTACTS
+        directory_address(mut s.photos.directory, "Nora West", "nora@west.test", 3)
+        ask_in_chat(mut s, "Send it to Nora")
+        let card = s.chat.turns[1].review ?? return assert_failed()
+        let draft = card.mail ?? return assert_failed()
+        assert draft.to == "nora@west.test" && draft.text == "The proofs are ready."
+        assert s.ai.running.is_none() && s.queue.is_empty()
+    }
+}
+
+test "Unrelated questions and explicit new commands end pending clarification without leaking its contents" {
+    provide { Platform } {
+        let s = model_review_fixture()
+        let q = "Email jo@example.test about the confidential design"
+        let first = next_preview(mut s, q) ?? return assert_failed()
+        assert plan_result(mut s, first, approval_wire(WritePlan { action: "clarify", body: "Which design?" }))
+        ask_question(mut s, "What is on my calendar?")
+        let lookup = std.mem.replace(mut s.chat.lookup, .None) ?? return assert_failed()
+        let read = chat_request(mut s, move lookup)
+        assert read.purpose == .Ask && !read.data.contains("design") && !read.data.contains("jo@example.test")
+        assert s.chat.task.is_none()
+        end_turn(mut s.chat, "Nothing scheduled.", "")
+        let other = next_preview(mut s, q) ?? return assert_failed()
+        assert plan_result(mut s, other, approval_wire(WritePlan { action: "clarify", body: "Which design?" }))
+        let third = next_preview(mut s, "Email a@b.test saying Hello!") ?? return assert_failed()
+        assert !third.data.contains("design") && !third.data.contains("jo@example") && third.data.contains("a@b.test")
+    }
+}
+
+test "Follow-up wording keeps ordinary questions, paragraphs and addresses as content" {
+    provide { Platform, Network } {
+        for text in ["How are you?", "What time works for you?", "Hi Nora,\n\nAre you free tomorrow?\nAlex",
+            "Please share your edits with studio@example.test."] {
+            let s = people_fixture()
+            ask_in_chat(mut s, "Email Nora")
+            ask_in_chat(mut s, text)
+            let card = s.chat.turns[1].review ?? return assert_failed()
+            let mail = card.mail ?? return assert_failed()
+            assert mail.to == "nora@west.test" && mail.text == text && s.queue.is_empty()
+        }
+        let s = people_fixture()
+        ask_in_chat(mut s, "Send Sam an email")
+        ask_in_chat(mut s, "the second one, please")
+        ask_in_chat(mut s, "new@outside.test")
+        assert pending_review(s.chat).is_none() && session_wait(s.chat).is_some()
+        ask_in_chat(mut s, "Tell him that Tuesday works.")
+        let card = s.chat.turns[3].review ?? return assert_failed()
+        let mail = card.mail ?? return assert_failed()
+        assert mail.to == "sam@wells.test" && mail.text == "Tuesday works." && s.queue.is_empty()
+    }
+}
+
+test "A named destination followed by a colon uses exact text and never treats the body as a schedule" {
+    provide { Platform, Network } {
+        let s = people_fixture()
+        ask_in_chat(mut s, "Email Nora: Meet me tomorrow at 9. Contact Sam at help@example.test.")
+        let card = s.chat.turns[0].review ?? return assert_failed()
+        let mail = card.mail ?? return assert_failed()
+        assert card.item.kind == "send" && mail.to == "nora@west.test"
+        assert mail.text == "Meet me tomorrow at 9. Contact Sam at help@example.test." && s.queue.is_empty()
+        assert recipient_hint("Email Nora, asking for photos") == "nora"
+        assert verified_destination("Email Sam about the studio", "Sam").is_none()
+    }
+}
+
+test "A writing instruction can use the model without revealing any local candidate or picker prompt" {
+    provide { Platform } {
+        let s = model_review_fixture()
+        s.photos.scopes = FACE_CONTACTS
+        directory_address(mut s.photos.directory, "Sam Rivers", "sam@rivers.test", 3)
+        assert next_preview(mut s, "Email Sam").is_none()
+        let job = next_preview(mut s, "Ask him to bring the prints.") ?? return assert_failed()
+        assert job.data.contains("Ask him to bring the prints.") && job.data.contains("Email Sam")
+        assert !job.data.contains("@") && !job.data.contains("Rivers")
+        assert plan_result(mut s, job, approval_wire(WritePlan { action: "clarify", body: "Include Friday?" }))
+        let final = next_preview(mut s, "Yes") ?? return assert_failed()
+        assert final.data.contains("Include Friday?") && final.data.contains("Yes") && s.queue.is_empty()
+        let plan = WritePlan { action: "send", to: "selected", body: "Could you bring the prints on Friday?" }
+        assert plan_result(mut s, final, approval_wire(plan))
+        let card = s.chat.turns[2].review ?? return assert_failed()
+        let mail = card.mail ?? return assert_failed()
+        assert mail.text == plan.body && mail.to == "sam@rivers.test" && s.queue.is_empty()
+    }
+}
+
+test "Changing the open email during a clarification keeps a reply pinned to its original source" {
+    provide { Platform } {
+        let s = model_review_fixture()
+        let id = s.store.mail[0].id.clone()
+        let first = next_preview(mut s, "Reply to this asking for the prints") ?? return assert_failed()
+        assert plan_result(mut s, first, approval_wire(WritePlan { action: "clarify", body: "Which prints?" }))
+        s.store.mail.push(proxy_letter(2))
+        s.current = s.store.mail.len() - 1
+        rebuild_mail(mut s)
+        let second = next_preview(mut s, "The summer prints.") ?? return assert_failed()
+        assert second.data.contains("Which prints?") && !second.data.contains("studio fees")
+        let answer = WritePlan { action: "reply", source: "1", body: "Could you send the summer prints?" }
+        assert plan_result(mut s, second, approval_wire(answer))
+        let card = s.chat.turns[1].review ?? return assert_failed()
+        assert card.item.message == id && s.queue.is_empty()
+    }
+}
+
+test "Try again reuses only the failed write and never submits a contact card as a new question" {
+    provide { Platform } {
+        let s = model_review_fixture()
+        s.photos.scopes = FACE_CONTACTS
+        directory_address(mut s.photos.directory, "Sam Rivers", "sam@rivers.test", 3)
+        directory_address(mut s.photos.directory, "Sam Wells", "sam@wells.test", 3)
+        assert next_preview(mut s, "Email Sam about the prints").is_none()
+        let first = next_preview(mut s, "2") ?? return assert_failed()
+        s.chat.turns[1].question = "Sam Wells · sam@wells.test"
+        assert plan_result(mut s, first, Reply { status: 503, data: "" })
+        assert !s.chat.turns[1].error.is_empty() && session_wait(s.chat).is_some()
+        let number = s.chat.serial
+        retry_chat(mut s, number)
+        retry_chat(mut s, number)
+        assert s.chat.serial == number + 1 && chat_busy(s.chat) && s.chat.turns.len() == 2
+        let lookup = std.mem.replace(mut s.chat.lookup, .None) ?? return assert_failed()
+        assert resolve_person(mut s, mut lookup)
+        let retry = chat_request(mut s, move lookup)
+        assert retry.data == first.data && !retry.data.contains("@") && retry.purpose == .PlanWrite
+        let response = approval_wire(WritePlan { action: "send", to: "selected", body: "Are the prints ready?" })
+        assert !plan_result(mut s, first, response)
+        assert plan_result(mut s, retry, response)
+        retry_chat(mut s, number)
+        let card = s.chat.turns[1].review ?? return assert_failed()
+        let d = card.mail ?? return assert_failed()
+        assert d.to == "sam@wells.test" && s.queue.is_empty() && pending_review(s.chat).is_some()
+    }
+}
+
+test "Retries cannot resurrect an expired session or replace an unavailable source" {
+    provide { Platform } {
+        for n in 0..4 {
+            let s = model_review_fixture()
+            let first = next_preview(mut s, "Reply to this asking for the prints") ?? return assert_failed()
+            assert plan_result(mut s, first, Reply { status: 503, data: "" })
+            let number = s.chat.serial
+            if n == 0 { s.store.mail[0].flags.spam = true }
+            if n == 1 { s.seconds += 601 }
+            if n == 2 { s.accounts.serial += 1 }
+            if n == 3 { clear_chat(mut s.chat) }
+            retry_chat(mut s, number)
+            assert !chat_busy(s.chat) && s.chat.lookup.is_none() && pending_review(s.chat).is_none() && s.queue.is_empty()
+        }
+    }
+}
+
+test "Recipient lookup waits for in-flight contact pages but never blocks on a missing page or avatar" {
+    provide { Platform, Network } {
+        for slow in [true, false] {
+            let s = people_fixture()
+            s.photos.directory_ready = false
+            s.photos.active = .Some(PhotoRequest { kind: .Others, url: "offline" })
+            ask_question(mut s, "Email Nora saying Hello!")
+            assert !chat_step(mut s) && chat_busy(s.chat) && pending_review(s.chat).is_none()
+            if slow { s.seconds += 3 }
+            else {
+                directory_address(mut s.photos.directory, "Nora Shah", "nora@shah.test", 2)
+                s.photos.active = .Some(PhotoRequest { kind: .Image, url: "offline" })
+            }
+            finish_local(mut s)
+            let task = s.chat.task ?? return assert_failed()
+            assert task.step == .Pick && task.options.len() == if slow { 1u64 } else { 2u64 }
+            assert s.queue.is_empty() && pending_review(s.chat).is_none()
+        }
+    }
+}

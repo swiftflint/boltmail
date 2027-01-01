@@ -1,0 +1,73 @@
+namespace boltmail
+
+priv fn setup_guide_sheet(f: Frame) -> Rect {
+    let w = std.num.min(464i64, f.w - 24)
+    let h = std.num.min(532i64, f.h - 24)
+    rect((f.w - w) / 2, (f.h - h) / 2 + f.motion.rise, w, h)
+}
+
+// A colored marker shows the most recently opened Cloud page. A visit
+// alone is never taken as proof that an external step was completed.
+priv fn project_step(s: App, mut f: Frame, area: Rect, n: str, title: str, note: str, link: SetupLink) needs { Window } {
+    let action = Action.GooglePage(link)
+    let heat = warmth(f, action)
+    let cy = area.y + area.h / 2
+    let x = area.x
+    let p = f.p
+    let current = s.oauth.opened == .Some(link)
+    let mark = p.action_ink
+    let ink = if current { mark } else { hover_color(p.secondary, mark, heat) }
+    if heat > 0 { tint(area, 12, p.ink, tween(0, 12, heat)) }
+    let corner = rect(x + 9, cy - 12, 24, 24)
+    tint(corner, 12, if current { mark } else { p.ink }, if current { 31 } else if f.dark { 18 } else { 11 })
+    center(n, corner.x, cy, 24, 12, 590, ink)
+    let width = area.w - (if link == .Scopes { 110 } else { 82 })
+    let offset = tween(0, 2, heat)
+    label(title, x + 47, cy - 10, width, 14, 570, p.ink)
+    label(note, x + 47, cy + 10, width, 12, 430, p.secondary)
+    glyph("chevron-right", x + area.w - 19 + offset, cy, 13, hover_color(p.icon, p.ink, heat))
+    hit(mut f, area, action)
+    if link == .Scopes {
+        let copied = s.copied_id == "google-scopes" && s.copied_until > s.seconds
+        tool(mut f, x + area.w - 51, cy, if copied { "check" } else { "copy" }, "Copy scopes",
+            .CopyScopes, if copied { p.green } else { p.icon })
+    }
+}
+
+priv fn client_guide_steps(s: App, mut f: Frame, r: Rect) needs { Window } {
+    let compact = r.h < 486
+    let x = r.x + 19
+    let w = r.w - 38
+    let top = r.y + (if compact { 67 } else { 138 })
+    let buttons = r.y + r.h - (if compact { 37 } else { 47 })
+    let contacts = buttons - (if compact { 47 } else { 61 })
+    let gap = (contacts - (if compact { 24 } else { 31 }) - top) / 4
+    let apis = if s.photos.ask_contacts { "Gmail, Calendar and People" } else { "Gmail and Calendar" }
+    let live = !s.sync.push.config.topic.is_empty()
+    let copied = s.copied_id == "google-scopes" && s.copied_until > s.seconds
+    for i in 0..3 {
+        tint(rect(x + 21, top + i.to_i64() * gap + gap / 2 + 15, 1, gap - 30),
+            0, f.p.ink, if f.dark { 35 } else { 24 })
+    }
+    project_step(s, mut f, rect(x, top, w, gap), "1", "Enable Google APIs",
+        if live { "$apis, plus Pub/Sub." } else { "$apis in one step." }, .APIs)
+    project_step(s, mut f, rect(x, top + gap, w, gap), "2", "Set up the consent screen",
+        "For testing, add yourself under Test users.", .Audience)
+    project_step(s, mut f, rect(x, top + gap * 2, w, gap), "3",
+        if copied { "Scopes copied" } else { "Copy scopes and open Data Access" },
+        "Paste into “Manually add scopes” and save.", .Scopes)
+    project_step(s, mut f, rect(x, top + gap * 3, w, gap), "4", "Create a Desktop app client",
+        "Download the JSON file with your ID and secret.", .Clients)
+
+    let inset = r.x + 28
+    let width = r.w - 56
+    line(inset, contacts - (if compact { 23 } else { 30 }), width, f.p.line)
+    google_contact_choice(s, mut f, inset, contacts, width)
+    let manual = rect(inset, buttons - 20, width * 43 / 100, 40)
+    let file = rect(manual.x + manual.w + 10, buttons - 20, width - manual.w - 10, 40)
+    let resume = !s.oauth.entry.fields[1].is_empty()
+    google_button(mut f, manual, if resume { "Client details" } else { "Enter manually" },
+        "oauth-key", .ClientDetails, false)
+    google_button(mut f, file, if s.oauth.dropping { "Drop to import" } else { "Choose JSON file" },
+        "folder", .ClientFile, true)
+}

@@ -1,0 +1,7 @@
+Package {
+    name: "ruido"
+    version: "0.1.0"
+    toolchain: "0.0.30"
+    caps: [.Fs]
+    deps: [Dep { name: "audio", source: .Blood, caps: [.Fs] }]
+}

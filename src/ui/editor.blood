@@ -1,0 +1,187 @@
+namespace boltmail
+
+@derive(Copy)
+priv struct TextSpot {
+    line: TextLine, x: i64, size: i64, weight: i64
+}
+
+priv const LINE_HEIGHT: i64 = 23
+
+// Binary search the measured native font advances, staying on UTF-8 boundaries.
+priv fn fit_offset(text: str, span: TextLine, w: i64, size: i64, weight: i64) -> u64 needs { Window } {
+    if w <= 0 || span.start == span.end { return span.start }
+    if Window.measure(text[span.start..span.end], size, weight) <= w { return span.end }
+    let low = span.start
+    let high = span.end
+    while low + 1 < high {
+        let middle = text.floor_char_boundary((low + high) / 2)
+        if middle <= low { break }
+        if Window.measure(text[span.start..middle], size, weight) <= w { low = middle }
+        else { high = middle }
+    }
+    low
+}
+
+priv fn offset_for_x(text: str, span: TextLine, x: i64, size: i64, weight: i64) -> u64 needs { Window } {
+    if x <= 0 { return span.start }
+    let low = fit_offset(text, span, x, size, weight)
+    if low == span.end { return low }
+    if low > span.start { low = std.text.prev_grapheme(text, std.text.next_grapheme(text, low)) }
+    let high = std.num.min(span.end, std.text.next_grapheme(text, low))
+    let left = Window.measure(text[span.start..low], size, weight)
+    let right = Window.measure(text[span.start..high], size, weight)
+    if x - left >= right - x { high } else { low }
+}
+
+priv fn wrap_text(mut form: Form, width: i64, height: i64) needs { Window } {
+    if form.multiline >= form.fields.len() || width <= 0 { return }
+    let text = form.fields[form.multiline]
+    if form.width != width {
+        if form.width != -width { form.lines.clear() }
+        form.width = width
+        let start: u64 = 0
+        if !form.lines.is_empty() {
+            start = form.lines[form.lines.len() - 1].end
+            if start < text.len() && text.byte(start) == 10 { start += 1 }
+        }
+        let guess = std.num.clamp(width / 3 + 32, 32, 1024).to_u64()
+        while start < text.len() {
+            let last = text.floor_char_boundary(std.num.min(text.len(), start + guess))
+            let lf = text[start..last].find("\n") ?? last - start
+            let stop = start + lf
+            let end = fit_offset(text, TextLine { start, end: stop }, width - 2, 14, form.paragraph_weight)
+            if end < stop {
+                let split = end
+                while split > start && text.byte(split - 1) != 32 { split -= 1 }
+                if split > start { end = split }
+                if end == start { end = std.text.next_grapheme(text, start) }
+            }
+            form.lines.push(TextLine { start, end })
+            start = end
+            if start < text.len() && text.byte(start) == 10 { start += 1 }
+        }
+        if text.is_empty() || text.ends_with("\n") {
+            form.lines.push(TextLine { start: text.len(), end: text.len() })
+        }
+    }
+    let max_scroll = std.num.max(0, form.lines.len().to_i64() * LINE_HEIGHT - height)
+    if form.follow && form.focus == form.multiline && height > 0 {
+        let y = line_at(form.lines, form.pos).to_i64() * LINE_HEIGHT
+        if y < form.top { form.top = y }
+        if y + LINE_HEIGHT > form.top + height { form.top = y + LINE_HEIGHT - height }
+        form.follow = false
+    }
+    form.top = std.num.clamp(form.top, 0, max_scroll)
+}
+
+priv fn intersect(a: Rect, b: Rect) -> Rect {
+    let x = std.num.max(a.x, b.x)
+    let y = std.num.max(a.y, b.y)
+    rect(x, y, std.num.min(a.x + a.w, b.x + b.w) - x, std.num.min(a.y + a.h, b.y + b.h) - y)
+}
+
+priv fn text_position(mut form: Form, f: Frame, field: u64, index: u64, input: Input) needs { Window } {
+    if field >= form.fields.len() || index >= f.text_spots.len() { return }
+    let spot = f.text_spots[index]
+    let line = spot.line
+    let text = form.fields[field]
+    if line.end > text.len() { return }
+    let pos = offset_for_x(text, line, input.x - spot.x, spot.size, spot.weight)
+    let extend = form.focus == field && (input.mods & SHIFT != 0 || input.kind == MOVE)
+    form.focus = field
+    if input.kind == DOUBLE {
+        let start = text_shift(text, pos, false, true)
+        let end = text_shift(text, start, true, true)
+        let tail = end
+        while tail > start && text.byte(tail - 1) <= 32 { tail -= 1 }
+        form.anchor = start
+        form.pos = tail
+    } else { set_caret(mut form, pos, extend) }
+}
+
+priv fn text_run(mut f: Frame, form: Form, field: u64, span: TextLine, bounds: Rect, view: Rect,
+    size: i64, weight: i64, active: bool, caret: bool) needs { Window } {
+    let ink = f.p.ink
+    colored_run(mut f, form, field, span, bounds, view, size, weight, active, caret, ink)
+}
+
+priv fn colored_run(mut f: Frame, form: Form, field: u64, span: TextLine, bounds: Rect, view: Rect,
+    size: i64, weight: i64, active: bool, caret: bool, ink: u32) needs { Window } {
+    let text = form.fields[field]
+    let selected = active && form.focus == field
+    let p = f.p
+    let cy = bounds.y + bounds.h / 2
+    let x = bounds.x
+    if selected && form.pos != form.anchor {
+        let range = selection(form)
+        let lo = std.num.clamp(range.start, span.start, span.end)
+        let hi = std.num.clamp(range.end, span.start, span.end)
+        if hi > lo {
+            let a = Window.measure(text[span.start..lo], size, weight)
+            let b = Window.measure(text[span.start..hi], size, weight)
+            box(x + a, cy - size / 2 - 3, b - a, size + 6, 2, p.current)
+        }
+    }
+    Window.text(text[span.start..span.end], x, cy, bounds.w, size, weight, ink, 0)
+    if selected && caret && form.anchor == form.pos && form.pos >= span.start && form.pos <= span.end {
+        let dx = Window.measure(text[span.start..form.pos], size, weight)
+        box(x + dx, cy - size / 2 - 2, 1, size + 4, 0, p.accent)
+    }
+    let index = f.text_spots.len()
+    f.text_spots.push(TextSpot { line: span, x, size, weight })
+    hit(mut f, intersect(bounds, view), .EditText(field, index))
+}
+
+priv fn entry(mut f: Frame, form: Form, field: u64, r: Rect, placeholder: str, size: i64, weight: i64,
+    active: bool) needs { Window } {
+    if field >= form.fields.len() { return }
+    let text = form.fields[field]
+    let focused = active && form.focus == field
+    let start: u64 = 0
+    if focused && form.pos > 0 {
+        start = text.floor_char_boundary(std.num.max(form.pos, 1536u64) - 1536)
+        let w = Window.measure(text[start..form.pos], size, weight)
+        if w >= r.w - 8 {
+            start = fit_offset(text, TextLine { start, end: form.pos }, w - r.w + 10, size, weight)
+            if start < form.pos { start = std.text.next_grapheme(text, start) }
+        }
+    }
+    if text.is_empty() {
+        label(placeholder, r.x + 1, r.y + r.h / 2, r.w - 1, size, weight, f.p.ghost)
+    }
+    let span = TextLine { start, end: text.floor_char_boundary(std.num.min(text.len(), start + 2048)) }
+    text_run(mut f, form, field, span, r, r, size, weight, active, true)
+}
+
+priv fn paragraph(mut f: Frame, form: Form, r: Rect, top: i64, placeholder: str, active: bool, readonly: bool) needs { Window } {
+    if form.multiline >= form.fields.len() { return }
+    let field = form.multiline
+    let length = form.fields[field].len()
+    let h = LINE_HEIGHT
+    let bottom = r.y + r.h
+    let start = (std.num.max(0, top) / h).to_u64()
+    let y = r.y - top + start.to_i64() * h
+    let last = form.lines.len()
+    if !readonly { hit(mut f, r, .Field(field)) }
+    if length == 0 { label(placeholder, r.x + 1, y + h / 2, r.w - 2, 14, form.paragraph_weight, f.p.muted) }
+    clip(r)
+    if start < last {
+        for i in start..last {
+            if y >= bottom { break }
+            let span = form.lines[i]
+            let caret = !readonly && (i + 1 == last || form.pos < form.lines[i + 1].start)
+            text_run(mut f, form, field, span, rect(r.x, y, r.w, h), r, 14, form.paragraph_weight, active, caret)
+            y += h
+        }
+    }
+    if !readonly {
+        f.text_extent = std.num.max(0, last.to_i64() * h - r.h)
+        f.text_scroll = r
+        if f.text_extent > 0 {
+            let thumb = std.num.max(15, r.h * r.h / (r.h + f.text_extent))
+            let dy = (r.h - thumb) * form.top / f.text_extent
+            tint(rect(r.x + r.w - 3, r.y + dy, 3, thumb), 2, f.p.ink, 42)
+        }
+    }
+    unclip()
+}

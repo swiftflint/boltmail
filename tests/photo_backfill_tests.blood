@@ -1,0 +1,182 @@
+namespace boltmail
+
+priv fn photo_fixture() -> App {
+    let s = App { sample: false, bound: "me@example.org", seconds: 100 }
+    s.sync.verified = true
+    s.sync.storage = "synthetic"
+    s.sync.token = "session"
+    s.sync.expires = 1000
+    s.store.account = s.bound.clone()
+    s.library.book.account = s.bound.clone()
+    s.library.book.complete = true
+    s.photos.directory_ready = true
+    // Both public lookups start off. These tests cover someone who opted in.
+    s.prefs.public_photos = true
+    s.prefs.company_icons = true
+    move s
+}
+
+priv fn archived_letter(n: u64) -> Mail {
+    let m = sample_message("mail$n", "Studio", "Hello@ExampleStudio.org", "A note", "", "", 500, true, false)
+    m.flags.inbox = false
+    move m
+}
+
+test "offscreen mail uses one idle lookup, then the domain, across many pages of duplicate senders" {
+    provide { Platform } {
+        let s = photo_fixture()
+        s.library.transient = true
+        for file in 0..5 {
+            let block = MailBlock {}
+            for n in 0..35 {
+                let m = archived_letter(file * 35 + n)
+                if file < 2 { m.verified = false }
+                assert pack_mail(mut block, m, .Personal, "")
+            }
+            assert publish_block(mut s.library, move block)
+        }
+        // The current flags override the snapshot. Spam and trash never trigger a request.
+        s.library.entries[70].flags.spam = true
+        s.library.entries[71].flags.trash = true
+        s.library.entries[72].removed = true
+        s.library.entries[73].flags.draft = true
+        s.library.entries[74].flags.scheduled = true
+        s.library.entries[75].group = 6
+        for n in 0..25 {
+            if !s.photos.pending.is_empty() { break }
+            scan_photo_headers(mut s)
+        }
+        assert s.library.photo_scan.cursor == 76 && s.photos.pending.len() == 1
+        assert s.photos.background == "hello@examplestudio.org"
+        let first = s.photos.pending.remove(0) ?? PhotoRequest { kind: .Logo, url: "" }
+        assert first.rank == 1 && !first.url.contains("examplestudio.org")
+        photo_miss(mut s, first, 404)
+        scan_photo_headers(mut s)
+        assert s.photos.pending.len() == 1 && s.photos.background == "@examplestudio.org"
+        assert s.photos.pending[0].kind == .Logo
+        // Scrolling into view joins the existing request.
+        let need = PhotoNeed { key: "@examplestudio.org", company: "examplestudio.org", cached: false, external: true }
+        assert !resolve_portraits(mut s, [move need])
+        assert s.photos.pending.len() == 1 && s.photos.background.is_empty()
+        s.photos.pending.clear()
+        s.photos.lookup.put("@examplestudio.org", 0)
+        let at = s.library.photo_scan.cursor
+        scan_photo_headers(mut s)
+        assert s.library.photo_scan.cursor <= at + 96 && s.photos.pending.is_empty()
+        for n in 0..26 { scan_photo_headers(mut s) }
+        assert s.library.photo_scan.cursor == 175 && s.library.photo_scan.headers.is_empty()
+        assert s.photos.pending.is_empty() && s.store.mail.is_empty()
+    }
+}
+
+test "background photos wait for the owning account, contact directory and free worker" {
+    provide { Platform, Network } {
+        let s = photo_fixture()
+        s.library.transient = true
+        let block = MailBlock {}
+        assert pack_mail(mut block, archived_letter(1), .Personal, "")
+        assert publish_block(mut s.library, move block)
+        assert !scanning_photos(s)
+        s.library.transient = false
+        assert scanning_photos(s)
+        s.sync.session_only = true
+        assert !scanning_photos(s)
+        s.sync.session_only = false
+        s.prefs.keep_cache = false
+        assert !scanning_photos(s)
+        s.prefs.keep_cache = true
+        s.library.book.account = "other@example.org"
+        assert !scanning_photos(s)
+        s.library.book.account = s.bound.clone()
+        s.sync.verified = false
+        assert !scanning_photos(s)
+        s.sync.verified = true
+        s.sync.paused = true
+        assert !scanning_photos(s)
+        s.sync.paused = false
+        s.sync.expires = 110
+        assert !scanning_photos(s)
+        s.sync.expires = 1000
+        s.prefs.public_photos = false
+        s.prefs.company_icons = false
+        assert !scanning_photos(s)
+        s.prefs.company_icons = true
+        refresh_photos(mut s)
+        assert !s.photos.directory_ready && !scanning_photos(s)
+        s.photos.directory_ready = true
+        assert scanning_photos(s)
+        assert header_photo(mut s, archived_letter(1)) && s.photos.pending[0].kind == .Logo
+        assert !scanning_photos(s)
+        s.library.photo_scan.headers = "private page"
+        cancel_photos(mut s)
+        assert s.library.photo_scan.headers.is_empty() && s.photos.pending.is_empty() && !scanning_photos(s)
+    }
+}
+
+test "cached mail lookup respects authentication, local marks, contact precedence and sent privacy" {
+    provide { Platform } {
+        let s = photo_fixture()
+        let m = archived_letter(1)
+        m.verified = false
+        assert !header_photo(mut s, m)
+        m.verified = true
+        m.auth_failed = true
+        assert !header_photo(mut s, m)
+        m.auth_failed = false
+        m.misleading_link = true
+        assert !header_photo(mut s, m)
+        m.misleading_link = false
+        m.address = s.bound.clone()
+        assert !header_photo(mut s, m)
+        m.address = "support@github.com"
+        assert !header_photo(mut s, m)
+        m.address = "friend@examplestudio.org"
+        assert put_source(mut s.photos, m.address, "https://lh3.googleusercontent.com/person", 3)
+        assert header_photo(mut s, m) && s.photos.pending[0].rank == 3
+        s.photos.pending.clear()
+        m.flags.sent = true
+        m.recipient = "Person <user@provider.org>, Second <someone@else.org>"
+        assert header_photo(mut s, m)
+        assert s.photos.pending[0].kind == .Logo && s.photos.pending[0].key == "@provider.org"
+        s.photos.pending.clear()
+        s.prefs.company_icons = false
+        assert !header_photo(mut s, m)
+        m.flags.sent = false
+        s.photos.lookup.put(m.address.clone(), 42)
+        assert !header_photo(mut s, m)
+    }
+}
+
+test "public directory misses expire, yield to contacts and disappear on opt-out" {
+    provide { Platform } {
+        let s = photo_fixture()
+        let sender = PhotoRequest { kind: .Image, url: "", key: "friend@examplestudio.org", rank: 1 }
+        let company = PhotoRequest { kind: .Logo, url: "", key: "@examplestudio.org" }
+        photo_miss(mut s, sender, 503)
+        assert s.photos.book.misses.is_empty() && s.library.photo_scan.next > Platform.millis()
+        photo_miss(mut s, company, 404)
+        photo_miss(mut s, sender, 404)
+        assert s.photos.book.misses.len() == 2 && s.photos.changed
+        let content = std.json.encode(s.photos.book)
+        s.photos.book = std.json.decode<PhotoBook>(content) ?? PhotoBook {}
+        s.photos.failed.clear()
+        apply_photo_misses(mut s)
+        assert s.photos.failed.len() == 2
+        s.photos.failed.clear()
+        assert put_source(mut s.photos, sender.key, "https://lh3.googleusercontent.com/photo", 3)
+        apply_photo_misses(mut s)
+        assert !s.photos.failed.contains_str(sender.key)
+        assert s.photos.failed.contains_str(company.key)
+        s.prefs.company_icons = false
+        apply_photo_misses(mut s)
+        assert s.photos.book.misses.is_empty()
+        s.prefs.company_icons = true
+        photo_miss(mut s, company, 404)
+        s.seconds += 86400
+        s.photos.failed.clear()
+        apply_photo_misses(mut s)
+        assert s.photos.failed.is_empty() && s.photos.book.misses.is_empty()
+        let old = std.json.decode<PhotoBook>(r#"{"account":"me@example.org","entries":[]}"#) ?? PhotoBook {}
+        assert old.account == "me@example.org" && old.misses.is_empty()
+    }
+}

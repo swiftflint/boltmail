@@ -1,0 +1,178 @@
+namespace boltmail
+
+// Offsets are UTF-8 byte positions. Arrow keys, selection and deletion advance
+// by grapheme so emoji and composed text remain a single user action.
+@derive(Copy)
+priv struct TextLine { start: u64, end: u64 }
+
+priv struct Edit { chained: bool = false, field: u64, start: u64, removed: str, inserted: str }
+
+priv fn set_caret(mut form: Form, pos: u64, extend: bool) {
+    if form.focus >= form.fields.len() { return }
+    let text = form.fields[form.focus]
+    form.pos = text.floor_char_boundary(std.num.min(text.len(), pos))
+    if !extend { form.anchor = form.pos }
+    form.follow = true
+}
+
+priv fn focus_field(mut form: Form, index: u64, select: bool) {
+    if index >= form.fields.len() { return }
+    form.focus = index
+    form.pos = form.fields[index].len()
+    form.anchor = if select { 0u64 } else { form.pos }
+    form.follow = true
+}
+
+priv fn selection(form: Form) -> TextLine {
+    TextLine { start: std.num.min(form.pos, form.anchor), end: std.num.max(form.pos, form.anchor) }
+}
+
+priv fn selected_text(form: Form) -> str {
+    if form.focus >= form.fields.len() { return "" }
+    let range = selection(form)
+    form.fields[form.focus][range.start..range.end].clone()
+}
+
+priv fn text_shift(text: str, index: u64, rightward: bool, word: bool) -> u64 {
+    let pos = index
+    if rightward {
+        if pos == text.len() { return pos }
+        if !word { return std.text.next_grapheme(text, pos) }
+        while pos < text.len() && text.byte(pos) > 32 { pos = std.text.next_grapheme(text, pos) }
+        while pos < text.len() && text.byte(pos) <= 32 { pos += 1 }
+    } else {
+        if pos == 0 { return pos }
+        if !word { return std.text.prev_grapheme(text, pos) }
+        while pos > 0 && text.byte(pos - 1) <= 32 { pos -= 1 }
+        while pos > 0 && text.byte(pos - 1) > 32 { pos = std.text.prev_grapheme(text, pos) }
+    }
+    pos
+}
+
+priv fn line_at(lines: Vec<TextLine>, pos: u64) -> u64 {
+    let left: u64 = 0
+    let past = lines.len()
+    while left + 1 < past {
+        let middle = (left + past) / 2
+        if lines[middle].start <= pos { left = middle } else { past = middle }
+    }
+    left
+}
+
+priv fn perform_edit(mut form: Form, index: u64, start: u64, end: u64, insert: str) {
+    let text = form.fields[index]
+    let next = std.text.with_capacity(text.len() - end + start + insert.len())
+    next.push(text[0..start])
+    next.push(insert)
+    next.push(text[end..text.len()])
+    form.fields[index] = move next
+    form.focus = index
+    form.pos = start + insert.len()
+    form.anchor = form.pos
+    form.dirty = true
+    form.follow = true
+    if index == form.multiline {
+        // Keep the laid out prefix. A word can now fit the line before the edit.
+        let row = line_at(form.lines, start)
+        form.lines.truncate(if row > 0 { row - 1 } else { 0u64 })
+        form.width = -std.i64.abs(form.width)
+    }
+}
+
+priv fn replace_selection(mut form: Form, text: str) {
+    if form.focus >= form.fields.len() { return }
+    let field = form.focus
+    let r = selection(form)
+    if r.start == r.end && text.is_empty() { return }
+    let next = if field == form.multiline {
+        text.replace("\r\n", "\n").replace("\r", "\n").replace("\t", "    ").replace("\u{0}", "")
+    } else { text.replace("\n", " ").replace("\r", " ").replace("\t", " ").replace("\u{0}", "") }
+    let limit = if field == form.multiline { 1048576u64 } else { 8192u64 }
+    if form.fields[field].len() - r.end + r.start + next.len() > limit { return }
+    let size = r.end - r.start + next.len()
+    if form.memory + size > 262144 || form.edits.len() >= 512 {
+        form.memory = 0
+        form.step = 0
+        form.edits.clear()
+    }
+    form.edits.truncate(form.step)
+    if size <= 262144 {
+        let edit = Edit { field, start: r.start, removed: selected_text(form), inserted: next.clone() }
+        form.edits.push(move edit)
+        form.step += 1
+        form.memory += size
+    }
+    perform_edit(mut form, field, r.start, r.end, next)
+}
+
+priv fn edit_history(mut form: Form, redo: bool) {
+    if redo && form.step == form.edits.len() || !redo && form.step == 0 { return }
+    // A single date gesture can move both endpoints of an event across midnight.
+    loop {
+        if !redo { form.step -= 1 }
+        let edit = form.edits[form.step].clone()
+        let end = edit.start + (if redo { edit.removed.len() } else { edit.inserted.len() })
+        if redo { form.step += 1 }
+        if redo { perform_edit(mut form, edit.field, edit.start, end, edit.inserted) }
+        else { perform_edit(mut form, edit.field, edit.start, end, edit.removed) }
+        if form.step == 0 || form.step >= form.edits.len() || !form.edits[form.step].chained { break }
+    }
+}
+
+priv fn shift_caret(mut form: Form, key: i64, extend: bool, word: bool) {
+    let index = form.focus
+    if index >= form.fields.len() { return }
+    let current = form.pos
+    let text = form.fields[index]
+    let rightward = key == RIGHT || key == END || key == 127
+    let position = current
+    if key == HOME || key == END {
+        if form.multiline == index && !word && !form.lines.is_empty() {
+            let line = form.lines[line_at(form.lines, current)]
+            position = if key == END { line.end } else { line.start }
+        } else { position = if key == END { text.len() } else { 0u64 } }
+    } else if !extend && current != form.anchor && !word {
+        let range = selection(form)
+        position = if rightward { range.end } else { range.start }
+    } else {
+        position = text_shift(text, current, rightward, word)
+    }
+    set_caret(mut form, position, extend)
+}
+
+priv fn edit_key(mut form: Form, input: Input, insert: str, readonly: bool) -> bool needs { Window } {
+    if form.focus >= form.fields.len() { return false }
+    let ctrl = input.mods & CTRL != 0
+    let shift = input.mods & SHIFT != 0
+    let word = ctrl || input.mods & ALT != 0
+    let key = input.key
+    if ctrl && key == 97 {
+        let focus = form.focus
+        focus_field(mut form, focus, true)
+    } else if ctrl && (key == 99 || key == 120) {
+        if form.pos != form.anchor {
+            Window.copy(selected_text(form))
+            if key == 120 && !readonly { replace_selection(mut form, "") }
+        }
+    } else if key == LEFT || key == RIGHT || key == HOME || key == END {
+        shift_caret(mut form, key, shift, word)
+    } else if readonly { return false }
+    else if ctrl && key == 118 { Window.command(4) }
+    else if ctrl && (key == 122 || key == 121) { edit_history(mut form, shift || key == 121) }
+    else if key == 8 || key == 127 {
+        if form.anchor == form.pos { shift_caret(mut form, key, true, word) }
+        replace_selection(mut form, "")
+    } else if key == 13 && !ctrl && form.multiline == form.focus { replace_selection(mut form, "\n") }
+    else if (key == UP || key == DOWN) && form.multiline == form.focus && !form.lines.is_empty() {
+        let line = line_at(form.lines, form.pos)
+        let here = form.lines[line]
+        let n = if key == UP { std.num.max(1u64, line) - 1 } else { std.num.min(line + 1, form.lines.len() - 1) }
+        let there = form.lines[n]
+        let value = form.fields[form.focus]
+        let width = Window.measure(value[here.start..form.pos], 14, form.paragraph_weight)
+        let pos = offset_for_x(value, there, width, 14, form.paragraph_weight)
+        set_caret(mut form, pos, shift)
+    } else if !insert.is_empty() && !ctrl { replace_selection(mut form, insert) }
+    else { return false }
+    true
+}

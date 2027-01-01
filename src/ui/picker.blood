@@ -1,0 +1,103 @@
+namespace boltmail
+
+priv fn when_field(mut f: Frame, form: Form, i: u64, r: Rect, time: bool, active: bool) needs { Window } {
+    let pick = Action.PickWhen(i)
+    let p = f.p
+    if form.focus == i && active { fill(rect(r.x - 1, r.y - 1, r.w + 2, r.h + 2), 8, p.accent) }
+    fill(r, 7, p.shade)
+    hit(mut f, r, .Field(i))
+    let placeholder = if time { "HH:MM" } else { "YYYY-MM-DD" }
+    entry(mut f, form, i, rect(r.x + 9, r.y, r.w - 34, r.h), placeholder, 13, 470, active)
+    let cx = r.x + r.w - 14
+    let cy = r.y + r.h / 2
+    if f.hover == pick { tint(rect(cx - 11, cy - 11, 22, 22), 6, p.ink, 20) }
+    glyph(if time { "chevron-down" } else { "calendar-blank" }, cx, cy, if time { 11 } else { 14 },
+        if f.hover == pick { p.ink } else { p.icon })
+    hit(mut f, rect(r.x + r.w - 26, r.y, 26, r.h), pick)
+}
+
+priv fn picker_bounds(s: App) -> Rect {
+    let w = if s.picker.time { 151i64 } else { 272i64 }
+    let h = if s.picker.time { 250i64 } else { 296i64 }
+    let x = sidebar(s) + 12
+    let y = 101i64
+    if s.page == .Edit {
+        let field = event_when(event_layout(s), s.picker.field)
+        x = field.x
+        y = field.y + field.h + 4
+        if y + h > s.h - 12 && field.x >= w + 27 {
+            x = field.x - w - 9
+            y = field.y
+        }
+    } else if s.page == .Compose {
+        let panel = schedule_panel(s)
+        x = panel.x + (if s.picker.time { 173 } else { 18 })
+        y = panel.y + 149
+        if y + h > s.h - 12 { y = panel.y + 112 - h }
+    }
+    rect(std.num.clamp(x, 12, s.w - w - 12), std.num.clamp(y, 51, s.h - h - 12), w, h)
+}
+
+priv fn picker_days(s: App, mut f: Frame, r: Rect) needs { Window } {
+    let p = f.p
+    let cursor = s.picker.cursor
+    let today = day_of(s.now)
+    let this_month = month_start(cursor)
+    let first = week_start(this_month)
+    let next = shift_month(this_month, 1)
+    let accent = event_color(f, 0)
+    label(month_title(cursor), r.x + 17, r.y + 23, 171, 15, 580, p.ink)
+    tool(mut f, r.x + 216, r.y + 23, "chevron-left", "Previous month", .MoveMonth(-1), p.secondary)
+    tool(mut f, r.x + 248, r.y + 23, "chevron-right", "Next month", .MoveMonth(1), p.secondary)
+    let names = ["S", "M", "T", "W", "T", "F", "S"]
+    for i in 0..7 {
+        center(names[i], r.x + 10 + i.to_i64() * 36, r.y + 54, 36, 11, 520, p.muted)
+    }
+    for i in 0..42 {
+        let date = first + i.to_i64()
+        let x = r.x + 28 + (i % 7).to_i64() * 36
+        let y = r.y + 81 + (i / 7).to_i64() * 30
+        let action = Action.ChooseWhen(date)
+        let enabled = date >= -25567 && date <= 106750 && (s.page != .Compose || date >= today)
+        let selected = cursor == date
+        if enabled { hit(mut f, rect(x - 18, y - 15, 36, 30), action) }
+        if selected { circle(x, y, 27, p.button) }
+        else if f.hover == action || s.picker.initial == date { circle(x, y, 27, p.shade) }
+        let ink = if !enabled { blend(p.raised, p.ink, 29) } else if selected { p.on_button }
+            else if date == today { accent } else if date < this_month || date >= next { p.ghost } else { p.ink }
+        center("${std.time.civil_from_days(date).day.to_i64()}", x - 16, y, 32, 13, if date == today || selected { 570 } else { 430 }, ink)
+        if date == today && !selected { circle(x, y + 11, 3, accent) }
+    }
+    line(r.x + 12, r.y + 253, r.w - 24, p.line)
+    button(mut f, rect(r.x + 7, r.y + 259, 70, 30), "Today", .ChooseWhen(today))
+    cancel_button(mut f, rect(r.x + r.w - 78, r.y + 259, 69, 30), .Dismiss)
+}
+
+priv fn picker_times(s: App, mut f: Frame, r: Rect) needs { Window } {
+    let p = f.p
+    label(zone_short(s), r.x + 13, r.y + 18, 100, 12, 500, p.muted)
+    tool(mut f, r.x + r.w - 19, r.y + 18, "x", "Cancel", .Dismiss, p.icon)
+    for i in 0..PICKER_SLOTS.to_u64() {
+        let value = picker_minute(s.picker, s.picker.top + i.to_i64())
+        let y = r.y + 35 + i.to_i64() * 26
+        let action = Action.ChooseWhen(value)
+        let area = rect(r.x + 6, y, r.w - 16, 26)
+        if value == s.picker.cursor { fill(area, 7, p.current) }
+        else if f.hover == action { fill(area, 7, p.shade) }
+        if value == s.picker.initial { glyph("check", r.x + 23, y + 13, 13, event_color(f, 0)) }
+        center(clock_text(value), area.x, y + 13, area.w, 13, numerals(), p.ink)
+        hit(mut f, area, action)
+    }
+    let total = picker_slot_count(s.picker)
+    let top = 35 + (PICKER_SLOTS * 26 - 30) * s.picker.top / (total - PICKER_SLOTS)
+    box(r.x + r.w - 6, r.y + top, 3, 30, 2, p.ghost)
+}
+
+priv fn draw_when_picker(s: App, mut f: Frame) needs { Window } {
+    let r = picker_bounds(s)
+    overlay(mut f, r)
+    let native = floating(mut f, r, 14, true)
+    if s.picker.time { picker_times(s, mut f, r) }
+    else { picker_days(s, mut f, r) }
+    finish_glass(native)
+}

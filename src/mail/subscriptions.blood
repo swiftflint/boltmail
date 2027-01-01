@@ -1,0 +1,354 @@
+namespace boltmail
+
+priv fn can_select(list: Subscription) -> bool {
+    !list.pending && !list.completed
+}
+
+// A sender can always be muted. Only an authenticated, signed HTTPS
+// destination is allowed to receive a one-click POST.
+priv fn can_unsubscribe(list: Subscription) -> bool {
+    list.verified && list.auto && can_select(list) && https_host(list.endpoint).is_some()
+}
+
+priv struct ListSelection {
+    available: u64 = 0, selected: u64 = 0, one_click: u64 = 0, supported: u64 = 0
+}
+
+priv fn list_selection(lists: Vec<Subscription>) -> ListSelection {
+    let count = ListSelection {}
+    for item in lists {
+        if !can_select(item) { continue }
+        count.available += 1
+        if item.selected { count.selected += 1 }
+        // Destinations were parsed at import. Revalidate each before a POST.
+        if !item.verified || !item.auto || item.endpoint.is_empty() { continue }
+        count.supported += 1
+        if item.selected { count.one_click += 1 }
+    }
+    count
+}
+
+priv fn selection_counts(lists: Vec<Subscription>) -> (u64, u64) {
+    let counts = list_selection(lists)
+    (counts.one_click, counts.supported)
+}
+
+priv fn refresh_lists(mut s: App) {
+    if s.popup == .ConfirmLists {
+        s.list_scan.pending = local_mail(s)
+        return
+    }
+    if local_mail(s) {
+        s.list_scan = ListScan { scanning: true, focus_id: s.list_scan.focus_id.clone() }
+        if !s.lists.is_empty() || !s.plans.is_empty() { return }
+    }
+    let scan = ListScan {}
+    for m in s.store.mail {
+        let items = notice_plans(m)
+        if items.is_empty() { include_publication(mut scan, m) }
+        for item in move items { add_plan(mut scan, move item) }
+    }
+    scan.items.sort_by { a, b => b.count.cmp(a.count) }
+    scan.plans.sort_by { a, b => b.when.cmp(a.when) }
+    s.plans = move scan.plans
+    show_lists(mut s, move scan.items)
+}
+
+priv fn show_lists(mut s: App, move fresh: Vec<Subscription>) {
+    let prior: Map<str, u64> = []
+    for i in 0..s.lists.len() {
+        let old = s.lists[i]
+        prior.put("${old.sender}\n${old.list}", i)
+    }
+    for i in 0..fresh.len() {
+        let k = prior.get_str("${fresh[i].sender}\n${fresh[i].list}") ?? continue
+        let old = s.lists[k]
+        if old.endpoint != fresh[i].endpoint || old.auto != fresh[i].auto { continue }
+        fresh[i].pending = old.pending
+        fresh[i].completed = old.completed && fresh[i].newest <= old.newest
+        fresh[i].error = old.error
+        if can_select(fresh[i]) { fresh[i].selected = old.selected }
+    }
+    s.lists = move fresh
+    if s.sub_pages.plans >= s.plans.len() { s.sub_pages.plans = if s.plans.is_empty() { 0 } else { s.plans.len() - 1 } }
+    if s.sub_pages.lists >= s.lists.len() { s.sub_pages.lists = if s.lists.is_empty() { 0 } else { s.lists.len() - 1 } }
+}
+
+// Reuse a cached MIME body, including a plain-text alternative if the
+// HTML version is just a graphic. Never load a remote image to find a bill.
+priv fn saved_plans(s: App, m: Mail, row: MailRow) -> Vec<Plan> needs { Platform } {
+    if !can_read_part(m) || !eligible_billing(m) || m.misleading_link { return [] }
+    if find_mail(s.store.mail, m.id) is .Some(i) {
+        let resident = s.store.mail[i]
+        if resident.loaded && resident.address == m.address && !resident.body.is_empty() {
+            return notice_plans(resident)
+        }
+    }
+    if row.body == 0 { return notice_plans(m) }
+    let body = library_read(s.library, MAIL_BODIES + row.file.to_i32())
+    let data = cached_payload(body, row.body.to_u64()) ?? return notice_plans(m)
+    if data.len() > 2097152 { return notice_plans(m) }
+    let full = parse_gmail(std.json.Cursor.new(data), s.offset, true) ?? return notice_plans(m)
+    if full.mail.id != m.id || !full.mail.address.eq_ignore_ascii_case(m.address) { return [] }
+    let results = notice_plans(full.mail)
+    if !results.is_empty() || full.alternative.is_empty() || full.mail.misleading_link { return results }
+    full.mail.body = move full.alternative
+    notice_plans(full.mail)
+}
+
+priv fn publish_plans(mut s: App, move found: Vec<Plan>) {
+    s.plans = move found
+    s.plans.sort_by { a, b => b.when.cmp(a.when) }
+    if s.sub_pages.plans >= s.plans.len() { s.sub_pages.plans = if s.plans.is_empty() { 0 } else { s.plans.len()-1 } }
+}
+
+// A background body can supply the product name or rule out what looked
+// like a subscription in the header. Reconsider just that message.
+priv fn update_plan_body(mut s: App) -> bool needs { Platform } {
+    let i = s.list_scan.incoming.pop() ?? return false
+    if i >= s.library.entries.len() { return false }
+    let row = s.library.entries[i]
+    if row.removed || !row.billing || row.file == 0 || row.body == 0 || row.flags.spam || row.flags.trash { return false }
+    let block = library_read(s.library, MAIL_HEADERS + row.file.to_i32())
+    let m = cached_header(block, expand_ref(s.library, i)) ?? return false
+    let fresh = saved_plans(s, m, row)
+    let scan = ListScan {}
+    for item in move std.mem.replace(mut s.plans, []) {
+        if item.source != m.id { add_plan(mut scan, move item) }
+    }
+    for item in move fresh { add_plan(mut scan, move item) }
+    publish_plans(mut s, move scan.plans)
+    true
+}
+
+// Older mailboxes need one local pass over their cached headers to rebuild
+// the billing flags. This doesn't change AI labels or repeat provider calls.
+priv fn reading_lists(s: App) -> bool {
+    s.page == .Lists && s.popup != .ConfirmLists && local_mail(s) && !repairing(s) &&
+        (s.list_scan.scanning || s.list_scan.pending || !s.list_scan.incoming.is_empty() || s.list_scan.pos < s.library.entries.len())
+}
+
+priv fn lists_step(mut s: App) -> bool needs { Platform } {
+    if !reading_lists(s) { return false }
+    if !s.list_scan.pending && !s.list_scan.scanning && !s.list_scan.incoming.is_empty() { return update_plan_body(mut s) }
+    if s.list_scan.pending || !s.list_scan.scanning { refresh_lists(mut s) }
+    let migrate = s.library.book.plan_index < PLAN_INDEX_VERSION
+    let start = Platform.millis()
+    let file: u32 = 0
+    let block = ""
+    for n in 0..2048 {
+        if s.list_scan.pos >= s.library.entries.len() {
+            s.list_scan.scanning = false
+            s.list_scan.lookup = []
+            let items = std.mem.replace(mut s.list_scan.items, [])
+            items.sort_by { a, b => b.count.cmp(a.count) }
+            let found = std.mem.replace(mut s.list_scan.plans, [])
+            publish_plans(mut s, move found)
+            if migrate && !s.list_scan.failed {
+                s.library.book.plan_index = PLAN_INDEX_VERSION
+                note_change(mut s)
+            }
+            show_lists(mut s, move items)
+            if !s.list_scan.focus_id.is_empty() {
+                if find_mail(s.store.mail, s.list_scan.focus_id) is .Some(i) { reveal_list(mut s, i) }
+                s.list_scan.focus_id = ""
+            }
+            return true
+        }
+        if n != 0 && n % 8 == 0 && Platform.millis() >= start + 3 { break }
+        let i = s.list_scan.pos
+        s.list_scan.pos += 1
+        let row = s.library.entries[i]
+        if (!migrate && !row.publication && !row.billing) || row.removed || row.file == 0 ||
+            (!migrate && (row.flags.spam || row.flags.trash)) { continue }
+        if row.file != file {
+            file = row.file
+            block = library_read(s.library, MAIL_HEADERS + file.to_i32())
+        }
+        let m = cached_header(block, expand_ref(s.library, i)) ?? { s.list_scan.failed = true; continue }
+        let bill = if migrate { billing_candidate(m) } else { row.billing }
+        if bill != row.billing {
+            s.library.entries[i].billing = bill
+            dirty_segment(mut s.library, i)
+        }
+        if row.flags.spam || row.flags.trash { continue }
+        if bill {
+            let notices = saved_plans(s, m, row)
+            if row.body == 0 && !m.misleading_link && (notices.is_empty() || m.snippet.is_empty() ||
+                processor(sender_domain(m.address)).is_some()) {
+                s.list_scan.priority.push(i)
+            }
+            if !notices.is_empty() {
+                for plan in move notices { add_plan(mut s.list_scan, move plan) }
+                continue
+            }
+        }
+        if row.publication { include_publication(mut s.list_scan, m) }
+    }
+    false
+}
+
+priv fn current_subscription(s: App, item: Subscription, fresh: ListScan) -> bool needs { Platform } {
+    if s.list_scan.pending { return false }
+    if (try fresh.lookup.get_str("${item.sender}\n${item.list}")) is .Ok(k) {
+        let checked = fresh.items[k]
+        if checked.newest >= item.newest { return checked.endpoint == item.endpoint && can_unsubscribe(checked) }
+    }
+    if !local_mail(s) || s.list_scan.scanning || s.list_scan.pos != s.library.entries.len() { return false }
+    let i = s.library.lookup.get_str(item.source) ?? return false
+    let row = s.library.entries[i]
+    if row.removed || row.flags.spam || row.flags.trash || !row.publication || row.file == 0 { return false }
+    let block = library_read(s.library, MAIL_HEADERS + row.file.to_i32())
+    let m = cached_header(block, expand_ref(s.library, i)) ?? return false
+    m.address.eq_ignore_ascii_case(item.sender) && m.list_id == item.list && m.verified && m.one_click &&
+        m.unsubscribe == item.endpoint && list_message(m)
+}
+
+priv fn reveal_list(mut s: App, index: u64) {
+    let m = s.store.mail[index]
+    for i in 0..s.lists.len() {
+        if s.lists[i].sender.eq_ignore_ascii_case(m.address) && s.lists[i].list == m.list_id {
+            s.sub_pages.lists = i
+            s.sub_pages.focus = s.lists[i].source.clone()
+            s.scroll = 0
+            break
+        }
+    }
+}
+
+// A row button is independent of every checkbox. Re-read the current
+// signed destination immediately before queuing either kind of request.
+priv fn submit_lists(mut s: App, only: Option<u64>) needs { Platform } {
+    if s.page != .Lists || s.popup != .None { return }
+    if s.list_scan.pending || s.list_scan.scanning {
+        notice(mut s, "Checking the latest unsubscribe links…")
+        return
+    }
+    let first = only ?? 0
+    if first >= s.lists.len() { return }
+    let past = if only.is_some() { first + 1 } else { s.lists.len() }
+    let fresh = publication_scan(s.store.mail)
+    let submitted: u64 = 0
+    let stale: u64 = 0
+    for i in first..past {
+        if only.is_none() && !s.lists[i].selected { continue }
+        let list = s.lists[i].clone()
+        list.selected = true
+        let request = unsubscribe_request(list) ?? continue
+        let valid = current_subscription(s, list, fresh)
+        s.lists[i].selected = false
+        s.lists[i].error = !valid
+        if !valid { stale += 1; continue }
+        if s.sample {
+            s.lists[i].completed = true
+        } else {
+            s.lists[i].pending = true
+            enqueue(mut s, Job { task: .Unsubscribe, id: list.sender.clone(), aux: list.list.clone(), request })
+        }
+        submitted += 1
+    }
+    if stale > 0 { notice(mut s, if stale == 1 { "A changed link was skipped" } else { "$stale changed links were skipped" }) }
+    else if submitted == 0 { return }
+    else if s.sample { notice(mut s, "Simulated · No requests sent") }
+    else if submitted == 1 { notice(mut s, "Unsubscribing…") }
+    else { notice(mut s, "Submitting $submitted requests") }
+}
+
+// Several lists can have the same From address. Add just one local rule
+// per sender, with a single refresh of the inbox and the saved index.
+priv fn mute_lists(mut s: App, only: Option<u64>) {
+    if s.page != .Lists || s.popup != .None { return }
+    let senders: Set<str> = []
+    let changes: Vec<str> = []
+    let unmute = false
+    let first = only ?? 0
+    if first >= s.lists.len() { return }
+    let past = if only.is_some() { first + 1 } else { s.lists.len() }
+    for i in first..past {
+        let item = s.lists[i]
+        if only.is_none() && (!item.selected || !can_select(item)) { continue }
+        if senders.contains(item.sender) || !email_address(item.sender) { continue }
+        if only.is_some() { unmute = sender_mode(s.prefs.rules, item.sender) == "quiet" }
+        senders.insert(item.sender.clone())
+        changes.push(item.sender.clone())
+    }
+    if changes.is_empty() { return }
+    for list in mut s.lists { if senders.contains(list.sender) { list.selected = false } }
+    s.prefs.rules.retain { rule => !senders.contains(rule.sender) }
+    if !unmute {
+        for addr in changes { s.prefs.rules.push(Preference { sender: addr.clone(), mode: "quiet" }) }
+    }
+    reset_categories(mut s)
+    rebuild_mail(mut s)
+    note_change(mut s)
+    if unmute { notice(mut s, "Sender unmuted") }
+    else if changes.len() == 1 { notice(mut s, "Muted sender · Find their mail in Muted") }
+    else { notice(mut s, "Muted ${changes.len()} senders · Find their mail in Muted") }
+}
+
+priv fn list_action(mut s: App, action: Action) needs { Platform } {
+    if action != .Lists && s.page != .Lists { return }
+    if action is .SelectList(_) | .AllLists | .ListLink(_) | .MuteList(_) | .MuteSelected |
+        .LeaveList(_) | .LeaveSelected | .Unsubscribe | .ConfirmUnsubscribe {
+        let expected: Popup = if action == .ConfirmUnsubscribe { .ConfirmLists } else { .None }
+        if s.paid || s.popup != expected { return }
+    }
+    match action {
+        .Lists => {
+            let from_reader = s.page == .Reader && s.current < s.store.mail.len() && list_message(s.store.mail[s.current])
+            if from_reader || s.page == .Settings { s.paid = false }
+            show_page(mut s, .Lists)
+            refresh_lists(mut s)
+            if from_reader {
+                s.list_scan.focus_id = s.store.mail[s.current].id.clone()
+                reveal_list(mut s, s.current)
+            }
+            supplemental_mail(mut s, false)
+        },
+        .SubscriptionPage(next) => step_subscriptions(mut s, next),
+        .PlanView(paid) => {
+            if s.paid != paid { s.paid = paid; s.scroll = 0; s.sub_pages.focus = "" }
+        },
+        .ViewPlan(i) => {
+            if !s.paid || i >= s.plans.len() { return }
+            let id = s.plans[i].source.clone()
+            if local_message(mut s, id, true) is .Some(j) {
+                read_message(mut s, j)
+            } else if !local_mail(s) && valid_id(id) && !s.sample {
+                enqueue(mut s, Job { task: .Message, request: message_get(id, true), id, intent: .Original })
+            } else { notice(mut s, "The original message is unavailable") }
+        },
+        .ManagePlan(i) => {
+            if s.paid && i < s.plans.len() { set_link(mut s, plan_url(s.plans[i])) }
+        },
+        .SelectList(i) => {
+            if i < s.lists.len() && can_select(s.lists[i]) { s.lists[i].selected = !s.lists[i].selected }
+        },
+        .AllLists => {
+            let count = list_selection(s.lists)
+            for list in mut s.lists { list.selected = count.selected == 0 && can_select(list) }
+        },
+        .ListLink(i) => {
+            if i >= s.lists.len() { return }
+            let url = s.lists[i].endpoint.clone()
+            set_link(mut s, url)
+        },
+        .MuteList(i) => mute_lists(mut s, .Some(i)),
+        .MuteSelected => mute_lists(mut s, .None),
+        .LeaveList(i) => {
+            let page = subscription_range(s)
+            if i >= page.first && i < page.past { submit_lists(mut s, .Some(i)) }
+        },
+        .LeaveSelected => submit_lists(mut s, .None),
+        .Unsubscribe => {
+            if !s.list_scan.scanning && !s.list_scan.pending && selection_counts(s.lists).0 > 0 { s.popup = .ConfirmLists; s.menu_scroll = 0 }
+        },
+        .ConfirmUnsubscribe => {
+            dismiss(mut s)
+            submit_lists(mut s, .None)
+        },
+        _ => {}
+    }
+}
+
+priv fn list_view_size(s: App) -> i64 { std.num.clamp((s.h - 245) / 43, 3, 7) }

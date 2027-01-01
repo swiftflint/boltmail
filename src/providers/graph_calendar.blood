@@ -1,0 +1,144 @@
+namespace boltmail
+
+priv fn graph_time(data: std.json.Cursor, all_day: bool) -> str {
+    let stamp = field(data,"dateTime")
+    if all_day && stamp.len() >= 10 && stamp.is_char_boundary(10) { return "{\"date\":${quote(stamp[0..10])}}" }
+    "{\"dateTime\":${quote(stamp)},\"timeZone\":${quote(field(data,"timeZone"))}}"
+}
+
+priv fn graph_event(data: std.json.Cursor, me: str) -> str {
+    let all_day = data.bool_or("isAllDay",false) ?? false
+    let attendees = sub(data,"attendees")
+    let guests: Vec<str> = []
+    while (attendees.next_elem() ?? .None) is .Some(person) {
+        let address = sub(person,"emailAddress")
+        let email = field(address,"address")
+        let mine = !me.is_empty() && email.eq_ignore_ascii_case(me)
+        let response = if mine { sub(data,"responseStatus") } else { sub(person,"status") }
+        let status = match field(response,"response") {
+            "accepted" => "accepted", "declined" => "declined", "tentativelyAccepted" => "tentative", _ => "needsAction"
+        }
+        guests.push("{\"email\":${quote(email)},\"displayName\":${quote(field(address,"name"))},\"responseStatus\":\"$status\",\"self\":$mine}")
+    }
+    let alerts = if data.bool_or("isReminderOn",false) ?? false {
+        "{\"method\":\"popup\",\"minutes\":${data.i64_or("reminderMinutesBeforeStart",0) ?? 0}}"
+    } else { "" }
+    let host = sub(sub(data,"organizer"),"emailAddress")
+    let out = "{\"id\":\"${graph_id(field(data,"id"))}\",\"attendees\":[${std.text.join(guests,",")}]"
+    out.push(",\"organizer\":{\"email\":${quote(field(host,"address"))},\"self\":${data.bool_or("isOrganizer",false) ?? false}}")
+    out.push(",\"reminders\":{\"useDefault\":false,\"overrides\":[$alerts]}")
+    for key in ["start","end"] { out.push(",\"$key\":${graph_time(sub(data,key),all_day)}") }
+    for (name,key) in [("summary","subject"),("iCalUID","iCalUId"),("etag","@odata.etag"),("htmlLink","webLink"),
+        ("recurringEventId","seriesMasterId"),("visibility","sensitivity")] {
+        out.push(",\"$name\":${quote(field(data,key))}")
+    }
+    for (name,group,key) in [("description","body","content"),("location","location","displayName"),("hangoutLink","onlineMeeting","joinUrl")] {
+        out.push(",\"$name\":${quote(field(sub(data,group),key))}")
+    }
+    let transparency = if field(data,"showAs") == "free" { "transparent" } else { "opaque" }
+    let status = if data.bool_or("isCancelled",false) ?? false { "cancelled" } else { "confirmed" }
+    out.push(",\"transparency\":\"$transparency\",\"status\":\"$status\"}")
+    move out
+}
+
+priv fn graph_pattern(rule: str, date: str) -> str fails { WireError } {
+    let day = date_key(date) ?? fail WireError { code:400 }
+    let d = std.time.civil_from_days(day)
+    let pattern = match rule {
+        "RRULE:FREQ=DAILY" => "\"type\":\"daily\"",
+        "RRULE:FREQ=WEEKLY" => {
+            let name = std.time.weekday_long(std.time.weekday(d)).ascii_lower_str()
+            "\"type\":\"weekly\",\"daysOfWeek\":[\"$name\"]"
+        },
+        "RRULE:FREQ=MONTHLY" => "\"type\":\"absoluteMonthly\",\"dayOfMonth\":${d.day.to_i64()}",
+        "RRULE:FREQ=YEARLY" => "\"type\":\"absoluteYearly\",\"dayOfMonth\":${d.day.to_i64()},\"month\":${d.month.to_i64()}",
+        _ => fail WireError { code:400 }
+    }
+    "{\"pattern\":{\"interval\":1,$pattern},\"range\":{\"type\":\"noEnd\",\"startDate\":${quote(date)}}}"
+}
+
+priv fn graph_event_body(data: std.json.Cursor) -> (str,str) fails { WireError } {
+    let out: Vec<str> = []
+    if (try data.field("summary")).is_ok() { out.push("\"subject\":${quote(field(data,"summary"))}") }
+    if (try data.field("location")).is_ok() { out.push("\"location\":{\"displayName\":${quote(field(data,"location"))}}") }
+    if (try data.field("description")).is_ok() { out.push("\"body\":{\"contentType\":\"text\",\"content\":${quote(field(data,"description"))}}") }
+    let all = !field(sub(data,"start"),"date").is_empty()
+    let zone = ""
+    let date = ""
+    if (try data.field("start")).is_ok() || (try data.field("end")).is_ok() {
+        out.push("\"isAllDay\":$all")
+        for key in ["start","end"] {
+            let value = sub(data,key)
+            let stamp = if all { "${field(value,"date")}T00:00:00" } else { field(value,"dateTime") }
+            let tz = if all { "UTC" } else { field(value,"timeZone") }
+            if stamp.len() < 10 || !stamp.is_char_boundary(10) || date_key(stamp[0..10]).is_none() { fail WireError { code:400 } }
+            if key == "start" { date = stamp[0..10].clone(); zone = tz.clone() }
+            out.push("\"$key\":{\"dateTime\":${quote(stamp)},\"timeZone\":${quote(tz)}}")
+        }
+    }
+    let attendees = sub(data,"attendees")
+    if (attendees.kind() ?? .Null) == .Array {
+        let guests: Vec<str> = []
+        while (attendees.next_elem() ?? .None) is .Some(person) {
+            guests.push("{\"emailAddress\":{\"address\":${quote(field(person,"email"))}},\"type\":\"required\"}")
+        }
+        out.push("\"attendees\":[${std.text.join(guests,",")}]")
+    }
+    let reminders = sub(sub(data,"reminders"),"overrides")
+    if (reminders.kind() ?? .Null) == .Array {
+        if (reminders.next_elem() ?? .None) is .Some(m) {
+            out.push("\"isReminderOn\":true,\"reminderMinutesBeforeStart\":${m.i64_or("minutes",0) ?? 0}")
+        } else { out.push("\"isReminderOn\":false") }
+    }
+    let rules = sub(data,"recurrence").decode<Vec<str>>() ?? []
+    if !rules.is_empty() { out.push("\"recurrence\":${graph_pattern(rules[0],date)?}") }
+    ("{${std.text.join(out,",")}}", move zone)
+}
+
+priv fn graph_calendar(mut session: HttpSession, r: ProviderCall) -> str needs { WireIO,Platform } fails { WireError } {
+    let page = parameter(r.url,"pageToken")
+    let zone = parameter(r.url,"timeZone")
+    let parts = r.path.split("/")
+    let listing = r.path == "users/me/calendarList"
+    if !listing && (parts.len() < 3 || parts.len() > 4 || parts[2] != "events") { fail WireError { code:400 } }
+    let base = if listing { "/me/calendars" } else { "/me/calendars/${graph_key(parts[1])?}" }
+    if listing || parts.len() == 3 && r.method == "GET" {
+        let prefix = if listing { "$base?" } else { "$base/calendarView?" }
+        let path = if !page.is_empty() { graph_continuation(wire_decode(page)?,prefix)? }
+            else if listing { "${prefix}$$top=100" }
+            else { "${prefix}startDateTime=${encode(parameter(r.url,"timeMin"))}&endDateTime=${encode(parameter(r.url,"timeMax"))}&$$top=150" }
+        let raw = graph_json(mut session, r,"GET",path,"",zone)?
+        let root = std.json.Cursor.new(raw)
+        let list = graph_values(root)?
+        let items: Vec<str> = []
+        while (list.next_elem() ?? .None) is .Some(c) {
+            if listing {
+                let role = if c.bool_or("canEdit",false) ?? false { "writer" } else { "reader" }
+                items.push("{\"id\":\"${graph_id(field(c,"id"))}\",\"summary\":${quote(field(c,"name"))},\"backgroundColor\":${quote(field(c,"hexColor"))},\"primary\":${c.bool_or("isDefaultCalendar",false) ?? false},\"selected\":true,\"accessRole\":\"$role\"}")
+            } else { items.push(graph_event(c,r.address)) }
+        }
+        return "{\"items\":[${std.text.join(items,",")}],\"nextPageToken\":\"${graph_next(root)}\"}"
+    }
+    let path = "$base/events"
+    if parts.len() == 4 { path.push("/${graph_key(parts[3])?}") }
+    else if r.method != "POST" { fail WireError { code:400 } }
+    if r.method == "DELETE" { return graph_json(mut session, r,"DELETE",path,"","")? }
+    if r.method == "GET" {
+        let data = graph_get(mut session, r,path)?
+        return graph_event(std.json.Cursor.new(data),r.address)
+    }
+    let c = std.json.Cursor.new(r.body)
+    if c.bool_or("attendeesOmitted",false) ?? false {
+        let guests = sub(c,"attendees")
+        let guest = (guests.next_elem() ?? .None) ?? fail WireError { code:400 }
+        let action = match field(guest,"responseStatus") {
+            "accepted" => "accept", "declined" => "decline", "tentative" => "tentativelyAccept",
+            _ => fail WireError { code:400 }
+        }
+        let _ = graph_json(mut session, r,"POST","$path/$action","{\"sendResponse\":true}","")?
+        return "{}"
+    }
+    let (body,tz) = graph_event_body(c)?
+    let result = graph_json(mut session, r,r.method,path,body,tz)?
+    graph_event(std.json.Cursor.new(result),r.address)
+}

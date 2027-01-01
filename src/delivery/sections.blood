@@ -1,0 +1,42 @@
+namespace boltmail
+
+@derive(Copy, Eq)
+priv enum DeliverySection { Upcoming, Awaiting, Past }
+
+// An expired promise says nothing about whether the parcel arrived.
+// Keep it available for later courier updates and manual confirmation.
+priv fn delivery_section(o: Order, now: i64) -> DeliverySection {
+    if !pending_delivery(o) { return .Past }
+    if !o.digital && o.start != 0 && o.end > now { return .Upcoming }
+    .Awaiting
+}
+
+priv fn delivery_heading(section: DeliverySection) -> str {
+    match section {
+        .Upcoming => "In progress", .Awaiting => "Awaiting updates", .Past => "Past orders"
+    }
+}
+
+priv fn delivery_count(orders: Vec<Order>, section: DeliverySection, now: i64) -> u64 {
+    let count = 0u64
+    for o in orders { if delivery_section(o, now) == section { count += 1 } }
+    count
+}
+
+// Wake an idle window only at an actual deadline. The app clock uses
+// device-local minutes for delivery windows and epoch seconds for wakes.
+priv fn delivery_wake(s: App, deadline: i64) -> i64 {
+    let wake = deadline
+    for o in s.store.orders {
+        if o.end <= s.now || o.end > s.now + DAY || delivery_section(o, s.now) != .Upcoming { continue }
+        wake = std.num.min(wake, (o.end - s.offset) * 60)
+    }
+    wake
+}
+
+priv fn delivery_changed(orders: Vec<Order>, before: i64, now: i64) -> bool {
+    for o in orders {
+        if (o.end > before) != (o.end > now) && o.start != 0 && pending_delivery(o) { return true }
+    }
+    false
+}

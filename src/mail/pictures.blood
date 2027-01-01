@@ -1,0 +1,82 @@
+namespace boltmail
+
+priv fn network_icon(alt: str) -> str {
+    match alt {
+        "linkedin" | "linkedin logo" => "brand-linkedin",
+        "messaging icon" | "messaging" | "messages icon" => "envelope",
+        "mynetwork icon" | "my network icon" | "my network" => "users",
+        "notifications icon" | "notifications" => "bell",
+        _ => ""
+    }
+}
+
+priv fn picture_name(alt: str, lower: str, sender: str) -> str {
+    if alt.is_empty() || alt.contains("@") || alt.contains("://") { return "" }
+    for suffix in ["’s profile picture", "'s profile picture", "’s profile photo", "'s profile photo"] {
+        if lower.ends_with(suffix) { return bounded(alt[0..alt.len() - suffix.len()].trim(), 90) }
+    }
+    if lower == "profile picture" || lower == "profile photo" || alt.eq_ignore_ascii_case(sender) {
+        if !sender.contains("@") && !text_match(sender, "linkedin") { return bounded(sender, 90) }
+    }
+    ""
+}
+
+// Sender-controlled alt text must never give an arbitrary link a trusted
+// service icon. Only draw them for matching, authenticated destinations.
+priv fn identify_pictures(mut m: Mail) {
+    if m.pictures.is_empty() { return }
+    let network = m.verified && !m.auth_failed && !m.misleading_link && can_read_part(m) &&
+        service_domain(sender_domain(m.address), "linkedin.com")
+    for i in 0..m.pictures.len() {
+        let pic = m.pictures[i]
+        if pic.part != 0 || !pic.source.starts_with("https://") || pic.at > m.body.len() { continue }
+        let alt = pic.alt.ascii_lower_str()
+        let url = if pic.link > 0 && pic.link <= m.links.len() { m.links[pic.link - 1].clone() } else { "" }
+        let host = https_host(url) ?? ""
+        let linkedin = network && (url.is_empty() || host == "www.linkedin.com" || host == "linkedin.com")
+        let icon = if linkedin { network_icon(alt) }
+            else if !url.is_empty() && !m.misleading_link && !m.auth_failed { social_mark(pic.alt, url) } else { "" }
+        if !icon.is_empty() { m.pictures[i].icon = icon; continue }
+        let name = if linkedin { picture_name(pic.alt, alt, m.sender) } else { "" }
+        let title = if name.is_empty() { pic.alt.clone() } else { name.clone() }
+        let at = pic.at
+        while at < m.body.len() && m.body.byte(at) <= 32 { at += 1 }
+        let repeated = !title.is_empty() && m.body[at..m.body.len()].starts_with(title)
+        let same_target = url.is_empty()
+        if repeated && !same_target {
+            for span in m.spans {
+                if span.start > at { break }
+                if span.start == at && span.link == pic.link { same_target = true; break }
+            }
+        }
+        m.pictures[i].portrait = move name
+        m.pictures[i].echo = repeated && (same_target || !m.pictures[i].portrait.is_empty())
+    }
+}
+
+priv fn link_caption(pic: MailPicture) -> str {
+    if pic.link == 0 { return "" }
+    if pic.alt.is_empty() { return "Open linked image" }
+    let alt = pic.alt.ascii_lower_str()
+    if alt.ends_with(" icon") || alt.ends_with(" logo") { return pic.alt[0..pic.alt.len() - 5].trim().clone() }
+    pic.alt.clone()
+}
+
+// Used solely on unformatted lines immediately beneath a profile name.
+priv const PROFILE_DETAIL: u64 = 65536
+
+priv fn profile_description(m: Mail, end: u64, span: u64, image: u64) -> u64 {
+    let stop = end
+    let j = span
+    for _ in 0..2 {
+        let start = stop + 1
+        if start >= m.body.len() || m.body.byte(start) == 10 { break }
+        let next = m.body.find_from("\n", start) ?? m.body.len()
+        if next - start > 100 { break }
+        if image + 1 < m.pictures.len() && m.pictures[image + 1].at < next { break }
+        while j < m.spans.len() && m.spans[j].end <= start { j += 1 }
+        if j < m.spans.len() && m.spans[j].start < next { break }
+        stop = next
+    }
+    stop
+}

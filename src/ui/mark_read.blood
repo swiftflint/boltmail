@@ -1,0 +1,50 @@
+namespace boltmail
+
+priv fn read_control(s: App, mut f: Frame, x: i64, y: i64) needs { Window } {
+    let plan = s.reading
+    if plan.total != 0 {
+        let w = 66i64
+        let ratio = (plan.done * 1000 / std.num.max(1u64, plan.total)).to_i64()
+        tint(rect(x - w + 10, y - 2, w, 4), 2, f.p.ink, 36)
+        fill(rect(x - w + 10, y - 2, std.num.max(3, ratio * w / 1000), 4), 2, f.p.accent)
+        if f.hover == .MarkAll { hint(mut f, "${sync_number(plan.done)} of ${sync_number(plan.total)} marked as read", x, y) }
+        hit(mut f, rect(x - w + 10, y - 12, w, 24), .MarkAll)
+    } else {
+        tool(mut f, x, y, "check-circle", "Mark all as read", .MarkAll, f.p.icon)
+    }
+}
+
+priv fn read_confirmation(s: App, mut f: Frame) needs { Window } {
+    let count = s.scan.plan.total
+    let final = !s.scan.active && !s.scan.partial
+    let can = final && count > 0
+    let title = if s.scan.active { "Counting unread mail…" }
+        else if !final { "Sync is incomplete" }
+        else if count == 0 { "You’re all caught up" }
+        else if count == 1 { "Mark 1 email as read?" }
+        else { "Mark ${sync_number(count)} emails as read?" }
+    let note = if s.scan.partial { "Finish syncing this account before trying again." }
+        else if s.scan.active { "Checking every page and conversation." }
+        else if count == 0 { "There are no unread messages in this selection." }
+        else { "Messages arriving after this count stay unread." }
+    let w = std.num.min(438, f.w - 24)
+    let r = rect((f.w - w) / 2, (f.h - 231) / 2 + f.motion.rise, w, 231)
+    let x = r.x + 23
+    let y = r.y
+    let p = f.p
+    overlay(mut f, r)
+    tint(rect(0, 0, f.w, f.h), 14, 0x000000, if f.dark { 98 } else { 40 })
+    let native = floating(mut f, r, 19, true)
+    tint(rect(x, y + 22, 38, 38), 11, p.accent, 27)
+    glyph("envelope-open", x + 19, y + 41, 20, p.action_ink)
+    label(title, x + 51, y + 30, w - 91, 17, 600, p.ink)
+    label(if s.demo_only { "Demo inbox" } else { s.scan.plan.email.clone() }, x + 51, y + 52, w - 96, 13, 420, p.secondary)
+    line(x, y + 79, w - 46, p.line)
+    label("Include archived mail", x, y + 106, w - 126, 14, 490, p.ink)
+    small_toggle(mut f, r.x + w - SWITCH_WIDTH - 23, y + 106, s.scan.archive, .IncludeArchive)
+    label(note, x, y + 144, w - 46, 13, 420, p.secondary)
+    let end = r.x + w - 22
+    cancel_button(mut f, rect(end - (if can { 223 } else { 91 }), y + 174, 91, 36), .Dismiss)
+    if can { button(mut f, rect(end - 123, y + 174, 123, 36), "Mark as read", .ConfirmAll) }
+    finish_glass(native)
+}

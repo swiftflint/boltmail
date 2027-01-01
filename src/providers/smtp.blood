@@ -1,0 +1,160 @@
+namespace boltmail
+
+priv fn smtp_connect(r: ProviderCall) -> WireSocket needs { WireIO } fails { WireError } {
+    let s = mail_socket(r,true)?
+    let handle = s.handle
+    errdefer { WireIO.close(handle) }
+    command_line(s,"EHLO [127.0.0.1]")?
+    if smtp_code(mut s)? != 250 { fail WireError { code: -8 } }
+    if r.client.provider == "fastmail" {
+        fastmail_smtp(mut s,fastmail_payload(r.client.id,r.secret)?)?
+        return move s
+    }
+    let user = if r.client.smtp_user.is_empty() { r.client.id.clone() } else { r.client.smtp_user.clone() }
+    let secret = if r.client.smtp_secret.is_empty() { r.secret.clone() } else { r.client.smtp_secret.clone() }
+    let plain = std.enc.base64_str("\u{0}$user\u{0}$secret",.Standard)
+    command_line(s,"AUTH PLAIN $plain")?
+    let code = smtp_code(mut s)?
+    if code == 334 {
+        command_line(s,plain)?
+        if smtp_code(mut s)? != 235 { fail WireError { code: -8 } }
+    } else if code != 235 {
+        command_line(s,"AUTH LOGIN")?
+        for value in [user,secret] {
+            if smtp_code(mut s)? != 334 { fail WireError { code: -8 } }
+            command_line(s,std.enc.base64_str(value,.Standard))?
+        }
+        if smtp_code(mut s)? != 235 { fail WireError { code: -8 } }
+    }
+    move s
+}
+
+// Envelope recipients include Bcc, but no Bcc line or continuation may
+// survive into DATA. Only the composer creates these address fields.
+priv fn smtp_envelope(message: str) -> (Vec<str>,str) fails { WireError } {
+    let (headers, _) = mime_headers(message)?
+    let recipients: Vec<str> = []
+    for h in headers {
+        if !(h.name is "to" | "cc" | "bcc") { continue }
+        for item in h.value.split(",") {
+            if item.trim().is_empty() { continue }
+            let (_,address) = parse_sender(item.trim())
+            if !email_address(address) { fail WireError { code: 400 } }
+            if !recipients.contains(address) { recipients.push(move address) }
+        }
+    }
+    if recipients.is_empty() { fail WireError { code: 400 } }
+    let data = ""
+    let header = true
+    let omit = false
+    let at = 0u64
+    while at < message.len() {
+        let end = message.find_from("\r\n", at) ?? message.len()
+        let line = message[at..end]
+        if line.contains("\r") || line.contains("\n") || line.contains("\u{0}") { fail WireError { code: 400 } }
+        at = end + 2
+        if header {
+            if !line.starts_with(" ") && !line.starts_with("\t") {
+                omit = (try line.split_once(":")) is .Ok(field) && field.before.trim().eq_ignore_ascii_case("bcc")
+            }
+            if line.is_empty() { header = false }
+            if omit { continue }
+        }
+        if line.starts_with(".") { data.push(".") }
+        data.push(line)
+        data.push("\r\n")
+    }
+    if header { fail WireError { code: 400 } }
+    (move recipients,move data)
+}
+
+priv fn smtp_submit(r: ProviderCall, message: str) needs { WireIO } fails { WireError } {
+    let (recipients,data) = smtp_envelope(message)?
+    if !email_address(r.client.id) { fail WireError { code: 400 } }
+    let s = smtp_connect(r)?
+    defer { WireIO.close(s.handle) }
+    command_line(s,"MAIL FROM:<${r.client.id}>")?
+    if smtp_code(mut s)? != 250 { fail WireError { code: 403 } }
+    for to in recipients {
+        command_line(s,"RCPT TO:<$to>")?
+        let code = smtp_code(mut s)?
+        if code < 250 || code > 252 { fail WireError { code: 422 } }
+    }
+    command_line(s,"DATA")?
+    if smtp_code(mut s)? != 354 { fail WireError { code: 422 } }
+    wire_send(s,data)?
+    command_line(s,".")?
+    if smtp_code(mut s)? != 250 { fail WireError { code: 422 } }
+    let _ = try command_line(s,"QUIT")
+}
+
+priv fn filed_copy(mut s: WireSocket, f: ServerFolder, mid: str) -> str needs { WireIO } fails { WireError } {
+    if mid.is_empty() { return "" }
+    let sel = select_folder(mut s,f,false)?
+    let frames = imap_command(mut s,"UID SEARCH HEADER Message-ID ${server_quote(mid)?}")?
+    let ids = search_uids(frames,0)
+    if ids.is_empty() { return "" }
+    server_id(sel.folder,ids[0])
+}
+
+priv fn append_copy(mut s: WireSocket, folder: ServerFolder, data: str, mid: str) -> str needs { WireIO } fails { WireError } {
+    let draft = folder.role == "DRAFT"
+    if !draft {
+        let prior = filed_copy(mut s,folder,mid) ?? ""
+        if !prior.is_empty() { return move prior }
+    }
+    let flags = if draft { "\\Draft \\Seen" } else { "\\Seen" }
+    command_line(s,"A APPEND ${server_quote(folder.name)?} ($flags) {${data.len()}}")?
+    if !wire_line(mut s,65536)?.starts_with("+") { fail WireError { code: 403 } }
+    wire_send(s,data)?
+    command_line(s,"")?
+    let rows = imap_response(mut s,65536)?
+    for row in rows {
+        let p = row.line.split_once("[APPENDUID ") ?? continue
+        let pair = p.after.split_once("]") ?? continue
+        let fields = pair.before.split_whitespace()
+        if fields.len() != 2 { continue }
+        let target = folder.clone()
+        target.epoch = checked_uid(fields[0])?
+        return server_id(target,checked_uid(fields[1])?)
+    }
+    filed_copy(mut s,folder,mid)?
+}
+
+priv fn mail_date(seconds: i64) -> str {
+    let day = day_of(seconds / 60)
+    let date = std.time.civil_from_days(day)
+    "${weekday(day)}, ${date.day.to_i64()} ${std.time.month_short(date.month)} ${date.year} ${clock_text(seconds/60)}:${two(seconds%60)} +0000"
+}
+
+priv fn imap_deliver(mut s: WireSocket, r: ProviderCall) -> str needs { WireIO, Platform } fails { WireError } {
+    let (old,raw) = outgoing_mime(r)?
+    let draft = !r.path.ends_with("/send")
+    let (headers,_) = mime_headers(raw)?
+    let mid = mime_value(headers,"message-id")
+    let data = "Date: ${mail_date(Platform.now())}\r\n"
+    if mid.is_empty() {
+        let key = random_key() ?? fail WireError { code: -1 }
+        mid = "<$key@boltmail.local>"
+        data.push("Message-ID: $mid\r\n")
+    }
+    data.push(raw)
+    let role = if draft { "DRAFT" } else { "SENT" }
+    let folders = server_folders(mut s)?
+    let dest = for f in folders { if f.role == role { break f.clone() } }
+        else { ServerFolder { name: if draft { "Drafts" } else { "Sent" }, role } }
+    if !draft { smtp_submit(r,data)? }
+    // A filing error must never cause another SMTP delivery.
+    let id = append_copy(mut s,dest,data,mid) catch { WireError { code } => {
+        if draft { fail WireError { code } }
+        ""
+    } }
+    if id.is_empty() {
+        if draft { fail WireError { code: 409 } }
+        id = "sent_${wire_id(mid.trim_matches("<").trim_matches(">"))}"
+    }
+    if !old.is_empty() && old != id {
+        let _ = try delete_uid(mut s,old,"DRAFT",folders)
+    }
+    "{\"id\":${quote(id)},\"message\":{\"id\":${quote(id)}}}"
+}

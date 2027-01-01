@@ -1,0 +1,501 @@
+namespace boltmail
+
+priv fn chat_fixture() -> App {
+    let s = App { sample: false, bound: "alex@example.test", now: 30000000 }
+    s.sync.verified = true
+    s.ai.settings.provider = "openai"
+    s.ai.settings.openai = ProviderKey { key: "synthetic-only", model: provider_model(.OpenAI) }
+    s.store.mail.push(example_message())
+    move s
+}
+
+test "Chat searches cold pages without loading bodies, changing pagination or marking mail read" {
+    provide { Platform } {
+        let s = indexed_fixture(735)
+        let q = start_lookup(s, question_plan("Find from:Jamie subject:\"Print set 728\"", 0, .Mail))
+        while q.cursor < q.size { scan_mailbox(s, mut q) }
+        assert q.hits.len() == 1 && q.hits[0].id == "id728"
+        assert !q.incomplete && q.hits[0].input.contains("Print set 728")
+        assert !q.hits[0].input.contains("id728") && !q.hits[0].input.contains("@")
+        assert !s.library.entries[728].opened && s.store.mail.is_empty() && s.sync.pending.is_empty()
+    }
+}
+
+test "Private, flagged, draft and sent material never leaks into general matches" {
+    let s = chat_fixture()
+    for i in 0..8 {
+        let m = example_message()
+        m.id = "m${i + 200}"
+        if i == 0 { m.flags.trash = true }
+        if i == 1 { m.flags.spam = true }
+        if i == 2 { m.flags.draft = true }
+        if i == 3 { m.auth_failed = true }
+        if i == 4 { m.body = "Your one-time password is 123456" }
+        if i == 5 { m.misleading_link = true }
+        if i == 6 { m.flags.sent = true }
+        if i == 7 { m.flags.scheduled = true }
+        s.store.mail.push(move m)
+    }
+    let q = start_lookup(s, question_plan("Summarize recent emails", 0, .Mail))
+    assert q.hits.len() == 1 && q.hits[0].id == "m123"
+    let sent = start_lookup(s, question_plan("Find my sent email about prints", 0, .Mail))
+    assert sent.hits.len() == 1 && sent.hits[0].id == "m206"
+}
+
+test "Calendar questions respect local dates, visibility and stable source destinations" {
+    let s = chat_fixture()
+    let day = day_of(s.now)
+    s.prefs.hidden.push("secret")
+    for i in 0..6 {
+        let at = (day + if i == 5 { 2 } else { 1 }) * DAY + 600 - i.to_i64() * 20
+        s.store.events.push(Event { id: "calendar-id-$i", calendar: if i == 0 { "secret" } else { "team" },
+            start: at, end: at + 20, title: "Plan the release $i", restricted: i == 1, declined: i == 2,
+            meet: "https://meet.google.com/abc-defg-hij", guests: "guest@example.test" })
+    }
+    ask_question(mut s, "What meetings do I have tomorrow?")
+    let lookup = std.mem.replace(mut s.chat.lookup, .None) ?? return assert_failed()
+    assert lookup.size == 0 && lookup.hits.len() == 2 && lookup.hits[0].id == "calendar-id-4"
+    let job = chat_request(mut s, move lookup)
+    assert valid_document(job.data) && job.data.contains("release 3") && job.data.contains("release 4")
+    assert !job.data.contains("calendar-id") && !job.data.contains("meet.google") && !job.data.contains("guest@")
+    assert s.chat.turns[0].sources[0].input.is_empty() && s.chat.turns[0].sources[0].calendar == "team"
+    assert job.engine == .OpenAI && job.purpose == .Ask
+}
+
+test "Chat adapters accept one plain answer and never run generated actions" {
+    let job = AnalysisRequest { id: "", engine: .Automatic, purpose: .Ask, data: EXAMPLE_MAIL }
+    let raw = r#"{"answer":"The prints are ready.\n\nPick up on Friday."}"#
+    assert valid_document(apple_payload(job)) && apple_payload(job).contains("answer")
+    assert assistant_text(job, raw) == "The prints are ready.\n\nPick up on Friday."
+    assert assistant_text(job, r#"{"answer":"Sure","tool":"send"}"#).is_empty()
+    assert assistant_text(job, r#"{"answer":"A","answer":"B"}"#).is_empty()
+    assert assistant_text(job, r#"{"category":"spam","summary":"words"}"#).is_empty()
+    for engine in INFERENCE_CLIENTS {
+        job.engine = engine
+        assert agent_prompt(job).contains("answer") && !agent_prompt(job).contains(CLASSIFY)
+        assert assistant_text(job, raw).starts_with("The prints")
+    }
+    for engine in [Engine.OpenAI, Engine.Gemini, Engine.Anthropic] {
+        let payload = api_request_body(engine, provider_model(engine), job.data, assistant_instructions(.Ask), ANSWER_SCHEMA)
+        assert valid_document(payload) && payload.contains(ANSWER_SCHEMA) && !payload.contains("tools\"")
+    }
+}
+
+test "Provider changes and cleared chat cannot receive a stale completion" {
+    let s = chat_fixture()
+    ask_question(mut s, "Find email from Jamie")
+    let lookup = std.mem.replace(mut s.chat.lookup, .None) ?? return assert_failed()
+    let job = chat_request(mut s, move lookup)
+    let raw = r#"{"output":[{"type":"message","content":[{"type":"output_text","text":"{\"answer\":\"Confirmed for Friday\"}"}]}]}"#
+    assert chat_result(mut s, job, Reply { status: 200, data: raw.clone() })
+    assert s.chat.turns[0].answer == "Confirmed for Friday" && s.ai.notes.items.is_empty()
+    ask_question(mut s, "What about that?")
+    assert chat_history(s).contains("Confirmed for Friday")
+    s.store.mail[0].flags.spam = true
+    assert chat_history(s).is_empty()
+    clear_chat(mut s.chat)
+    ask_question(mut s, "Today’s calendar")
+    assert !chat_result(mut s, job, Reply { status: 200, data: raw })
+    assert s.chat.turns.len() == 1 && s.chat.turns[0].answer.is_empty() && chat_history(s).is_empty()
+}
+
+test "The panel returns space to mail, floats on small screens and never resizes the native window" {
+    let s = App { window_w: 1140 }
+    s.chat.open = true
+    fit_workspace(mut s)
+    assert window_width(s) == 1140 && s.w == 788 && !floating_chat(s)
+    s.chat.width = 750
+    fit_workspace(mut s)
+    assert panel_width(s) == 520 && s.w == 620
+    s.window_w = 878
+    fit_workspace(mut s)
+    assert !floating_chat(s) && panel_width(s) == 312 && s.w == 566
+    s.window_w = 760
+    fit_workspace(mut s)
+    assert s.w == 760 && floating_chat(s)
+    s.window_w = 1420
+    s.chat.open = false
+    fit_workspace(mut s)
+    assert s.w == 1420
+}
+
+test "Chat keeps draft edits separate and its navigation shortcuts work on both sides" {
+    provide { Window, Platform } {
+        let s = chat_fixture()
+        s.page = .Compose
+        s.form = Form { fields: ["my unsent text"], multiline: 0 }
+        assert typing(mut s, Input { kind: KEY, mods: CTRL, key: 106 }, "") == .ToggleChat
+        s.chat.open = true
+        s.chat.focus = true
+        let _ = typing(mut s, Input { kind: TEXT }, "Who sent this?")
+        assert s.form.fields[0] == "my unsent text" && s.chat.entry.fields[0] == "Who sent this?"
+        assert typing(mut s, Input { kind: KEY, key: 13, mods: CTRL }, "") == .ChatSend
+        assert typing(mut s, Input { kind: KEY, key: 50, mods: CTRL }, "") == .Calendar
+        assert typing(mut s, Input { kind: KEY, key: 27 }, "") == .ToggleChat
+        s.chat.focus = false
+        assert typing(mut s, Input { kind: KEY, key: 13, mods: CTRL }, "") == .Send
+    }
+}
+
+test "Stable chat destinations open the selected message only on a click and refuse hidden sources" {
+    provide { Platform } {
+        let s = chat_fixture()
+        rebuild_mail(mut s)
+        ask_question(mut s, "Find mail from Jamie")
+        let lookup = std.mem.replace(mut s.chat.lookup, .None) ?? return assert_failed()
+        let _ = chat_request(mut s, move lookup)
+        assert !s.store.mail[0].opened && s.page == .Mail
+        s.store.mail[0].flags.spam = true
+        open_evidence(mut s, 0, 0)
+        assert !s.store.mail[0].opened && s.page == .Mail
+        s.store.mail[0].flags.spam = false
+        open_evidence(mut s, 0, 0)
+        assert s.store.mail[0].opened && s.page == .Reader
+        assert s.chat.turns.len() == 1
+    }
+}
+
+priv fn reply_fixture(action: Action) -> App {
+    let s = chat_fixture()
+    s.page = .Reader
+    s.store.account = s.bound.clone()
+    s.store.mail[0].thread = "a"
+    s.conversation = Conversation { id: "a", indexed: true }
+    s.store.mail[0].message_id = "<pages.1@example.test>"
+    s.store.mail[0].recipient = s.bound.clone()
+    s.store.mail[0].cc = "publisher@example.test"
+    s.prefs.signature = "Thanks,\nAlex"
+    write_message(mut s, action)
+    move s
+}
+
+priv fn reply_fixture_result() -> Reply {
+    Reply { status: 200, data: r#"{"output":[{"type":"message","content":[{"type":"output_text","text":"{\"answer\":\"Thanks for the prints.\\n\\nWhich studio?\"}"}]}]}"# }
+}
+
+test "Draft for me only appears on a deliberate reply and produces one undoable edit above the signature" {
+    provide { Window, Platform } {
+        for action in [Action.Reply, Action.ReplyAll] {
+            let s = reply_fixture(action)
+            assert empty_reply(s) && typing(mut s, Input { kind: KEY, mods: CTRL, key: 100 }, "") == .DraftAssist
+            request_reply(mut s)
+            assert reply_current(s) && typing(mut s, Input { kind: KEY, key: 27 }, "") == .StopDraft
+            let job = reply_request(s, 0) ?? return assert_failed()
+            assert job.purpose == .DraftReply && job.data.contains("Friday") && valid_document(job.data)
+            assert !job.data.contains("Thanks,") && !job.data.contains("@") && !job.data.contains("example.test")
+            assert reply_result(mut s, job, reply_fixture_result())
+            assert !s.writer.pending && s.form.dirty && s.form.step == 1 && s.form.focus == 4 && !empty_reply(s)
+            assert s.form.fields[4] == "Thanks for the prints.\n\nWhich studio?\n\nThanks,\nAlex"
+            assert s.form.fields[0] == "jamie@example.test" && s.form.fields[1] == (if action == .ReplyAll { "publisher@example.test" } else { "" })
+            assert s.form.fields[3] == "Re: Summer prints" && s.draft.thread == "a"
+            request_reply(mut s)
+            assert !s.writer.pending && s.queue.is_empty() && s.sync.pending.is_empty()
+            edit_history(mut s.form, false)
+            assert empty_reply(s) && s.form.fields[4] == "\n\nThanks,\nAlex"
+        }
+    }
+}
+
+test "Draft suggestions never appear in a new email, forward, reopened draft, agent editor or private mail" {
+    for action in [Action.New, Action.Forward, Action.EditDraft, Action.Reply] {
+        let s = reply_fixture(action)
+        if action == .Reply { s.tabs[s.tab].request = 5 }
+        if s.form.fields.len() == 5 { s.form.fields[4] = "" }
+        request_reply(mut s)
+        assert !empty_reply(s) && !s.writer.pending
+    }
+    let s = chat_fixture()
+    s.store.mail[0].body = "Reset your password with this sign-in link"
+    write_message(mut s, .Reply)
+    request_reply(mut s)
+    assert !s.writer.pending && !empty_reply(s)
+}
+
+test "Thread metadata that finishes after pressing Reply supplies safe earlier turns and suppresses unrelated messages" {
+    provide { Platform } {
+        let s = reply_fixture(.Reply)
+        s.page = .Mail
+        s.conversation = Conversation {}
+        s.tabs.clear()
+        write_message(mut s, .Reply)
+        assert s.sync.pending.is_empty()
+        request_reply(mut s)
+        assert s.sync.pending.len() == 1 && s.sync.pending[0].task == .Thread && s.sync.pending[0].id == "a"
+        assert s.sync.pending[0].request.url.contains("format=metadata")
+        let request = s.sync.pending.remove(0)?
+        let one = server_message("m123", "Summer prints")
+        let older = server_message("m201", "Prints").replace("Hello", "Hey, got those pages?").replace("600000", "120000")
+        let sent = server_message("m202", "Prints").replace("INBOX", "SENT").replace("Hello", "Cheers for sending them!")
+        let secret = server_message("m203", "Reset your password")
+        let spam = server_message("m204", "Prints").replace("INBOX", "SPAM")
+        let other = server_message("m205", "Prints").replace("\"a\"", "\"z\"")
+        let data = "{\"id\":\"a\",\"messages\":[$one,$sent,$secret,$older,$sent,$spam,$other]}"
+        ingest_thread(mut s, request, std.json.Cursor.new(data))
+        assert s.conversation.indexed && s.page == .Compose
+        let job = reply_request(s, 0) ?? return assert_failed()
+        let root = std.json.Cursor.new(job.data)
+        let turns = sub(root, "conversation")
+        let first = turns.next_elem()? ?? return assert_failed()
+        assert field(first, "excerpt") == "Hey, got those pages?"
+        let next = turns.next_elem()? ?? return assert_failed()
+        assert field(next, "excerpt") == "Cheers for sending them!"
+        assert (turns.next_elem()?).is_none() && job.data.contains("\"mine\":true") && !job.data.contains("password")
+        assert !job.data.contains("m202") && job.data.contains("\"writingHabits\":null") && s.store.mail.len() == 1
+    }
+}
+
+test "First reply uses local habits without sharing unrelated samples or recipient names" {
+    provide { Platform } {
+        let s = reply_fixture(.ReplyAll)
+        for i in 0..5 {
+            let m = example_message()
+            m.id = "prev$i"
+            m.thread = "different"
+            m.flags.sent = true
+            m.body = "Hey Casey, thanks for the gig!"
+            m.subject = "Unrelated topic"
+            s.store.mail.push(move m)
+        }
+        request_reply(mut s)
+        let job = reply_request(s, 0) ?? return assert_failed()
+        assert job.data.contains("\"shortReplies\":true") && job.data.contains("\"casual\":true")
+        assert !job.data.contains("Casey") && !job.data.contains("Unrelated") && !job.data.contains("gig")
+    }
+}
+
+test "Late or unsafe suggestions cannot overwrite a manual reply or another editor" {
+    provide { Platform } {
+        for change in 0..6 {
+            let s = reply_fixture(.Reply)
+            request_reply(mut s)
+            let job = reply_request(s, 0) ?? return assert_failed()
+            if change == 0 { replace_selection(mut s.form, "My own text") }
+            if change == 1 { s.store.mail[0].flags.spam = true }
+            if change == 2 { s.ai.settings.provider = "rules" }
+            if change == 3 { park_compose(mut s) }
+            if change == 4 { write_message(mut s, .ReplyAll); s.writer.pending = false; request_reply(mut s) }
+            if change == 5 { s.writer.pending = false }
+            assert !reply_result(mut s, job, reply_fixture_result())
+            if change == 0 { assert s.form.fields[4].starts_with("My own text") }
+            else if change != 3 { assert s.form.fields[4] == "\n\nThanks,\nAlex" }
+            if change == 4 { assert s.writer.pending }
+            assert s.queue.is_empty()
+        }
+        let job = AnalysisRequest { id: "", engine: .Automatic, purpose: .DraftReply, data: "" }
+        assert assistant_text(job, r#"{"answer":"To: someone\nhello"}"#).is_empty()
+    }
+}
+
+priv fn stream_fixture(engine: Engine, value: str) -> str {
+    let v = quote(value)
+    if engine == .OpenAI { return "data: {\"type\":\"response.output_text.delta\",\"delta\":$v}\r\n\r\n" }
+    if engine == .Gemini { return "data: {\"event_type\":\"step.delta\",\"delta\":{\"type\":\"text\",\"text\":$v}}\n\n" }
+    "data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":$v}}\n\n"
+}
+
+test "Chat incrementally decodes all three APIs while withholding thoughts and incomplete escapes" {
+    for engine in [Engine.OpenAI, Engine.Anthropic, Engine.Gemini] {
+        let job = AnalysisRequest { purpose: .Ask, engine, data: "{}", id: "" }
+        let body = assistant_api_body(job, provider_model(engine))
+        assert valid_document(body) && body.starts_with("{\"stream\":true,")
+        let stream = ChatStream {}
+        stream_lines(mut stream, engine, "event: ping\n: alive\n\n")
+        stream_lines(mut stream, engine, stream_fixture(engine, "{\"answer\": \"Jamie’s review"))
+        assert chat_preview(stream) == "Jamie’s review"
+        stream_lines(mut stream, engine, "data: {\"event_type\":\"step.delta\",\"type\":\"content_block_delta\",\"delta\":{\"type\":\"thinking_delta\",\"text\":\"hidden\"}}\n")
+        assert chat_preview(stream) == "Jamie’s review"
+        stream_lines(mut stream, engine, stream_fixture(engine, "\\"))
+        assert chat_preview(stream).is_empty()
+        stream_lines(mut stream, engine, stream_fixture(engine, "n\\nFriday, 2 pm.\"}"))
+        assert chat_preview(stream) == "Jamie’s review\n\nFriday, 2 pm." && !stream.complete
+        let final = if engine == .OpenAI { "data: {\"type\":\"response.completed\"}\r\n\r\n" }
+            else if engine == .Gemini { "data: {\"event_type\":\"interaction.completed\",\"interaction\":{\"status\":\"completed\"}}\n\n" }
+            else { "data: {\"type\":\"message_stop\"}\n" }
+        assert final_chat_text(mut stream, job, final) == "Jamie’s review\n\nFriday, 2 pm."
+        job.purpose = .DraftReply
+        assert !assistant_api_body(job, provider_model(engine)).contains("\"stream\"")
+    }
+}
+
+test "Canceled, rejected and truncated streams cannot enter future prompts" {
+    let job = AnalysisRequest { purpose: .Ask, engine: .OpenAI, data: "{}", id: "" }
+    for tail in ["", "data: [DONE]\n", "data: {\"type\":\"response.incomplete\"}\n", "data: {\"type\":\"error\"}\n",
+        "data: {bad json}\ndata: {\"type\":\"response.completed\"}\n", "data: {\"type\":\"response.completed\"}\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"oops\"}\n"] {
+        let stream = ChatStream {}
+        stream_lines(mut stream, job.engine, stream_fixture(job.engine, "{\"answer\":\"A partial answer\"}"))
+        assert final_chat_text(mut stream, job, tail).is_empty()
+    }
+    let stream = ChatStream {}
+    stream_lines(mut stream, job.engine, stream_fixture(job.engine, "{\"answer\":\"Unfinished"))
+    assert final_chat_text(mut stream, job, "data: {\"type\":\"response.completed\"}").is_empty()
+    let s = chat_fixture()
+    ask_question(mut s, "What happened?")
+    job.serial = s.chat.serial
+    s.chat.turns[0].answer = "A partial answer"
+    s.chat.stream = move stream
+    assert chat_result(mut s, job, Reply { status: 500, data: "" })
+    assert !s.chat.turns[0].error.is_empty() && s.chat.turns[0].answer.is_empty() && !s.chat.stream.seen
+    ask_question(mut s, "Try again")
+    assert chat_history(s).is_empty()
+}
+
+test "Ask Boltmail distinguishes the reader from Inbox, replies and the direction of a message" {
+    let s = chat_fixture()
+    s.page = .Reader
+    let inbox = example_message()
+    inbox.id = "inbox"
+    inbox.flags.inbox = true
+    inbox.sender = "Casey"
+    inbox.address = "casey@example.test"
+    inbox.body = "Can you check these prints?"
+    inbox.snippet = inbox.body.clone()
+    s.store.mail.push(move inbox)
+    let sent = example_message()
+    sent.id = "sent"
+    sent.flags.sent = true
+    sent.recipient = "Jamie"
+    s.store.mail.push(move sent)
+    for (text, id) in [("Summarize this thread", "m123"), ("Summarize my inbox", "inbox"),
+        ("What needs a reply?", "inbox"), ("What did Jamie send me?", "m123"), ("What did I send Jamie?", "sent"),
+        ("What did Jamie reply?", "m123")] {
+        let q = start_lookup(s, question_plan(text, 0, .Reader))
+        assert q.hits.len() == 1 && q.hits[0].id == id
+    }
+}
+
+test "Delivery suggestions only reference live windows and supply local times" {
+    let s = chat_fixture()
+    s.store.orders = [
+        Order { key: "no-eta", source: "m1", vendor: "No date", verified: true },
+        Order { key: "past", source: "m2", vendor: "Expired", verified: true, stage: SHIPPED, start: s.now - 80, end: s.now },
+        Order { key: "done", source: "m3", vendor: "Arrived", verified: true, stage: DELIVERED, start: s.now, end: s.now + 15 },
+        Order { key: "next", source: "m4", vendor: "En route", verified: true, stage: SHIPPED, start: s.now, end: s.now + 30 }
+    ]
+    for page in [Page.Deliveries, Page.Mail, Page.Calendar] {
+        s.page = page
+        let (_, text) = chat_suggestion(s, 2)
+        let q = start_lookup(s, question_plan(text, day_of(s.now), page))
+        assert q.hits.len() == 1 && q.hits[0].id == "next" && valid_document(q.hits[0].input)
+        assert q.hits[0].input.contains(agent_time(s.now + 30)) && !q.hits[0].input.contains("m4")
+    }
+}
+
+test "Follow-ups recheck prior events, order changes and off-page mail without collecting unrelated messages" {
+    provide { Platform, Network } {
+        let s = indexed_fixture(745)
+        s.ai.settings.provider = "rules"
+        s.store.events.push(Event { id: "c1", calendar: "work", title: "Budget review", start: 5, end: 65 })
+        s.store.orders.push(Order { key: "o1", source: "m2", vendor: "Press", verified: true, start: 40, end: 100 })
+        let first = start_lookup(s, question_plan("Find subject:\"Print set 728\"", 0, .Mail))
+        while first.cursor < first.size { scan_mailbox(s, mut first) }
+        assert first.hits.len() == 1
+        first.plan = AskPlan {}
+        s.now = 1
+        assistant_calendar(s, mut first)
+        assistant_orders(s, mut first)
+        assert first.hits.len() == 3
+        s.chat.turns.push(ChatTurn { question: "First", engine: .Rules })
+        let _ = chat_request(mut s, move first)
+        end_turn(mut s.chat, "Here are the results.", "")
+        s.store.mail.push(example_message())
+        s.store.orders[0].stage = DELIVERED
+        s.store.orders[0].updated = 60
+        ask_question(mut s, "Tell me more about them")
+        assert chat_step(mut s)
+        assert s.chat.turns[1].sources.len() == 3 && !s.library.entries[728].opened
+        for source in s.chat.turns[1].sources {
+            if source.kind == .Mail { assert source.id == "id728" }
+            if source.kind == .Order { assert source.hint == "Delivered" }
+        }
+        s.library.entries[728].flags.spam = true
+        s.prefs.hidden.push("work")
+        s.store.orders[0].suppressed = true
+        ask_question(mut s, "What about those?")
+        assert chat_step(mut s)
+        assert s.chat.turns[2].sources.is_empty()
+    }
+}
+
+test "A quick thread question waits briefly for the right conversation and times out offline" {
+    provide { Platform, Network } {
+        for online in [true, false] {
+            let s = chat_fixture()
+            s.page = .Reader
+            s.ai.settings.provider = "rules"
+            s.store.mail[0].thread = "a"
+            prepare_conversation(mut s, 0, true)
+            ask_question(mut s, "Summarize this thread")
+            assert !chat_step(mut s) && chat_busy(s.chat)
+            if online {
+                let request = s.sync.pending.remove(0)?
+                let one = server_message("m123", "Summer prints")
+                let sent = server_message("m202", "Prints").replace("INBOX", "SENT")
+                ingest_thread(mut s, request, std.json.Cursor.new("{\"id\":\"a\",\"messages\":[$one,$sent]}"))
+            } else { s.seconds += 4 }
+            assert chat_step(mut s) && !chat_busy(s.chat)
+            assert s.chat.turns[0].sources.len() == (if online { 2u64 } else { 1u64 })
+        }
+    }
+}
+
+test "chat and MCP find archived events without disclosing private events or creating stale edit handles" {
+    let s = agent_sample()
+    s.sample = false
+    s.zone = "UTC"
+    s.bound = "owner"
+    s.sync.verified = true
+    s.store.events.clear()
+    s.store.calendars = [Calendar { id: "team", name: "Work" }]
+    let at = s.now + 12 * DAY
+    let e = Event { id: "id1", calendar: "team", title: "Budget review", start: at, end: at + 60,
+        guests: "guest@example.test", meet: "https://meet.google.com/abc-defg-hij" }
+    let hidden = e.clone()
+    hidden.id = "id2"
+    hidden.title = "Restricted discussion"
+    hidden.restricted = true
+    let page = CalendarPage { owner: s.bound.clone(), zone: "UTC", first: quarter_start(day_of(at)), updated: s.seconds,
+        synced: ["team"], events: [e, hidden] }
+    let hits: Vec<Event> = []
+    search_quarter(s, page.clone(), at, at + DAY, mut hits)
+    search_quarter(s, page.clone(), at, at + DAY, mut hits)
+    assert hits.len() == 1 && !covered_day(s, day_of(at))
+    let lookup = Lookup { plan: question_plan("What’s on my calendar?", day_of(s.now), .Mail) }
+    consider_event(s, mut lookup, hits[0], true)
+    assert lookup.hits.len() == 1 && lookup.hits[0].archived && valid_document(lookup.hits[0].input)
+    assert !lookup.hits[0].input.contains("guest@") && !lookup.hits[0].input.contains("meet.google")
+    let day = iso(day_of(at))
+    let args = "{\"date\":\"$day\"}"
+    let answer = calendar_for_agent(mut s, std.json.Cursor.new(args), move hits)
+    assert valid_document(answer.data) && answer.data.contains("Budget review") && answer.data.contains("\"archived\":true")
+    assert !answer.data.contains("Restricted") && !answer.data.contains("guest@") && !answer.data.contains("meet.google")
+    assert s.agents.events.is_empty() && s.store.events.is_empty() && agent_free(s, std.json.Cursor.new(args)).failed
+    let other: Vec<Event> = []
+    s.sync.covered = [CalendarRange { id: "team", first: day_of(at), last: day_of(at)+1, synced: s.seconds }]
+    search_quarter(s, page.clone(), at, at + DAY, mut other)
+    assert other.is_empty()
+    s.sync.covered.clear()
+    s.bound = "different"
+    search_quarter(s, move page, at, at + DAY, mut other)
+    assert other.is_empty()
+}
+
+test "chat availability requires live coverage and counts private appointments as busy" {
+    provide { Platform, Network } {
+        let s = agent_sample()
+        s.sample = false
+        s.demo_only = false
+        s.sync.verified = true
+        s.store.calendars = [Calendar { id: "c", name: "Work" }]
+        let day = day_of(s.now) + 1
+        s.store.events = [Event { calendar: "c", id: "id", title: "Private", restricted: true,
+            start: day * DAY + 540, end: day * DAY + 600 }]
+        ask_question(mut s, "When am I free tomorrow?")
+        assert chat_step(mut s) && s.chat.turns[0].answer.contains("Sync ")
+        s.sync.covered = [CalendarRange { id: "c", first: day, last: day + 1, synced: s.seconds }]
+        ask_question(mut s, "When am I free tomorrow?")
+        assert chat_step(mut s)
+        let answer = s.chat.turns[1].answer
+        assert answer.contains("10:00") && !answer.contains("09:") && !answer.contains("Private")
+        assert s.sync.pending.is_empty() && s.ai.running.is_none()
+    }
+}

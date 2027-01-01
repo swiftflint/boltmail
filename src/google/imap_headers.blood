@@ -1,0 +1,93 @@
+namespace boltmail
+
+// Gmail's X-GM-MSGID and X-GM-THRID are unsigned decimal forms of the
+// existing API keys. Never use a mailbox sequence number as a message ID.
+priv fn gmail_hex(decimal: str) -> Option<str> {
+    let n = std.num.parse_u64(decimal) ?? return .None
+    if n == 0 { return .None }
+    let digits = "0123456789abcdef"
+    let bytes: Vec<u8> = []
+    while n > 0 {
+        bytes.push(digits.byte(n % 16))
+        n /= 16
+    }
+    bytes.reverse()
+    .Some(std.Vec.into_str(move bytes) ?? return .None)
+}
+
+priv fn imap_minutes(value: str, offset: i64) -> Option<i64> {
+    if value.len() != 26 || !value.is_ascii() || value.byte(2) != 45 || value.byte(6) != 45 ||
+        value.byte(11) != 32 || value.byte(17) != 58 || value.byte(20) != 32 { return .None }
+    let day = std.num.parse_i64(value[0..2].clone().trim()) ?? return .None
+    let month = notice_month(value[3..6].clone().ascii_lower_str())?
+    let zone = stated_offset(value[21..])?
+    let local = local_stamp("${value[7..11]}-${two(month)}-${two(day)}", value[12..17])?
+    .Some(local - zone + offset)
+}
+
+// Gmail returns user labels in IMAP modified UTF-7. Decode names only for
+// matching against the Gmail API label list. Send mailbox names back as-is.
+priv fn imap_label_text(text: str) -> Option<str> {
+    if !text.contains("&") { return .Some(text.clone()) }
+    let at = 0u64
+    let out = ""
+    while (try text.find_from("&", at)) is .Ok(open) {
+        let end = text.find_from("-", open + 1) ?? return .None
+        out.push(text[at..open])
+        at = end + 1
+        if end == open + 1 { out.push("&"); continue }
+        let base = text[open + 1..end].clone().replace(",", "/")
+        while base.len() % 4 != 0 { base.push("=") }
+        let bytes = std.enc.base64_decode_vec(base, .Standard) ?? return .None
+        if bytes.len() % 2 != 0 { return .None }
+        let j = 0u64
+        while j < bytes.len() {
+            let code = bytes[j].to_u32() * 256 + bytes[j + 1].to_u32()
+            j += 2
+            if code >= 55296 && code <= 56319 {
+                if j == bytes.len() { return .None }
+                let low = bytes[j].to_u32() * 256 + bytes[j + 1].to_u32()
+                if low < 56320 || low > 57343 { return .None }
+                code = 65536 + (code - 55296) * 1024 + (low - 56320)
+                j += 2
+            } else if code < 32 || code >= 56320 && code <= 57343 { return .None }
+            out.push(std.text.from_scalar(code))
+        }
+    }
+    out.push(text[at..])
+    .Some(move out)
+}
+
+priv fn imap_tag(label: str, tags: Vec<Label>) -> str {
+    match label.ascii_lower_str() {
+        "\\inbox" => "INBOX", "\\sent" => "SENT", "\\draft" | "\\drafts" => "DRAFT",
+        "\\starred" | "\\flagged" => "STARRED", "\\important" => "IMPORTANT",
+        "\\trash" => "TRASH", "\\spam" | "\\junk" => "SPAM", "\\scheduled" => "SCHEDULED",
+        _ => {
+            let name = imap_label_text(label) ?? return ""
+            for tag in tags { if tag.name == name { return tag.id.clone() } }
+            ""
+        }
+    }
+}
+
+priv fn imap_headers(mut m: Mail, data: str) {
+    let facts = HeaderFacts {}
+    let name = ""
+    let value = ""
+    for line in data.split("\r\n") {
+        if line.starts_with(" ") || line.starts_with("\t") {
+            if !name.is_empty() && value.len() < 8192 { value.push(" "); value.push(line.trim()) }
+            continue
+        }
+        if !name.is_empty() { read_header(mut m, mut facts, name, bounded(value, 8192)) }
+        name = ""
+        if line.is_empty() { break }
+        let p = line.find(":") ?? continue
+        name = line[0..p].clone().ascii_lower_str()
+        value = line[p + 1..].clone().trim()
+    }
+    finish_headers(mut m, facts)
+    if m.sender.is_empty() { m.sender = "Unknown sender" }
+    if m.subject.is_empty() { m.subject = "(No subject)" }
+}

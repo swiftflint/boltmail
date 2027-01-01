@@ -1,0 +1,59 @@
+namespace boltmail
+
+test "Amazon notifications converge even if older email arrives last" {
+    let first = example_mail()
+    first.address = "store@ship.amazon.com"
+    first.sender = "Amazon.com"
+    first.subject = "Order #123-1234567-1234567 arriving tomorrow"
+    first.verified = true
+    let orders: Vec<Order> = []
+    let ordered = extract_order(first, [], 0) ?? return assert_failed()
+    assert ordered.stage == ORDERED && ordered.start == DAY
+    let more = first.clone()
+    more.id = "notice"
+    more.subject = "Shipped: Order #123-1234567-1234567"
+    more.body = "Tracking ID: TBA1234567890"
+    more.when = 260
+    let dispatched = extract_order(more, [], 0) ?? return assert_failed()
+    let key = merge_order(mut orders, dispatched)
+    assert key == merge_order(mut orders, ordered)
+    assert orders.len() == 1 && orders[0].stage == SHIPPED
+    assert orders[0].start == DAY && orders[0].source == "notice"
+    assert tracking_url(orders[0]).starts_with("https://www.amazon.com/")
+    assert carrier_request(orders[0]).is_none()
+}
+
+test "avoid merging unrelated, unverified and split shipments" {
+    let orders: Vec<Order> = []
+    let o = Order { key: "store:1", domain: "store", tracking: "T11111", verified: true, source: "order" }
+    let _ = merge_order(mut orders, o.clone())
+    o.tracking = "T22222"
+    let _ = merge_order(mut orders, o.clone())
+    assert orders.len() == 2
+    o.verified = false
+    o.source = "unverified"
+    o.stage = DELIVERED
+    let _ = merge_order(mut orders, o)
+    assert orders[0].stage == 0 && orders[1].stage == 0
+}
+
+test "Shippo updates require an opt-in eligible carrier and matching tracking id" {
+    let o = Order { carrier: "ups", tracking: "1Z9999999999999999", verified: true }
+    assert carrier_request(o).is_some()
+    let json = r#"{"tracking_number":"1Z9999999999999999","tracking_status":{"status":"TRANSIT","status_details":"On its way"},"eta":"2026-12-17T12:00:00Z"}"#
+    assert update_carrier(mut o, json, 0, 40)
+    assert o.note == "On its way" && o.all_day && o.stage == SHIPPED
+    o.tracking = "wrong"
+    assert !update_carrier(mut o, json, 0, 41)
+}
+
+test "shipment dates roll across years, promotions and spoofed senders are rejected" {
+    let today = date_key("2026-12-28") ?? 0
+    assert promised_day("arriving january 4", today) == date_key("2027-01-04")
+    let m = example_mail()
+    m.subject = "Order now and save 50%"
+    assert extract_order(m, [], 0).is_none()
+    m.subject = "Order #123456 has shipped"
+    m.auth_failed = true
+    assert extract_order(m, [], 0).is_none()
+}

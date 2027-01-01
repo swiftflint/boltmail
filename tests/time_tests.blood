@@ -1,0 +1,22 @@
+namespace boltmail
+
+test "week, month and clock roll cleanly across boundaries" {
+    let leap = date_key("2024-02-29") ?? 0
+    assert iso(shift_month(leap, 12)) == "2025-02-28"
+    assert iso(month_start(leap)) == "2024-02-01"
+    assert iso(week_start(leap)) == "2024-02-25"
+    assert weekday(leap) == "Thu"
+    assert date_key("2026-02-29").is_none()
+    assert clock_key("24:00").is_none()
+    assert clock_key("2:70").is_none()
+    assert clock_key("2:05") == .Some(125)
+    assert clock_text(-1) == "23:59"
+    assert day_of(-1) == -1
+}
+
+test "calendar offsets include half-hour time zones" {
+    let t = local_stamp("2026-12-26", "05:30") ?? 0
+    assert rfc3339(t, 330) == "2026-12-26T05:30:00+05:30"
+    assert utc_stamp(rfc3339(t, 330)) == .Some(t - 330)
+    assert utc_stamp(rfc3339(t, -210)) == .Some(t + 210)
+}

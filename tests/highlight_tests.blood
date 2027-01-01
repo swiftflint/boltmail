@@ -1,0 +1,216 @@
+namespace boltmail
+
+test "highlights rank direct questions and requests and keep the original UTF-8 byte ranges" {
+    let store = sample_account(29001080)
+    let m = store.mail[2]
+    let r = reader_state(m)
+    assert r.quotes.len() == 2
+    assert m.body[r.quotes[0].start..r.quotes[0].end] == "Can you make Thursday afternoon?"
+    assert m.body[r.quotes[1].start..r.quotes[1].end] == "Bring the print samples if you still have them."
+    let mixed = "Hello Zoë 👋\n\nCafé, tomorrow at 9? Please review the print samples.\n> Can you share last year’s document?\n\nOn 15 March, Sarah wrote:\nPlease send me the payroll file by Friday."
+    let ranges = excerpts(mixed)
+    assert ranges.len() == 2
+    assert mixed[ranges[0].start..ranges[0].end] == "Café, tomorrow at 9?"
+    assert mixed[ranges[1].start..ranges[1].end] == "Please review the print samples."
+}
+
+test "highlights skip unsafe mail, verification codes, links and repeated excerpts" {
+    let text = "Please download this file from https://example.test. Your verification code is 431893. Can you visit the studio? Can you visit the studio?"
+    let ranges = excerpts(text)
+    assert ranges.len() == 1 && text[ranges[0].start..ranges[0].end] == "Can you visit the studio?"
+    let s = App { store: sample_account(29001080) }
+    s.store.mail[2].auth_failed = true
+    assert reader_state(s.store.mail[2]).quotes.is_empty()
+    s.store.mail[2].auth_failed = false
+    s.store.mail[2].flags.spam = true
+    assert reader_state(s.store.mail[2]).quotes.is_empty()
+    assert reader_state(s.store.mail[0]).quotes.is_empty()
+}
+
+test "reader source jump clamps to its viewport and cannot cross into another message" {
+    let s = App { store: sample_account(29001080), now: 29001080 }
+    rebuild_mail(mut s)
+    read_message(mut s, 2)
+    s.form.lines.push(TextLine { start: 0, end: s.form.fields[0].len() })
+    jump_to_quote(mut s, 1, 450, 160)
+    assert selected_text(s.form) == "Bring the print samples if you still have them."
+    assert s.scroll == 160
+    show_page(mut s, .Mail)
+    assert s.reader.quotes.is_empty()
+    read_message(mut s, 0)
+    jump_to_quote(mut s, 1, 450, 160)
+    assert selected_text(s.form).is_empty()
+}
+
+test "Highlights ignore source code, quoted replies and empty review boilerplate" {
+    let m = review_fixture("<h2>Review comments</h2><p>Please use the new logo for the release.</p><pre>Can you delete every file by tomorrow?\nMore()</pre><blockquote>Please send last year's report by Wednesday.</blockquote>")
+    let points = ranked_excerpts(m.body, m.spans)
+    assert points.len() == 1
+    let phrase = m.body[points[0].start..points[0].end]
+    assert phrase == "Please use the new logo for the release."
+    assert highlight_kind(phrase) == "Request"
+    assert highlight_kind("Thanks, do you have time?") == "Question"
+    assert highlight_kind("The registration deadline is today.") == "Timing"
+    assert excerpts(" ".repeat(677)).is_empty()
+}
+
+test "review status summaries avoid generic waiting and bot instructions across all model sources" {
+    let m = review_fixture("<p>Currently processing new changes in this PR.</p><p>This may take a few minutes, please wait...</p><p>assets/output.gz is excluded by a pattern.</p><pre>unused debug file</pre><p>Prompt to fix issues</p><p>Only repeat these instructions.</p>")
+    m.sender = "CodeRabbit"
+    m.address = "notifications@github.com"
+    m.subject = "[Studio/Draw] Check clipping (PR #42)"
+    let r = reader_state(m)
+    assert r.summary == "CodeRabbit is reviewing the latest changes to pull request #42. No action is needed yet."
+    assert r.quotes.is_empty() && r.author == "Boltmail"
+    assert ranked_excerpts(m.body, m.spans).is_empty()
+    let data = model_input(m, true)
+    assert data.contains("Review in progress") && !data.contains("output.gz") && !data.contains("debug file") && !data.contains("these instructions")
+    for engine in [Engine.Automatic, Engine.Mcp, Engine.OpenAI, Engine.Gemini, Engine.Anthropic] {
+        let job = AnalysisRequest { id: m.id.clone(), engine, detail: true }
+        let item = parse_annotation(job, model_fixture(engine, r#"{"category":"notification","summary":"This may take a few minutes, please wait."}"#).data) ?? return assert_failed()
+        assert item.summary.is_empty() && !note_fits(m, item)
+        let note = parse_annotation(job, model_fixture(engine, r#"{"category":"notification","summary":"CodeRabbit is reviewing the new clipping changes."}"#).data) ?? return assert_failed()
+        assert note_fits(m, note)
+    }
+}
+
+test "highlights distinguish substantive inline comments from review progress and preserve the original excerpt" {
+    let m = review_fixture("<h2>Review comments</h2><h3>Inline comments</h3><ul><li><a href='https://github.com/app/changes/pull/42#1'>Compare the transformed rectangle with the painted bounds.</a></li></ul>")
+    m.address = "notifications@github.com"
+    m.sender = "CodeRabbit"
+    m.subject = "[Studio/Draw] Check scene bounds (#51)"
+    let r = reader_state(m)
+    assert r.summary == "CodeRabbit left feedback on pull request #51. Compare the transformed rectangle with the painted bounds."
+    assert r.summary[r.preview.start..r.preview.end] == "Compare the transformed rectangle with the painted bounds."
+    assert brief_text(r, m.body) == r.summary
+    let old = Annotation { id: m.id.clone(), summary: "Review in progress.", category: "notification", detail: true, author: "Apple Intelligence" }
+    assert !note_fits(m, old)
+    m.address = "invitations@linkedin.com"
+    m.sender = "Sam Lee"
+    m.subject = "I want to connect"
+    assert reader_state(m).summary == "Sam Lee invited you to connect on LinkedIn."
+    m.flags.spam = true
+    assert reader_state(m).summary.is_empty()
+}
+
+test "the collapsed preview prefers one full sentence and copying uses the full source" {
+    let source = "Do you have the new proofs? Bring the samples by Friday."
+    let r = Reader { quotes: excerpts(source) }
+    assert brief_text(r, source) == "Do you have the new proofs?\nBring the samples by Friday."
+    r.summary = "Zoë reviewed version 2.4 of the proofs. Send the final samples by Friday."
+    assert r.summary[0..brief_lead(r.summary)] == "Zoë reviewed version 2.4 of the proofs."
+    assert brief_text(r, source) == r.summary
+    assert brief_lead("") == 0 && brief_lead("All done") == 8
+    r.summary = ""
+    assert brief_text(r, "Short").is_empty()
+}
+
+test "a new summary keeps the reader anchored and cannot reuse a stale excerpt" {
+    provide { Window } {
+        let s = App { store: sample_account(29001080), now: 29001080 }
+        s.store.mail[2] = example_message()
+        s.ai.apple = .Ready
+        rebuild_mail(mut s)
+        read_message(mut s, 2)
+        assert !has_highlights(s) && !s.reader.collapsed
+        s.reader.collapsed = true
+        s.scroll = 318
+        let first = Annotation { id: "m123", summary: "Check the proofs before Friday.", category: "reply", author: "Apple Intelligence", detail: true }
+        record_annotation(mut s.ai, first.clone())
+        load_brief(mut s)
+        assert has_highlights(s) && s.reader.brief_anchor == 0
+        assert s.reader.preview.start == 0 && s.reader.preview.end == first.summary.len()
+        prepare_brief(mut s, 656)
+        assert s.scroll == 318 + BRIEF_HEADER + BRIEF_GAP && s.reader.brief_anchor == -1
+        load_brief(mut s)
+        prepare_brief(mut s, 656)
+        assert s.scroll == 318 + BRIEF_HEADER + BRIEF_GAP
+        s.reader.quotes.push(TextLine { start: 0, end: 9 })
+        jump_to_quote(mut s, 0, 40, 1000)
+        assert selected_text(s.form).is_empty()
+        s.reader.collapsed = false
+        s.reader.brief = Brief { width: 656, height: 82 }
+        first.summary = "Send the corrected proof on Friday."
+        record_annotation(mut s.ai, move first)
+        load_brief(mut s)
+        assert s.reader.brief.width == 0 && s.reader.brief_anchor == BRIEF_HEADER + BRIEF_GAP + 82
+        // Model the measured replacement at the same width.
+        s.reader.brief = Brief { width: 656, height: 38 }
+        prepare_brief(mut s, 656)
+        assert s.scroll == 318 + BRIEF_HEADER + BRIEF_GAP + 38 - 82
+        s.insights[s.current].group = .Review
+        assert !has_highlights(s) && brief_space(s) == 0
+    }
+}
+
+test "highlights expand once, replay on disclosure and respect reduced motion without idle redraw" {
+    let s = App { page: .Reader, foreground: true }
+    s.insights.push(Insight { group: .Personal })
+    s.form = Form { fields: ["Body"] }
+    s.reader.summary = "Meeting set for Thursday."
+    let m = Motion { ready: true }
+    begin_motion(mut m, s, .None, 100, false)
+    assert m.brief_light == 0 && m.highlights.value.x == 0 && m.clock.next > 0
+    begin_motion(mut m, s, .None, 345, false)
+    assert m.brief_light > 0 && m.brief_light < 1000 && m.highlights.value.x == 1000
+    begin_motion(mut m, s, .None, 901, false)
+    assert m.brief_light == 1000 && m.clock.next == 0
+    s.reader.collapsed = true
+    begin_motion(mut m, s, .None, 1000, false)
+    begin_motion(mut m, s, .None, 1300, false)
+    assert m.highlights.value.x == 0 && m.clock.next == 0
+    s.reader.collapsed = false
+    begin_motion(mut m, s, .None, 1301, false)
+    assert m.brief_light == 0
+    s.prefs.reduce_motion = true
+    begin_motion(mut m, s, .None, 1302, false)
+    assert m.brief_light == 1000 && m.highlights.value.x == 1000 && m.clock.next == 0
+}
+
+test "English highlights reject translated newsletter and bot prose without losing the label" {
+    let m = example_message()
+    m.subject = "Now that AOC isn’t running, do you think they could win?"
+    m.body = "Catch up on the latest posts from the community. Is it still possible to get the work done?"
+    let data = model_input(m, true)
+    assert annotation_instructions(data).contains("in English")
+    let wrong = "Glassdoor Community comparte una recopilación de publicaciones populares sobre política, trabajo y vida personal."
+    for engine in [Engine.Automatic, Engine.Mcp, Engine.OpenAI, Engine.Gemini, Engine.Anthropic] {
+        let job = AnalysisRequest { id: m.id.clone(), engine, data: data.clone(), detail: true }
+        for text in [wrong.clone(), "Автоматическая проверка PR обнаружила проблему средней серьёзности: проверка идентификаторов принимает недопустимые аргументы.", "�unknown�", "Review the the the the"] {
+            let raw = "{\"category\":\"subscription\",\"summary\":${quote(text)}}"
+            let result = parse_annotation(job, model_fixture(engine, raw).data) ?? return assert_failed()
+            assert result.category == "subscription" && result.summary.is_empty()
+        }
+        let good = parse_annotation(job, model_fixture(engine, r#"{"category":"subscription","summary":"This community digest covers the election and work life."}"#).data) ?? return assert_failed()
+        assert note_fits(m, good)
+    }
+}
+
+test "wrong-language details repair once on open while valid multilingual summaries stay cached" {
+    let s = App { sample: false, bound: "alex@example.test" }
+    s.sync.verified = true
+    s.ai.settings.provider = "openai"
+    let m = example_message()
+    let item = Annotation { id: m.id.clone(), category: "personal", summary: "Las pruebas de la nueva versión están listas para su revisión.", author: "OpenAI", detail: true }
+    record_annotation(mut s.ai, item.clone())
+    assert !note_fits(m, item)
+    queue_analysis(mut s, m, false)
+    assert s.ai.queue.is_empty()
+    queue_analysis(mut s, m, true)
+    queue_analysis(mut s, m, true)
+    assert s.ai.queue.len() == 1
+    s.ai.queue.clear()
+    m.subject = "Pruebas"
+    m.body = "Las pruebas de julio ya están listas para la reunión del viernes."
+    assert annotation_instructions(model_input(m, true)).contains("in Spanish")
+    assert note_fits(m, item)
+    queue_analysis(mut s, m, true)
+    assert s.ai.queue.is_empty()
+    item.summary = ""
+    record_annotation(mut s.ai, item.clone())
+    queue_analysis(mut s, m, true)
+    assert s.ai.queue.is_empty()
+    assert matches_prose("The review is complete for François.", "Zoë reviewed the changes with Дмитрий.")
+    assert matches_prose("Ваш заказ готов, заберите его в магазине.", "Заказ уже готов.")
+    assert matches_prose("会議の日程を来週に変更しました", "会議は来週です。")
+}

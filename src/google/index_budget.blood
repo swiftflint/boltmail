@@ -1,0 +1,43 @@
+namespace boltmail
+
+// A background pass may handle a page of contacts and a slice of mail.
+// Both share the same deadline so neither can monopolize the window and
+// neither starves while the other still has a large backlog.
+@derive(Copy)
+priv struct IndexBudget {
+    wall: i64 = 0, cpu: i64 = -1, resume: i64 = 0, granted: bool = false
+}
+
+priv fn begin_index_turn(mut budget: IndexBudget) {
+    budget.resume = 0
+    budget.granted = false
+}
+
+// Use CPU consumed by the whole process since the preceding pass. At
+// 22 microseconds per millisecond, this leaves some of the 3% target for
+// painting and input. Network time counts towards the interval. Bound the
+// wait after unrelated foreground work or a coarse platform clock tick.
+priv fn grant_index_work(mut budget: IndexBudget, now: i64, cpu: i64) -> bool {
+    if budget.granted { return true }
+    if budget.cpu >= 0 && cpu > budget.cpu && now >= budget.wall {
+        let spent = std.num.min(cpu - budget.cpu, 11000i64)
+        let due = budget.wall + (spent + 21) / 22
+        if due > now { budget.resume = due; return false }
+    }
+    budget.wall = now
+    budget.cpu = cpu
+    budget.resume = 0
+    budget.granted = true
+    true
+}
+
+priv fn index_ready(mut budget: IndexBudget) -> bool needs { Platform } {
+    if budget.granted { return true }
+    if budget.resume > 0 { return false }
+    grant_index_work(mut budget, Platform.millis(), Platform.cpu_micros())
+}
+
+priv fn background_index_batch(job: Job, backfill: bool) -> bool {
+    job.background && job.task == .Batch && job.ids.len() > 1 &&
+        (job.id == "history" || offline_job(job) || backfill && seed_job(job))
+}

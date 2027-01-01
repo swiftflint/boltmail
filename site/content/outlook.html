@@ -1,0 +1,41 @@
+<div class="setup">
+  <h1>Connect <em>Outlook</em></h1>
+  <nav class="provider-nav" aria-label="Account guides">
+    <a href="/setup"><img width="16" height="16" src="/icons/google.svg" alt="">Google</a><a href="/outlook" aria-current="page"><img width="16" height="16" src="/icons/microsoft.svg" alt="">Microsoft</a><a href="/custom-mail"><img width="17" height="17" src="/icons/mailbox.svg" alt="">Other mailbox</a>
+  </nav>
+  <p class="lead">Use Microsoft sign-in for an Outlook.com address or a Microsoft 365 mailbox hosted in Exchange Online. Set up a desktop application once, then use its ID to connect your accounts.</p>
+  <ol class="steps">
+    <li>
+      <h2>Register a desktop app</h2>
+      <p>In <a href="https://entra.microsoft.com/" target="_blank" rel="noopener noreferrer">Microsoft Entra</a>, open <strong>App registrations</strong> and select <strong>New registration</strong>. Enter a name you recognize, such as Boltmail Desktop.</p>
+      <p>For personal and work mail, choose the option that supports accounts in any organizational directory and personal Microsoft accounts. Select <strong>Register</strong>.</p>
+      <p class="hint">If your organization restricts app registration or consent, ask your administrator for an approved desktop client ID.</p>
+    </li>
+    <li>
+      <h2>Set the return address</h2>
+      <p>Under <strong>Authentication</strong>, add the <strong>Mobile and desktop applications</strong> platform. Enter <code>http://localhost</code> as the custom redirect URI and save it. Boltmail chooses a free local port each time you sign in.</p>
+      <p class="hint">Use the desktop platform. Leave client secrets and certificates empty.</p>
+    </li>
+    <li>
+      <h2>Allow access for the signed-in user</h2>
+      <p>Under <strong>API permissions</strong>, choose <strong>Add a permission → Microsoft Graph → Delegated permissions</strong>. Add the following permissions and save.</p>
+      <pre><code>offline_access
+User.Read
+Mail.ReadWrite
+Mail.Send
+Calendars.ReadWrite
+Contacts.Read</code></pre>
+      <p>These permissions identify your account, keep it connected, sync and send mail, manage calendar events and read contacts.</p>
+    </li>
+    <li>
+      <h2>Connect Boltmail</h2>
+      <p>Copy <strong>Application (client) ID</strong> from Overview. Choose <strong>Microsoft</strong> in Boltmail, paste the ID and select <strong>Continue</strong>. Sign in on Microsoft’s page and review the requested access.</p>
+    </li>
+  </ol>
+  <section class="finish">
+    <h2>Add another mailbox</h2>
+    <p>Open your avatar beside the window controls and choose <strong>Add account</strong>. Keep Google, Outlook and custom accounts signed in with separate inboxes. Swipe left or right over the sidebar, click an account dot, or use <strong>⌘1–9</strong> on Mac and <strong>Ctrl+1–9</strong> on Windows or Linux.</p>
+    <p class="hint">For a redirect mismatch, check the desktop platform and the return address. See <a href="https://learn.microsoft.com/en-us/entra/identity-platform/reply-url" rel="noopener noreferrer" target="_blank">Microsoft’s redirect guidance</a>.</p>
+  </section>
+  <footer><a href="/">Back to Boltmail</a></footer>
+</div>

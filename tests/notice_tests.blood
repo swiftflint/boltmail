@@ -1,0 +1,99 @@
+namespace boltmail
+
+priv fn notice_state() -> App {
+    let s = invitation_state()
+    s.store.mail[0].invite = ""
+    s.store.mail[0].subject = "Appointment confirmed: Studio tour"
+    s.store.mail[0].body = "Good news!\nDate: Saturday, July 10, 2027\nTime: 9:30 AM – 11:00 AM\nTime zone: America/New_York\nLocation: Print workshop\nAppointment ID: JM-12345"
+    move s
+}
+
+test "confirmed direct appointments in plain text appear once and never trigger a Google write" {
+    provide { Platform } {
+        let s = notice_state()
+        s.prefs.copy_events = true
+        assert likely_invitation(s.store.mail[0])
+        scan_invitation(mut s, 0, [])
+        scan_invitation(mut s, 0, [])
+        assert s.store.invitations.len() == 1 && s.sync.background.is_empty()
+        let event = s.store.invitations[0]
+        let utc = local_stamp("2027-07-10", "13:30") ?? return assert_failed()
+        assert event.ticket && event.place == "Print workshop" && event.title == "Studio tour"
+        assert event.start == utc + Platform.offset(utc * 60) && event.end == event.start + 90
+        rebuild_calendar(mut s)
+        assert s.shown.len() == 1 && !s.shown[0].free && s.store.mail[0].flags.unread
+        s.store.events.push(Event { id: "another", calendar: "c", title: "Studio tour", start: event.start, end: event.end })
+        rebuild_calendar(mut s)
+        assert s.shown.len() == 1 && s.shown[0].id == "another"
+        assert email_event_index(s, s.shown[0]) == .Some(0)
+    }
+}
+
+test "a stable reference links later changes and cancellations while keeping other senders separate" {
+    provide { Platform } {
+        let s = notice_state()
+        scan_invitation(mut s, 0, [])
+        let original = s.store.mail[0].clone()
+        s.store.mail[0].subject = "Appointment rescheduled: Studio tour"
+        s.store.mail[0].when += 5
+        s.store.mail[0].id = "abd2"
+        s.store.mail[0].body = "When: 2027-07-11 12:15-13:45 UTC\nAppointment ID: JM-12345"
+        scan_invitation(mut s, 0, [])
+        assert s.store.invitations.len() == 1 && s.store.invitations[0].source == "abd2"
+        s.store.mail[0].subject = "Appointment cancelled: Studio tour"
+        s.store.mail[0].when += 5
+        s.store.mail[0].id = "abd3"
+        s.store.mail[0].body = "Appointment ID: JM-12345"
+        scan_invitation(mut s, 0, [])
+        s.store.mail[0] = move original
+        scan_invitation(mut s, 0, [])
+        assert s.store.invitations.len() == 1 && s.store.invitations[0].cancelled
+        s.store.mail[0].address = "another@example.test"
+        s.store.mail[0].id = "fe34"
+        scan_invitation(mut s, 0, [])
+        assert s.store.invitations.len() == 2 && !s.store.invitations[1].cancelled
+    }
+}
+
+test "ambiguous and quoted content never books a slot" {
+    provide { Platform } {
+        for value in ["When: 10/05/27 13:15-14:00 UTC", "When: 2027-01-31 16:00-17:00 IST",
+            "When: Friday, July 10, 2027 9am - 10am UTC", "When: 2027-07-10 at 9am\nWhen: 2027-07-11 at 9am",
+            "> When: 2027-07-10 12:00 to 13:00 UTC", "When: 2027-07-10 at 13:00-14:00 UTC or later",
+            "When: 2027-07-10 at 17:00-16:00 GMT", "When: 2027-07-10 10:00-11:00 UTC+24:00"] {
+            let s = notice_state()
+            s.store.mail[0].body = value.clone()
+            scan_invitation(mut s, 0, [])
+            assert s.store.invitations.is_empty() && s.store.mail[0].suggested == 0
+        }
+        for i in 0..6 {
+            let s = notice_state()
+            if i == 0 { s.store.mail[0].subject = "Fwd: Appointment confirmed" }
+            if i == 1 { s.store.mail[0].bulk = true }
+            if i == 2 { s.store.mail[0].verified = false }
+            if i == 3 { s.store.mail[0].flags.spam = true }
+            if i == 4 { s.store.mail[0].recipient = "guest@example.test" }
+            if i == 5 { s.store.mail[0].misleading_link = true }
+            scan_invitation(mut s, 0, [])
+            assert s.store.invitations.is_empty() && s.sync.background.is_empty()
+        }
+    }
+}
+
+test "local and tentative times open an editable suggestion with no side effects" {
+    provide { Platform } {
+        let s = notice_state()
+        s.store.mail[0].body = "When: 10 July 2027 at 2:30 pm to 3:15 pm\nWhere: Studio 6"
+        scan_invitation(mut s, 0, [])
+        assert s.store.invitations.is_empty() && has_suggestion(s, s.store.mail[0])
+        s.page = .Reader
+        calendar_action(mut s, .FromMail, Input {})
+        assert s.page == .Edit && s.form.fields[2] == "14:30" && s.form.fields[4] == "15:15"
+        assert s.form.fields[0] == "Studio tour" && s.form.fields[5] == "Studio 6"
+        assert s.store.events.is_empty() && s.sync.pending.is_empty()
+        let other = notice_state()
+        other.store.mail[0].subject = "Could we meet"
+        scan_invitation(mut other, 0, [])
+        assert other.store.invitations.is_empty() && has_suggestion(other, other.store.mail[0])
+    }
+}

@@ -1,0 +1,66 @@
+namespace ruido
+
+/// Frame count of one real-time mixing and convolution block.
+pub const BLOCK: u64 = 256
+
+@overflow(wrap)
+priv fn right_seed(seed: u32) -> u32 { seed + 7919 }
+
+priv fn impulse_channel(r: Reverb, rate: f64, mut seed: u32) -> Vec<f32> {
+    let count = ((r.decay + r.predelay) * rate).ceil().clamp(1.0, audio.CONVOLVER_MAX_IR_SAMPLES.to_f64()).to_u64()
+    let start = (r.predelay * rate).clamp(0.0, count.to_f64()).to_u64()
+    let data: Vec<f32> = Vec.filled(count, 0.0)
+    let low = 0.0
+    let decay = r.decay.max(0.05)
+    let darken = 1.0 + r.damping * 12.0
+    for i in start..count {
+        let t = (i - start).to_f64() / rate
+        low += (-darken * t / decay).exp() * (random(mut seed) * 2.0 - 1.0 - low)
+        data[i] = (low * fall(t, decay)).to_f32()
+    }
+    for tap in 0..10 {
+        let i = start + (random(mut seed) * 0.045 * rate).to_u64()
+        if i < count {
+            data[i] += ((random(mut seed) * 2.0 - 1.0) * 0.6 * (1.0 - tap.to_f64() / 10.0)).to_f32()
+        }
+    }
+    let energy: f64 = 0.0
+    for sample in data { energy += sample.to_f64() * sample.to_f64() }
+    if energy > 0.0 {
+        let scale = 1.0 / energy.sqrt()
+        for sample in mut data { sample = (sample.to_f64() * scale).to_f32() }
+    }
+    move data
+}
+
+priv struct Convolution {
+    convolver: audio.StereoConvolver
+    left: Vec<f32> = Vec.filled(BLOCK, 0.0), right: Vec<f32> = Vec.filled(BLOCK, 0.0)
+    out_l: Vec<f32> = Vec.filled(BLOCK, 0.0), out_r: Vec<f32> = Vec.filled(BLOCK, 0.0)
+}
+
+priv fn convolution(r: Reverb, rate: f64) -> Convolution {
+    let a = r.seed
+    let b = right_seed(a)
+    let left = impulse_channel(r, rate, mut a)
+    let right = impulse_channel(r, rate, mut b)
+    let width = unit(r.width).to_f32()
+    for i in 0..left.len() {
+        let mid = (left[i] + right[i]) * 0.5
+        left[i] = mid + (left[i] - mid) * width
+        right[i] = mid + (right[i] - mid) * width
+    }
+    Convolution { convolver: audio.StereoConvolver.from_stereo(left, right, BLOCK) }
+}
+
+priv fn convolve(mut bus: Convolution, input: [Stereo], mut out: Vec<Stereo>) {
+    for i in 0..BLOCK {
+        bus.left[i] = input[i].left.to_f32()
+        bus.right[i] = input[i].right.to_f32()
+    }
+    bus.convolver.process_stereo(bus.left, bus.right, mut bus.out_l, mut bus.out_r)
+    for i in 0..BLOCK {
+        out[i].left += bus.out_l[i].to_f64()
+        out[i].right += bus.out_r[i].to_f64()
+    }
+}

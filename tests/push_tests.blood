@@ -1,0 +1,95 @@
+namespace boltmail
+
+priv fn example_push() -> PushConfig {
+    push_config("projects/mail-demo/topics/gmail-notices", "projects/mail-demo/subscriptions/inbox_1")
+}
+
+priv fn push_inbox() -> App {
+    let s = synced_inbox()
+    s.sync.push.config = example_push()
+    s.sync.push.granted = true
+    s
+}
+
+priv fn example_notification(ack: str, account: str, cursor: str) -> str {
+    let msg = "{\"emailAddress\":${quote(account)},\"historyId\":$cursor}"
+    let data = std.enc.base64_str(msg, .UrlNoPad)
+    "{\"ackId\":${quote(ack)},\"message\":{\"data\":${quote(data)}}}"
+}
+
+test "Pub/Sub requires an explicit, matched project pair and a separate OAuth grant" {
+    let config = example_push()
+    assert !config.invalid && !config.topic.is_empty()
+    assert !push_config("", "").invalid
+    for name in ["", "projects/no/subscriptions/mail", "projects/mail-demo/topics/mail",
+        "projects/mail-demo/subscriptions/mail:pull", "projects/mail-demo/subscriptions/../x",
+        "projects/mail-demo/subscriptions/goog-private", "projects/mail-demo/subscriptions/x%2Fx"] {
+        let c = push_config(config.topic, name)
+        assert c.invalid && c.topic.is_empty() && c.subscription.is_empty()
+    }
+    let login = Login { state: "local", verifier: "verifier", challenge: "challenge", redirect: "http://127.0.0.1:8080/" }
+    let client = Client { id: "desktop" }
+    assert !authorize_url(client, login).contains("pubsub")
+    login.live = true
+    assert authorize_url(client, login).contains(encode(PUBSUB_SCOPE))
+    let s = push_inbox()
+    assert accept_token(mut s, std.json.Cursor.new(r#"{"access_token":"fake","scope":"basic"}"#), .Some(SCOPES))
+    assert !push_ready(s) && !s.sync.push.granted
+}
+
+test "watch renews daily and notification hints never skip Gmail history" {
+    provide { Network } {
+        let s = push_inbox()
+        assert push_deadline(s, 1008) <= s.seconds
+        assert !push_step(mut s)
+        assert !push_step(mut s)
+        assert s.sync.background.len() == 1
+        let job = s.sync.background.remove(0)?
+        assert job.task == .Watch && job.request.url == "$GMAIL/watch"
+        assert job.request.method == "POST" && job.request.body == r#"{"topicName":"projects/mail-demo/topics/gmail-notices"}"#
+        watched(mut s, std.json.Cursor.new(r#"{"expiration":"604800000","historyId":"105"}"#))
+        assert s.sync.push.renew == 87400 && s.sync.push.changed && s.store.history == "102"
+        s.sync.push.poll += 5
+        assert !push_step(mut s)
+        let change = s.sync.background.remove(0)?
+        assert change.task == .History && change.request.url.ends_with("startHistoryId=102")
+        assert !s.sync.push.changed && s.store.history == "102"
+        watched(mut s, std.json.Cursor.new(r#"{"historyId":"0"}"#))
+        assert s.sync.push.failures == 1 && s.sync.push.expires == 0 && !live_inbox(s)
+        assert s.sync.next_sync <= 1008 && !s.sync.paused
+    }
+}
+
+test "a subscription may only acknowledge valid notices for the signed-in mailbox" {
+    let s = push_inbox()
+    let a = example_notification("right", "Me@EXAMPLE.com", "104")
+    let b = example_notification("wrong", "somebody@EXAMPLE.com", "106")
+    let c = example_notification("old", "me@example.com", "98")
+    let d = example_notification("bad", "me@example.com", "true")
+    let broken = r#"{"ackId":"broken","message":{"data":"***"}}"#
+    let batch = "{\"receivedMessages\":[$a,$a,$b,$c,$d,$broken]}"
+    let ids = push_notices(mut s, std.json.Cursor.new(batch))
+    assert ids.len() == 2 && ids[0] == "right" && ids[1] == "old"
+    assert s.sync.push.changed && s.store.history == "102" && s.sync.background.is_empty()
+    s.sync.push.changed = false
+    notice_cursor(mut s, "102")
+    notice_cursor(mut s, "99")
+    notice_cursor(mut s, "10x")
+    assert !s.sync.push.changed
+    notice_cursor(mut s, "18446744073709551615")
+    assert s.sync.push.changed
+}
+
+test "a denial does not revoke Gmail and empty pulls cannot start a busy loop" {
+    provide { Network } {
+        let s = push_inbox()
+        s.sync.push.expires = 9999
+        s.sync.push.renew = 9000
+        s.sync.push.started = 1000
+        push_result(mut s, .Pull, 200, "{}")
+        assert live_inbox(s) && history_delay(s) == 30 && push_deadline(s, 1300) == 1002
+        push_result(mut s, .Pull, 403, "")
+        assert !live_inbox(s) && history_delay(s) == 8 && s.sync.push.poll == 1900
+        assert s.sync.verified && !s.sync.paused && s.sync.token == "synthetic"
+    }
+}

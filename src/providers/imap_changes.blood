@@ -1,0 +1,214 @@
+namespace boltmail
+
+priv struct ServerChange { add: Vec<str>, remove: Vec<str>, folder: str, custom: str }
+@derive(std.Json)
+priv struct MovedId { from: str, to: str }
+@derive(std.Json)
+priv struct ChangeReceipt {
+    @std.Json(omit_empty) id: str = "",
+    confirmed: Vec<str> = [],
+    @std.Json(omit_empty) unverified: Vec<str> = [],
+    @std.Json(omit_empty) moved: Vec<MovedId> = []
+}
+
+priv fn change_ids(r: ProviderCall) -> Vec<str> fails { WireError } {
+    let ids = sub(std.json.Cursor.new(r.body),"ids").decode<Vec<str>>() ?? fail WireError { code: 400 }
+    if ids.is_empty() || ids.len() > 1000 { fail WireError { code: 400 } }
+    for id in ids { if !valid_id(id) { fail WireError { code: 400 } } }
+    move ids
+}
+
+priv fn server_change(path: str, body: str, prefix: str) -> ServerChange fails { WireError } {
+    let c = std.json.Cursor.new(body)
+    let add = sub(c,"addLabelIds").decode<Vec<str>>() ?? []
+    let remove = sub(c,"removeLabelIds").decode<Vec<str>>() ?? []
+    let custom = ""
+    for label in add {
+        if label.starts_with(prefix) { custom = wire_decode(label[1..])?; break }
+    }
+    let folder = if path.ends_with("/trash") || add.contains("TRASH") { "TRASH" }
+        else if path.ends_with("/untrash") || add.contains("INBOX") { "INBOX" }
+        else if add.contains("SPAM") { "SPAM" } else if remove.contains("INBOX") { "ARCHIVE" } else { "" }
+    ServerChange { add, remove, folder, custom }
+}
+
+priv fn delete_uid(mut s: WireSocket, id: str, role: str, folders: Vec<ServerFolder>) needs { WireIO } fails { WireError } {
+    let (folder,uid) = server_identity(id)?
+    let known = for f in folders { if f.name == folder.name && f.role == role { break true } } else { false }
+    if !known || folder.role != role { fail WireError { code: 409 } }
+    let caps = imap_command(mut s,"CAPABILITY")?
+    if !capability(caps,"UIDPLUS") && !capability(caps,"IMAP4rev2") { fail WireError { code: 501 } }
+    let _ = select_folder(mut s,folder,true)?
+    let flags = imap_command(mut s,"UID FETCH $uid (FLAGS)")?
+    let deleted = for f in flags {
+        if wire_number(f.line,"UID ") == .Some(uid) { break has_flag(f.line,"\\Deleted") }
+    } else { fail WireError { code: 404 } }
+    if !deleted { let _ = imap_command(mut s,"UID STORE $uid +FLAGS.SILENT (\\Deleted)")? }
+    let _ = imap_command(mut s,"UID EXPUNGE $uid") catch { WireError { code } => {
+        if !deleted { let _ = try imap_command(mut s,"UID STORE $uid -FLAGS.SILENT (\\Deleted)") }
+        fail WireError { code }
+    } }
+}
+
+priv fn imap_delete(mut s: WireSocket,r: ProviderCall) -> str needs { WireIO } fails { WireError } {
+    let (role,id) = cleanup_resource(r.path,parameter(r.url,"folder"))?
+    let folders = server_folders(mut s)?
+    delete_uid(mut s,id,role,folders)?
+    "null"
+}
+
+priv fn uid_ranges(text: str) -> Option<Vec<u64>> {
+    let values: Vec<u64> = []
+    for part in text.split(",") {
+        let pair = part.split(":")
+        if pair.len() > 2 || pair.is_empty() { return .None }
+        let lo = checked_uid(pair[0]) ?? return .None
+        let hi = checked_uid(pair[pair.len()-1]) ?? return .None
+        let width = std.num.max(lo,hi) - std.num.min(lo,hi)
+        if width > 1024 || values.len() + width + 1 > 2048 { return .None }
+        for i in 0..=width { values.push(if hi >= lo { lo+i } else { lo-i }) }
+    }
+    .Some(move values)
+}
+
+priv struct CopyMap { epoch: u64, source: Vec<u64>, target: Vec<u64> }
+
+priv fn copy_uids(frames: Vec<ServerFrame>) -> Option<CopyMap> {
+    for f in frames {
+        if !f.line.starts_with("A OK ") && !f.line.starts_with("* OK ") { continue }
+        let rest = f.line.split_once("[COPYUID ") ?? continue
+        let pair = rest.after.split_once("]") ?? continue
+        let p = pair.before.split_whitespace()
+        if p.len() != 3 { continue }
+        let epoch = checked_uid(p[0]) ?? return .None
+        let source = uid_ranges(p[1])?
+        let target = uid_ranges(p[2])?
+        if !source.is_empty() && source.len() == target.len() { return .Some(CopyMap { epoch, source, target }) }
+    }
+    .None
+}
+
+priv fn imap_move(mut s: WireSocket, group: ServerGroup, dest: ServerFolder, caps: Vec<ServerFrame>) -> Option<CopyMap>
+    needs { WireIO } fails { WireError } {
+    let name = server_quote(dest.name)?
+    let set = uid_set(group.uids)
+    if capability(caps,"MOVE") || capability(caps,"IMAP4rev2") {
+        return copy_uids(imap_command(mut s,"UID MOVE $set $name")?)
+    }
+    let copy = copy_uids(imap_command(mut s,"UID COPY $set $name")?)
+    let plus = capability(caps,"UIDPLUS")
+    let _ = imap_command(mut s,"UID STORE $set +FLAGS.SILENT (\\Deleted)") catch { WireError { code } => {
+        // Only undo copies explicitly mapped from this reviewed set, and
+        // only if the destination UIDVALIDITY still matches the receipt.
+        let rollback_map: Option<CopyMap> = if plus && copy is .Some(map) && !map.source.is_empty() && map.source.len() == map.target.len() {
+            let ok = true
+            for u in map.source { if !group.uids.contains(u) { ok = false; break } }
+            if ok { .Some(move map) } else { .None }
+        } else { .None }
+        if rollback_map is .Some(map) {
+            let folder = dest.clone()
+            folder.epoch = map.epoch
+            let dst = uid_set(map.target)
+            if (try select_folder(mut s,folder,true)).is_ok() &&
+                (try imap_command(mut s,"UID STORE $dst +FLAGS.SILENT (\\Deleted)")).is_ok() {
+                let _ = try imap_command(mut s,"UID EXPUNGE $dst")
+            }
+        }
+        fail WireError { code }
+    } }
+    if plus { let _ = try imap_command(mut s,"UID EXPUNGE $set") }
+    move copy
+}
+
+priv fn verified_flags(mut s: WireSocket, uids: Vec<u64>, flag: str, on: bool) -> Set<u64> needs { WireIO } fails { WireError } {
+    let sign = if on { "+" } else { "-" }
+    let set = uid_set(uids)
+    let frames = imap_command(mut s,"UID STORE $set ${sign}FLAGS ($flag)")?
+    let seen: Set<u64> = []
+    for f in frames {
+        if f.line.contains("FLAGS (") && has_flag(f.line,flag) == on {
+            if wire_number(f.line,"UID ") is .Some(n) { seen.insert(n) }
+        }
+    }
+    let missing: Vec<u64> = []
+    for uid in uids { if !seen.contains(uid) { missing.push(uid) } }
+    if !missing.is_empty() {
+        let check = imap_command(mut s,"UID FETCH ${uid_set(missing)} (FLAGS)")?
+        for f in check {
+            if f.line.contains("FLAGS (") && has_flag(f.line,flag) == on {
+                if wire_number(f.line,"UID ") is .Some(n) { seen.insert(n) }
+            }
+        }
+    }
+    move seen
+}
+
+priv fn change_groups(mut s: WireSocket, change: ServerChange, ids: Vec<str>, mut receipt: ChangeReceipt)
+    needs { WireIO } fails { WireError } {
+    let items: Vec<WireItem> = []
+    for id in ids { items.push(WireItem { id: id.clone() }) }
+    let groups = server_groups(items,true)?
+    let dest: Option<ServerFolder> = .None
+    let caps: Vec<ServerFrame> = []
+    if !change.custom.is_empty() || !change.folder.is_empty() {
+        for f in server_folders(mut s)? {
+            if (if change.custom.is_empty() { f.role == change.folder } else { f.name == change.custom }) {
+                dest = .Some(f.clone())
+                break
+            }
+        }
+        if dest.is_none() { fail WireError { code: 409 } }
+        caps = imap_command(mut s,"CAPABILITY")?
+    }
+    for group in groups {
+        let _ = select_folder(mut s,group.folder,true)?
+        let valid = group.uids.clone()
+        let changed = false
+        for (role,flag) in [("UNREAD","\\Seen"),("STARRED","\\Flagged"),("IMPORTANT","$$Important")] {
+            let add = change.add.contains(role)
+            if !add && !change.remove.contains(role) { continue }
+            let seen = verified_flags(mut s,group.uids,flag,add != (role == "UNREAD"))?
+            valid.retain { v => seen.contains(v) }
+            changed = true
+        }
+        if dest is .Some(target) {
+            let folder = target.clone()
+            if folder.name != group.folder.name {
+                let map = imap_move(mut s,group,folder,caps)?
+                if map is .Some(mapping) {
+                    folder.epoch = mapping.epoch
+                    for i in 0..mapping.source.len() {
+                        for n in 0..group.uids.len() {
+                            if mapping.source[i] != group.uids[n] { continue }
+                            let original = ids[group.positions[n]]
+                            let id = server_id(folder,mapping.target[i])
+                            if ids.len() == 1 { receipt.id = id.clone() }
+                            receipt.moved.push(MovedId { from: original.clone(), to: move id })
+                            if valid.contains(group.uids[n]) { receipt.confirmed.push(original.clone()) }
+                        }
+                    }
+                } else {
+                    for pos in group.positions { receipt.unverified.push(ids[pos].clone()) }
+                }
+                continue
+            }
+            let rows = imap_command(mut s,"UID FETCH ${uid_set(group.uids)} (UID)")?
+            let seen: Set<u64> = []
+            for row in rows { if wire_number(row.line,"UID ") is .Some(n) { seen.insert(n) } }
+            valid.retain { v => seen.contains(v) }
+        } else if !changed { fail WireError { code: 400 } }
+        for n in 0..group.uids.len() {
+            if valid.contains(group.uids[n]) { receipt.confirmed.push(ids[group.positions[n]].clone()) }
+        }
+    }
+}
+
+priv fn imap_change(mut s: WireSocket,r: ProviderCall,ids: Vec<str>) -> str needs { WireIO } fails { WireError } {
+    let change = server_change(r.path,r.body,"f")?
+    let receipt = ChangeReceipt {}
+    change_groups(mut s,change,ids,mut receipt) catch { WireError { code } => {
+        if !receipt.confirmed.is_empty() || !receipt.moved.is_empty() { let _ = WireIO.write(r.job,std.json.encode(receipt)) }
+        fail WireError { code }
+    } }
+    std.json.encode(receipt)
+}

@@ -1,0 +1,199 @@
+namespace boltmail
+
+@derive(Copy, Eq)
+priv enum SettingsTab { General, Privacy, Senders, Snippets, Agents, Intelligence, Notifications, Shortcuts }
+
+priv const SETTINGS_TABS: [SettingsTab; 8] = [.General, .Privacy, .Senders, .Snippets, .Agents, .Intelligence, .Notifications, .Shortcuts]
+priv const APPEARANCES: [str; 3] = ["system", "light", "dark"]
+
+priv fn section_title(tab: SettingsTab) -> str {
+    match tab { .General => "General", .Privacy => "Privacy", .Senders => "Senders", .Snippets => "Snippets", .Agents => "Agents", .Intelligence => "Intelligence", .Notifications => "Notifications", .Shortcuts => "Shortcuts" }
+}
+
+priv fn leave_settings(mut s: App) {
+    let last = s.settings_origin
+    if last == .Compose && !s.tabs.is_empty() {
+        let i = std.num.min(s.tab, s.tabs.len() - 1)
+        resume_compose(mut s, i)
+    } else if s.calendar_tab && (last == .Calendar || !s.mail_tab) { show_page(mut s, .Calendar) }
+    else if !s.mail_tab && !s.tabs.is_empty() { resume_compose(mut s, 0) }
+    else if last == .Reader && s.mail_tab && s.current < s.store.mail.len() {
+        show_page(mut s, .Reader)
+        s.form = message_form(s.store.mail[s.current])
+        reset_reader(mut s, s.current)
+        if !s.store.mail[s.current].loaded { let i = s.current; load_full(mut s, i, .None) }
+    } else if s.mail_tab && (last is .Deliveries | .Lists | .Review) { show_page(mut s, last) }
+    else { show_page(mut s, .Mail) }
+}
+
+priv fn settings_action(mut s: App, action: Action) needs { Platform } {
+    match action {
+        .Settings | .Help => {
+            if !(s.page is .Settings | .Help) { s.settings_origin = s.page }
+            s.settings_tab = if action == .Help { .Shortcuts } else { .General }
+            show_page(mut s, .Settings)
+            if s.settings_tab == .Shortcuts { open_shortcuts(mut s) }
+            return
+        },
+        .Preference(tab) => {
+            s.settings_tab = tab
+            s.scroll = 0
+            if tab == .Shortcuts { open_shortcuts(mut s) }
+            return
+        },
+        .Appearance(i) => {
+            if i >= APPEARANCES.len() { return }
+            s.prefs.appearance = APPEARANCES[i].clone()
+        },
+        .Design(i) => {
+            if i >= DESIGN_NAMES.len() || s.prefs.design == i { return }
+            s.prefs.design = i
+        },
+        .Accent(i) => {
+            if i >= ACCENT_NAMES.len() || s.prefs.accent == i { return }
+            s.prefs.accent = i
+        },
+        .Transparency => s.prefs.opaque = !s.prefs.opaque,
+        .InteractionSounds => {
+            s.interaction_sounds = !s.interaction_sounds
+            s.sound_event = 0
+            if !s.demo_only && !save_slot(INTERACTION_SOUNDS, if s.interaction_sounds { "on" } else { "" }) {
+                notice(mut s, "Sounds changed for this session only")
+            }
+            return
+        },
+        .ReduceMotion => s.prefs.reduce_motion = !s.prefs.reduce_motion,
+        .Cache => {
+            s.prefs.keep_cache = !s.prefs.keep_cache
+            if !s.sample && !s.sync.session_only {
+                if !s.prefs.keep_cache {
+                    clear_annotations(mut s.ai)
+                    s.receipts.book = ReceiptBook {}
+                    s.receipts.checked.clear()
+                    s.receipts.ticket = ""
+                    s.receipts.next = 0
+                    s.receipts.changed = true
+                    let reports = save_receipts(mut s)
+                    let pages = clear_brief_pages()
+                    reset_archive(mut s, 0)
+                    let calendars = clear_calendar_pages()
+                    let notes = save_annotations(mut s) && pages
+                    let photos = clear_photo_files(mut s)
+                    let cleared = clear_library(mut s)
+                    if !save_slot(CACHE, "") || !reports || !notes || !photos || !cleared || !calendars { notice(mut s, "Couldn’t remove the old cache") }
+                } else {
+                    // Let visible photos and the idle scan repopulate the cache.
+                    reset_archive(mut s, s.seconds + 1)
+                    s.library.photo_scan = PhotoScan {}
+                    s.photos.lookup.clear()
+                    s.photos.book.entries.clear()
+                    s.photos.checked.clear()
+                    s.photos.changed = true
+                    let _ = Platform.portrait_put(-1, "")
+                }
+            }
+        },
+        .EventAlerts => {
+            s.prefs.event_alerts = !s.prefs.event_alerts
+            if !s.prefs.event_alerts { s.prefs.desktop_alerts = false }
+            s.alerts.refresh = true
+        },
+        .AutoEvents => {
+            s.prefs.auto_events = !s.prefs.auto_events
+            if s.prefs.auto_events { scan_calendar_mail(mut s) }
+            else {
+                s.prefs.copy_events = false
+                s.sync.invite_due = 0
+                s.sync.background.retain { j => !invitation_scan(j) }
+                s.sync.pending.retain { j => !invitation_scan(j) }
+                s.store.invitations.clear()
+                for mail in mut s.store.mail { mail.suggested = 0; mail.suggested_end = 0 }
+            }
+            refresh_calendar_view(mut s)
+        },
+        .CopyEvents => {
+            if !s.prefs.auto_events { return }
+            if !s.prefs.copy_events { s.popup = .AllowEvents; return }
+            s.prefs.copy_events = false
+        },
+        .AllowEvents => {
+            if s.popup != .AllowEvents || !s.prefs.auto_events { return }
+            dismiss(mut s)
+            s.prefs.copy_events = true
+            for i in 0..s.store.invitations.len() {
+                let item = s.store.invitations[i]
+                if item.remote.is_empty() && can_copy_event(s, i, false) { queue_probe(mut s, i, false) }
+            }
+        },
+        .AutoOrders => {
+            s.prefs.auto_orders = !s.prefs.auto_orders
+            if s.prefs.auto_orders { repair_deliveries(mut s); supplemental_mail(mut s, true) }
+            else {
+                s.sync.background.retain { j => !receipt_scan(j) }
+                s.sync.pending.retain { j => !receipt_scan(j) }
+            }
+        },
+        .StopTracking => {
+            for o in mut s.store.orders { o.live = false }
+            s.sync.next_carrier = 0
+            s.sync.pending.retain { j => j.task != .Carrier }
+            s.sync.background.retain { j => j.task != .Carrier }
+            notice(mut s, "Carrier checks disabled")
+        },
+        .CleanText => {
+            for m in mut s.store.mail { if m.loaded && !m.flags.scheduled { strip_body(mut m) } }
+            s.form = Form {}
+            rebuild_mail(mut s)
+            notice(mut s, "Cleared opened mail from memory")
+            return
+        },
+        .SpamRouting => {
+            if !s.prefs.auto_spam { s.popup = .AllowSpam; return }
+            s.prefs.auto_spam = false
+            s.sync.pending.retain { j => !j.automatic_spam }
+            s.sync.background.retain { j => !j.automatic_spam }
+        },
+        .AllowSpam => {
+            if s.popup != .AllowSpam { return }
+            dismiss(mut s)
+            s.prefs.auto_spam = true
+        },
+        .RemoteImages => s.prefs.remote_images = !s.prefs.remote_images,
+        .JunkFilter => { s.prefs.separate_spam = !s.prefs.separate_spam; rebuild_mail(mut s) },
+        .ResetLearning => { s.popup = .ResetLearning; return },
+        .ConfirmReset => {
+            s.prefs.lessons.clear()
+            reset_categories(mut s)
+            rebuild_mail(mut s)
+            dismiss(mut s)
+            notice(mut s, "Junk feedback cleared")
+        },
+        .ResetRule(i) => {
+            if i >= s.prefs.rules.len() { return }
+            let _ = s.prefs.rules.remove(i) ?? return
+            reset_categories(mut s)
+            rebuild_mail(mut s)
+            s.scroll = std.num.max(0, s.scroll - 53)
+        },
+        .SplitInbox => {
+            s.prefs.split_inbox = !s.prefs.split_inbox
+            s.list_scroll = 0
+        },
+        .EditSignature => {
+            s.form = Form { fields: [s.prefs.signature.clone()], multiline: 0, paragraph_weight: mail_weight(400) }
+            focus_field(mut s.form, 0, false)
+            s.popup = .Signature
+            return
+        },
+        .SaveSignature => {
+            if s.form.fields.is_empty() || s.popup != .Signature { return }
+            if s.form.fields[0].len() > 4096 { s.error = "Use up to 4 KB of plain text."; return }
+            s.prefs.signature = s.form.fields[0].trim()
+            s.form = Form {}
+            dismiss(mut s)
+        },
+        .ClearHistory => { s.agents.history.clear(); s.scroll = 0; return },
+        _ => return
+    }
+    note_change(mut s)
+}

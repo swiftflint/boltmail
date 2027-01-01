@@ -1,0 +1,146 @@
+namespace boltmail
+
+// These are message purposes, not trusted identities. Authentication checks
+// run first. A display name, Gmail category or one List-Unsubscribe header
+// alone is never sufficient to identify a newsletter.
+@derive(Copy, Eq)
+priv enum Purpose { Letter, ReviewStarted, ReviewReady, ReviewClear, Activity, Automated, Connection, List, Payment, Alert }
+
+priv fn service_domain(domain: str, host: str) -> bool {
+    domain == host || (domain.len() > host.len() && domain.ends_with(host) &&
+        domain.byte(domain.len() - host.len() - 1) == 46)
+}
+
+priv fn automated_review(m: Mail) -> bool {
+    let name = m.sender.ascii_lower_str()
+    let domain = sender_domain(m.address)
+    return name.contains("coderabbit") || name.ends_with("[bot]") || service_domain(domain, "coderabbit.ai") ||
+        (service_domain(domain, "github.com") || service_domain(domain, "gitlab.com")) &&
+            (text_match(m.snippet, "coderabbitai[bot]") || text_match(m.snippet, "[bot] commented") ||
+             text_match(m.snippet, "[bot] reviewed"))
+}
+
+// A bot posting findings and a person asking the recipient for a review
+// can have the same subject. Keep their summaries, but only the latter
+// puts a message in the reply queue.
+priv fn review_request(m: Mail, text: str) -> bool {
+    if automated_review(m) { return false }
+    let body = if m.loaded { bounded(m.body, 1024).ascii_lower_str() } else { "" }
+    let end = body.find("\n>") ?? body.len()
+    let lead = "$text ${body[0..end]}"
+    lead.contains("requested your review") || lead.contains("review requested") ||
+        lead.contains("requested changes") || lead.contains("changes requested") ||
+        lead.contains("please review") || lead.contains("could you ") || lead.contains("can you ") ||
+        lead.contains("please reply") || lead.contains("please respond")
+}
+
+priv fn review_purpose(text: str, bot: bool) -> Purpose {
+    if text.contains("no actionable") || text.contains("no issues found") || text.contains("no comments") ||
+        text.contains("approved this pull request") || text.starts_with("0 actionable comments") || text.contains(" 0 actionable comments") { return .ReviewClear }
+    if text.contains("requested changes") || text.contains("changes requested") || text.contains("review requested") ||
+        text.contains("requested your review") || text.contains("actionable comments") || text.contains("inline comments") ||
+        text.contains("review comments") || text.contains("left a suggestion") || text.contains("please review") {
+        return .ReviewReady
+    }
+    if text.contains("currently processing") || text.contains("review in progress") || text.contains("review is in progress") ||
+        text.contains("review started") || text.contains("reviewing your") || text.contains("review queued") ||
+        text.contains("about to review") || text.contains("review will start") || text.contains("reviewing new changes") {
+        return .ReviewStarted
+    }
+    if text.contains("commented on this pull request") || text.contains("left a comment") ||
+        bot && (text.contains("reviewed") || text.contains("commented") || text.contains("review is ready")) {
+        return .ReviewReady
+    }
+    .Activity
+}
+
+priv fn purpose(m: Mail, text: str) -> Purpose {
+    let a = m.address.ascii_lower_str()
+    let (user, domain) = if (try a.rsplit_once("@")) is .Ok(pair) { (pair.before.clone(), pair.after.clone()) } else { ("", "") }
+    let repo = service_domain(domain, "github.com") || service_domain(domain, "gitlab.com") || service_domain(domain, "bitbucket.org")
+    let rabbit = automated_review(m)
+    let activity = user == "notifications" || user == "notification" || user == "notify" || user == "invitations" ||
+        user.starts_with("reply+") || user == "messages" || user == "alerts"
+    if (repo && (activity || rabbit || text.contains("pull request") || text.contains("merge request"))) ||
+        rabbit {
+        // The Gmail preview can stop just before the actual review. Read
+        // only the beginning of the most recent body, never quoted history.
+        let copy = text.clone()
+        if m.loaded && !m.body.is_empty() {
+            copy.push(" ")
+            let excerpt = bounded(m.body, 1800)
+            let end = excerpt.find("\n>") ?? excerpt.len()
+            copy.push(excerpt[0..end].clone().ascii_lower_str())
+        }
+        return review_purpose(copy, rabbit)
+    }
+    if service_domain(domain, "linkedin.com") {
+        if user == "invitations" || text.contains("i want to connect") || text.contains("invited you to connect") ||
+            text.contains("join my network") { return .Connection }
+        if activity || user == "jobs" || user == "messaging" || text.contains("sent you a message") { return .Activity }
+    }
+    if text.contains("payment received") || text.contains("payment successful") || text.contains("your receipt") ||
+        text.contains("your invoice") || text.contains("invoice #") || text.contains("payment confirmation") ||
+        text.contains("order confirmed") || text.contains("order confirmation") { return .Payment }
+    if text.contains("security alert") || text.contains("new sign-in") || text.contains("new login") ||
+        text.contains("password reset") || text.contains("password was changed") || text.contains("payment failed") ||
+        text.contains("payment declined") { return .Alert }
+    if text.contains("bounce notification") || text.contains("delivery status notification") ||
+        text.contains("report is ready") && m.list_id.is_empty() || user == "mailer-daemon" || user == "postmaster" || text.contains("commented on your") ||
+        text.contains("invited you to join") || text.contains("mentioned you in") || text.contains("assigned you") ||
+        text.contains("shared a document with you") { return .Activity }
+    let digest = user.starts_with("news") || user == "digest" || user == "offers" || user == "marketing" ||
+        text.contains("newsletter") || text.contains("weekly digest") || text.contains("weekly roundup") ||
+        text.contains("view in browser") || text.contains("view this email in your browser") ||
+        text.contains("manage your subscription") || text.contains("you subscribed")
+    if !m.list_id.is_empty() || (m.bulk && digest) || m.one_click ||
+        (!m.unsubscribe.is_empty() && (digest || user.starts_with("updates") || user == "promotions")) {
+        return .List
+    }
+    // A generic mailbox name is only a hint. It says nothing about
+    // whether this is an important update, solicitation or a real request.
+    if activity || user.contains("noreply") || user.contains("no-reply") || user.contains("do-not-reply") ||
+        user == "updates" || user.ends_with("-notification") || user.starts_with("notifications+") { return .Automated }
+    .Letter
+}
+
+priv fn reply_signal(text: str) -> bool {
+    if text.contains("do not reply") || text.contains("no reply needed") || text.contains("no need to reply") ||
+        text.contains("no response required") { return false }
+    if text.contains("could you ") || text.contains("can you ") || text.contains("please confirm") ||
+        text.contains("let me know") || text.contains("what do you think") || text.contains("please review") ||
+        text.contains("please reply") || text.contains("please send") || text.contains("needs your approval") ||
+        text.contains("get back to me") || text.contains("please respond") { return true }
+    if text.contains("?") {
+        for word in text.split_whitespace() {
+            if word.ends_with("?") && !word.contains("://") { return true }
+        }
+    }
+    false
+}
+
+priv fn list_message(m: Mail) -> bool {
+    if !m.bulk || !can_read_part(m) || m.flags.sent || m.auth_failed || m.misleading_link ||
+        !m.order.is_empty() || m.calendar_hint || !m.invite.is_empty() || !email_address(m.address) { return false }
+    let text = "${m.subject} ${m.snippet}".ascii_lower_str()
+    auth_hint(text).is_none() && purpose(m, text) == .List && suspicious(m, text).group != .Review
+}
+
+priv fn publication(m: Mail) -> str {
+    let domain = sender_domain(m.address)
+    let id = m.list_id.trim()
+    // RFC 2919 places the human title before the angle-bracketed identifier.
+    if (try id.split_once("<")) is .Ok(pair) {
+        let title = pair.before.trim().trim_matches("\"")
+        if !title.is_empty() && !title.contains("@") && !title.contains("://") { return bounded(title, 96) }
+    }
+    if m.sender == id || text_match(m.sender, "newsletter") || text_match(m.sender, "digest") ||
+        text_match(m.sender, "weekly") || text_match(m.sender, "bulletin") { return m.sender.clone() }
+    if (try m.sender.split_once(" via ")) is .Ok(pair) {
+        if !pair.after.is_empty() && !pair.after.contains("@") { return bounded(pair.after.trim(), 96) }
+    }
+    if domain.is_empty() { return m.sender.clone() }
+    if !m.sender.contains("@") && !m.sender.contains(" ") && text_match(domain, m.sender.ascii_lower_str()) &&
+        !m.sender.is_empty() { return m.sender.clone() }
+    domain
+}

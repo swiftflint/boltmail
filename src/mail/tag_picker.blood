@@ -1,0 +1,124 @@
+namespace boltmail
+
+// A missing color is distinct from an explicitly chosen blue. Gmail's
+// labels.list omits color, so read details only for labels the user opens.
+priv const LABEL_NAMES: [str; 5] = ["Blue", "Amber", "Violet", "Green", "Rose"]
+priv const LABEL_BG: [str; 5] = ["#c9daf8", "#fef1d1", "#e4d7f5", "#b9e4d0", "#fcdee8"]
+priv const LABEL_FG: [str; 5] = ["#1c4587", "#7a4706", "#41236d", "#0b4f30", "#711a36"]
+
+priv struct TagPicker {
+    query: str = "", tone: u64 = 0, ids: Vec<str> = [], many: bool = false
+}
+
+priv fn label_slot(item: Label) -> u64 {
+    if item.tone > 0 && item.tone <= LABEL_BG.len() { return item.tone - 1 }
+    let seed: u64 = 0
+    for i in 0..item.id.len() { seed += (i + 1) * item.id.byte(i).to_u64() }
+    seed % LABEL_BG.len()
+}
+
+priv fn hex_channel(value: str, offset: u64) -> i64 {
+    let n: i64 = 0
+    for i in offset..offset + 2 {
+        let c = value.byte(i)
+        if c >= 48 && c <= 57 { n = n * 16 + c.to_i64() - 48 }
+        else if c >= 65 && c <= 70 { n = n * 16 + c.to_i64() - 55 }
+        else if c >= 97 && c <= 102 { n = n * 16 + c.to_i64() - 87 }
+        else { return -1 }
+    }
+    n
+}
+
+priv fn label_color(root: std.json.Cursor) -> u64 {
+    let bg = field(sub(root, "color"), "backgroundColor").ascii_lower_str()
+    if bg.len() != 7 || !bg.starts_with("#") { return 0 }
+    for i in 0..LABEL_BG.len() { if bg == LABEL_BG[i] { return i + 1 } }
+    // Normalize Gmail's many intensity levels to the matching theme hue.
+    let r = hex_channel(bg, 1)
+    let g = hex_channel(bg, 3)
+    let b = hex_channel(bg, 5)
+    if r < 0 || g < 0 || b < 0 || r == g && g == b { return 0 }
+    if g >= r && g >= b { return 4 }
+    if r > b { return if g > b { 2 } else { 5 } }
+    if r > g { 3 } else { 1 }
+}
+
+priv fn label_body(name: str, tone: u64) -> str {
+    if tone == 0 || tone > LABEL_BG.len() { return "{\"name\":${quote(name)}}" }
+    "{\"name\":${quote(name)},\"color\":{\"backgroundColor\":${quote(LABEL_BG[tone - 1])},\"textColor\":${quote(LABEL_FG[tone - 1])}}}"
+}
+
+priv fn request_tone(mut s: App, id: str) {
+    if s.sample || !s.sync.verified || s.sync.paused || !valid_id(id) ||
+        s.sync.colored.contains(id) || fetching(s.sync, .LabelInfo, id) { return }
+    let request = Request { url: "$GMAIL/labels/${encode(id)}?fields=id%2Ccolor" }
+    enqueue(mut s, Job { task: .LabelInfo, id: id.clone(), request, background: true })
+}
+
+priv fn message_tones(mut s: App, index: u64) {
+    if s.sample || index >= s.store.mail.len() || s.store.labels.is_empty() { return }
+    let n: u64 = 0
+    for i in 0..s.store.mail[index].labels.len() {
+        let id = s.store.mail[index].labels[i].clone()
+        if label_index(s.store.labels, id).is_none() { continue }
+        request_tone(mut s, id)
+        n += 1
+        if n == 4 { break }
+    }
+}
+
+priv fn ingest_tone(mut s: App, id: str, root: std.json.Cursor) {
+    if field(root, "id") != id || fetching(s.sync, .SaveLabel, id) { return }
+    let i = label_index(s.store.labels, id) ?? return
+    if !s.sync.colored.contains(id) { s.sync.colored.push(id.clone()) }
+    let tone = label_color(root)
+    if tone != s.store.labels[i].tone { s.store.labels[i].tone = tone; note_change(mut s) }
+}
+
+priv fn tag_filter(popup: Popup) -> bool { popup is .Labels | .ManageTags | .SelectTags }
+
+priv fn filter_key(mut s: App, input: Input, insert: str) -> bool {
+    if !tag_filter(s.popup) || input.mods & CTRL != 0 { return false }
+    if input.key == 8 {
+        if !s.tags.query.is_empty() {
+            let at = std.text.prev_grapheme(s.tags.query, s.tags.query.len())
+            s.tags.query = s.tags.query[0..at].clone()
+        }
+    } else if !insert.is_empty() && input.key != 13 && input.key != 9 {
+        let value = insert.replace("\n", "").replace("\r", "")
+        if !safe_header(value) || s.tags.query.len() + value.len() > 200 { return true }
+        s.tags.query.push(value)
+    } else { return false }
+    s.menu_choice = if s.tags.query.is_empty() { -1 } else { 0 }
+    s.menu_scroll = 0
+    true
+}
+
+priv fn create_tag(mut s: App) {
+    if external_client(s.sync.client) { return }
+    let many = !s.picks.ids.is_empty() && s.page == .Mail
+    let ids: Vec<str> = []
+    if many { ids = s.picks.ids.clone() }
+    else if s.current < s.store.mail.len() { ids.push(s.store.mail[s.current].id.clone()) }
+    else { return }
+    label_editor(mut s, true)
+    s.tags.many = many
+    s.tags.ids = move ids
+}
+
+priv fn apply_created_tag(mut s: App, job: Job, label: u64) {
+    if label >= s.store.labels.len() || job.ids.is_empty() { return }
+    let id = s.store.labels[label].id.clone()
+    if job.intent == .SelectTags {
+        s.picks.ids.retain { v => job.ids.contains(v) }
+        if s.picks.ids.is_empty() { notice(mut s, "Label created. The selection has changed."); return }
+        apply_many(mut s, .Archive, id, false)
+        return
+    }
+    let index = find_mail(s.store.mail, job.ids[0]) ?? return notice(mut s, "Label created. The message has moved.")
+    if !can_read_part(s.store.mail[index]) || s.store.mail[index].labels.contains(id) {
+        notice(mut s, "Label created")
+        return
+    }
+    tag_one(mut s, index, label)
+}

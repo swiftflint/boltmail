@@ -1,0 +1,69 @@
+namespace ruido
+
+// Same 32-bit sequence and fixed noise seeds as Ruido's random.ts and output.ts.
+@overflow(wrap)
+priv fn random(mut seed: u32) -> f64 {
+    seed += 0x6d2b79f5
+    let x = (seed ^ (seed >> 15)) * (1 | seed)
+    x = (x + (x ^ (x >> 7)) * (61 | x)) ^ x
+    (x ^ (x >> 14)).to_f64() / 4294967296.0
+}
+
+priv fn nudge(mut seed: u32, amount: f64) -> f64 {
+    if amount == 0.0 { return 1.0 }
+    1.0 + (random(mut seed) * 2.0 - 1.0) * amount
+}
+
+priv fn noise_table(color: Color, length: u64) -> Vec<f32> {
+    let seed: u32 = match color { .White => 1, .Pink => 2, .Brown => 3 }
+    let table = Vec.with_capacity<f32>(length)
+    let b0 = 0.0
+    let b1 = 0.0
+    let b2 = 0.0
+    let b3 = 0.0
+    let b4 = 0.0
+    let b5 = 0.0
+    let b6 = 0.0
+    for _ in 0..length {
+        let w = random(mut seed) * 2.0 - 1.0
+        let sample = match color {
+            .White => w
+            .Pink => {
+                b0 = 0.99886 * b0 + w * 0.0555179
+                b1 = 0.99332 * b1 + w * 0.0750759
+                b2 = 0.969 * b2 + w * 0.153852
+                b3 = 0.8665 * b3 + w * 0.3104856
+                b4 = 0.55 * b4 + w * 0.5329522
+                b5 = -0.7616 * b5 - w * 0.016898
+                let pink = (b0 + b1 + b2 + b3 + b4 + b5 + b6 + w * 0.5362) * 0.11
+                b6 = w * 0.115926
+                pink
+            }
+            .Brown => {
+                b0 = (b0 + 0.02 * w) / 1.02
+                b0 * 3.5
+            }
+        }
+        table.push(sample.to_f32())
+    }
+    move table
+}
+
+priv struct NoiseBank { white: Vec<f32> = [], pink: Vec<f32> = [], brown: Vec<f32> = [] }
+
+priv fn prepare_noise(mut bank: NoiseBank, color: Color, rate: f64) {
+    let length = rate.to_u64() * 2
+    match color {
+        .White => { if bank.white.is_empty() { bank.white = noise_table(color, length) } }
+        .Pink => { if bank.pink.is_empty() { bank.pink = noise_table(color, length) } }
+        .Brown => { if bank.brown.is_empty() { bank.brown = noise_table(color, length) } }
+    }
+}
+
+priv fn read_noise(bank: NoiseBank, color: Color, i: u64) -> f64 {
+    match color {
+        .White => bank.white[i].to_f64()
+        .Pink => bank.pink[i].to_f64()
+        .Brown => bank.brown[i].to_f64()
+    }
+}

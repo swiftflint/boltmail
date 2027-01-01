@@ -1,0 +1,74 @@
+namespace boltmail
+
+priv fn keyboard_page(mut s: App, id: str) {
+    if thread_mode(s) { release_position(mut s.conversation.flow) }
+    let page = std.num.max(48, if thread_mode(s) { s.conversation.flow.height - 30 } else { s.h - 200 })
+    let step = match id {
+        "scroll-up" => -54i64, "scroll-down" => 54i64, "page-up" => -page, _ => page
+    }
+    if s.page == .Mail {
+        if s.rows.is_empty() { return }
+        s.menu_choice = -2
+        let rows = std.num.max(1, page / inbox_row_height(s))
+        let count = s.rows.len().to_i64()
+        select_mail(mut s, match id { "first" => -count, "last" => count, "page-up" => -rows, _ => rows })
+        if id == "first" { s.list_scroll = 0 }
+        if id == "last" { s.list_scroll = inbox_extent(s) }
+        return
+    }
+    let grid = s.page == .Calendar && (s.period is .Day | .Week)
+    let start = if grid { s.cal_scroll } else { s.scroll }
+    let next = match id {
+        "first" => 0i64, "last" => s.scroll_limit, _ => std.num.clamp(start + step, 0, s.scroll_limit)
+    }
+    if grid { s.reveal_day = .None; s.cal_scroll = next }
+    else { s.scroll = next }
+}
+
+priv fn cycle_draft(s: App, back: bool) -> Action {
+    if s.tabs.is_empty() { return .None }
+    if s.page != .Compose { return .Resume(if back { s.tabs.len() - 1 } else { 0 }) }
+    if back && s.tab > 0 { return .Resume(s.tab - 1) }
+    if !back && s.tab + 1 < s.tabs.len() { return .Resume(s.tab + 1) }
+    .Inbox
+}
+
+priv fn run_binding(mut s: App, b: Shortcut) -> Action {
+    if b.action != .None {
+        if b.action == .QuickFind && s.page == .Edit { return .None }
+        if b.action == .New && s.page == .Edit { return .None }
+        if (b.action is .NextMailPage | .PreviousMailPage) && mail_page_count(s.pager) < 2 { return .None }
+        return b.action
+    }
+    match b.id {
+        "account-next" | "account-prev" => cycle_account(s, b.id == "account-prev"),
+        "next-tab" | "prev-tab" => cycle_draft(s, b.id == "prev-tab"),
+        "arrival" => { let token = visible_arrival(s); if token > 0 { return .OpenArrival(token) }; .None },
+        "undo" => {
+            if s.seconds >= s.toast_end { return .None }
+            if !s.undo_send.is_empty() { .CancelSend } else { .Undo }
+        },
+        "open-alert" | "snooze-alert" => {
+            if s.alerts.ready.is_empty() { return .None }
+            if b.id == "open-alert" { .ViewAlert } else { .DeferAlert }
+        },
+        "draft-assist" => if empty_reply(s) { .DraftAssist } else { .None },
+        "find-gmail" => if s.finder.local { .None } else { .SearchAll },
+        "ask" | "ask-alt" => if chat_busy(s.chat) { .None } else { .ChatSend },
+        "date" => .PickWhen(s.form.focus),
+        "all-lists" => if s.paid { .None } else { .AllLists },
+        "track" => if s.track_detail { .Original } else { .Track },
+        "prev-file" | "next-file" => step_file(s, b.id == "next-file"),
+        "download" => if s.page == .Reader { .Download(s.files.selected) } else { .None },
+        "first" | "last" | "page-up" | "page-down" | "scroll-up" | "scroll-down" => {
+            keyboard_page(mut s, b.id)
+            .None
+        },
+        _ => message_shortcut(mut s, b.id)
+    }
+}
+
+priv fn app_shortcut(mut s: App, c: Chord, menu: bool) -> Option<Action> {
+    let index = key_index(s, key_scope(s), c, menu) ?? return .None
+    .Some(run_binding(mut s, SHORTCUTS[index]))
+}

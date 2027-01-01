@@ -1,0 +1,85 @@
+namespace boltmail
+
+@repr(C) @derive(Copy)
+priv struct Input {
+    kind: i64 = 0, x: i64 = 0, y: i64 = 0, key: i64 = 0, mods: i64 = 0,
+    delta: i64 = 0, width: i64 = 0, height: i64 = 0, length: i64 = 0
+}
+
+priv const RESIZE: i64 = 1
+priv const CLICK: i64 = 2
+priv const RIGHT_CLICK: i64 = 3
+priv const MOVE: i64 = 4
+priv const WHEEL: i64 = 5
+priv const KEY: i64 = 6
+priv const TEXT: i64 = 7
+priv const QUIT: i64 = 8
+priv const WAKE: i64 = 9
+priv const RELEASE: i64 = 10
+priv const DOUBLE: i64 = 11
+priv const APPEARANCE: i64 = 12
+priv const ACTIVATION: i64 = 13
+priv const TIMEOUT: i64 = 14
+priv const DROP_HOVER: i64 = 15
+priv const DROP_FILES: i64 = 16
+priv const HORIZONTAL: i64 = 21
+
+priv const CTRL: i64 = 1
+priv const SHIFT: i64 = 2
+priv const ALT: i64 = 4
+priv const BUTTON: i64 = 8
+priv const LEFT: i64 = 256
+priv const RIGHT: i64 = 257
+priv const UP: i64 = 258
+priv const DOWN: i64 = 259
+priv const HOME: i64 = 260
+priv const END: i64 = 261
+priv const PAGE_UP: i64 = 262
+priv const PAGE_DOWN: i64 = 263
+priv const HELP: i64 = 264
+priv const MENU: i64 = 265
+
+priv extern service Window {
+    fn picture(key: i32, x: i64, y: i64, width: i64, height: i64) = "bm_picture"
+    fn font_notices(mut out: [u8]) -> u64 = "bm_font_notices"
+    fn font_families(mut out: [u8]) -> i64 = "bm_font_families"
+    fn use_font(role: i32, family: [u8]) -> i32 = "bm_use_font"
+    fn open(width: i64, height: i64) -> i32 = "bm_window"
+    fn next(mut event: Input, mut text: [u8], timeout: i64, owner: u64) = "bm_next"
+    fn drop_zone(x: i64, y: i64, w: i64, h: i64, editor: i64) = "bm_drop_zone"
+    fn command(command: i64) = "bm_command"
+    fn menu_binding(key: i64, mods: i64, next: i64, flags: i64) = "bm_menu_binding"
+    fn sound(id: i32) = "bm_sound"
+    fn alert(deliver: i32) -> i32 = "bm_alert"
+    fn mail_enable(enabled: i32) -> i32 = "bm_mail_enable"
+    fn mail_alert(token: i64, sender: [u8], subject: [u8], preview: [u8], priority: i32) -> i32 = "bm_mail_alert"
+    fn dark() -> i32 = "bm_dark"
+    fn reduce_motion() -> i32 = "bm_reduce_motion"
+    fn haptic(command: i32) -> i32 = "bm_haptic"
+    fn cursor(style: i64) = "bm_cursor"
+    fn close() = "bm_close"
+    fn begin(dark: i64, color: u32, opaque: i64, intermediate: i32) -> i32 = "bm_begin"
+    fn end() = "bm_end"
+    fn rect(x: i64, y: i64, w: i64, h: i64, r: i64, color: u32, alpha: i64) = "bm_rect"
+    fn gradient(x: i64, y: i64, w: i64, h: i64, r: i64, top: u32, shoulder: u32, middle: u32, bottom: u32) = "bm_gradient"
+    fn clip(x: i64, y: i64, w: i64, h: i64) = "bm_clip"
+    fn measure(text: [u8], size: i64, weight: i64) -> i64 = "bm_measure"
+    fn text(text: [u8], x: i64, y: i64, w: i64, size: i64, weight: i64, color: u32, align: i64) = "bm_text"
+    fn portrait(slot: i32, x: i64, y: i64, size: i64) -> i32 = "bm_portrait"
+    fn icon(name: [u8], x: i64, y: i64, size: i64, color: u32, cosine: f64, sine: f64) = "bm_icon"
+    fn glass(x: i64, y: i64, w: i64, h: i64, r: i64) -> i32 = "bm_glass"
+    fn focus_layer(x: i64, y: i64) = "bm_focus_layer"
+    fn seal() = "bm_seal"
+    fn copy(text: [u8]) = "bm_copy"
+    fn private_copy(text: [u8]) -> i32 = "bm_private_copy"
+    fn expire_copy() = "bm_expire_copy"
+    fn link(url: [u8]) -> i32 = "bm_open"
+    fn choose(save: i32, name: [u8], mut out: [u8]) -> u64 = "bm_choose"
+}
+
+priv fn choose_file(name: str, save: bool) -> str needs { Window } {
+    let path: Vec<u8> = Vec.filled(8192, 0)
+    let n = Window.choose(if save { 1 } else { 0 }, name, mut path)
+    path.truncate(n)
+    std.Vec.into_str(move path) ?? ""
+}

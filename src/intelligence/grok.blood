@@ -1,0 +1,50 @@
+namespace boltmail
+
+// ACP keeps mail out of Grok Build's -p argument and therefore out of
+// process listings. Open a new session without filesystem or terminal grants.
+priv fn grok_greeting() -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1,\"clientCapabilities\":{}}}\n"
+}
+
+priv fn grok_update(mut flow: ModelDialogue, params: std.json.Cursor) -> Packet {
+    if flow.step != 4 || field(params, "sessionId") != flow.session { return .Write("") }
+    let update = sub(params, "update")
+    let kind = field(update, "sessionUpdate")
+    if kind == "tool_call" || kind == "tool_call_update" { return .Reject }
+    if kind != "agent_message_chunk" { return .Write("") }
+    let part = sub(update, "content")
+    if field(part, "type") != "text" { return .Reject }
+    let text = field(part, "text")
+    if text.len() + flow.text.len() > 8192 { return .Reject }
+    flow.text.push(text)
+    .Write("")
+}
+
+priv fn grok_response(mut flow: ModelDialogue, root: std.json.Cursor, job: AnalysisRequest) -> Packet {
+    if (sub(root, "error").kind() ?? .Null) != .Null { return .Reject }
+    let result = sub(root, "result")
+    if (result.kind() ?? .Null) != .Object { return .Reject }
+    if flow.step == 1 {
+        if number_or_text(result, "protocolVersion") != "1" { return .Reject }
+        let methods = sub(result, "authMethods")
+        while (methods.next_elem() ?? .None) is .Some(method) {
+            if field(method, "id") != "cached_token" { continue }
+            flow.step = 2
+            return .Write("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"authenticate\",\"params\":{\"methodId\":\"cached_token\",\"_meta\":{\"headless\":true}}}\n")
+        }
+        return .Reject
+    }
+    if flow.step == 2 {
+        flow.step = 3
+        let home = if std.os.windows() { "C:\\" } else { "/" }
+        return .Write("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/new\",\"params\":{\"cwd\":${quote(home)},\"mcpServers\":[]}}\n")
+    }
+    if flow.step == 3 {
+        flow.session = field(result, "sessionId")
+        if flow.session.is_empty() || flow.session.len() > 512 { return .Reject }
+        flow.step = 4
+        return .Write("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"session/prompt\",\"params\":{\"sessionId\":${quote(flow.session)},\"prompt\":[{\"type\":\"text\",\"text\":${quote(agent_prompt(job))}}]}}\n")
+    }
+    if flow.step != 4 || field(result, "stopReason") != "end_turn" || flow.text.is_empty() { return .Reject }
+    .Ready(std.mem.replace(mut flow.text, ""))
+}

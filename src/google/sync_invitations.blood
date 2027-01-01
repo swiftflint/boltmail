@@ -1,0 +1,126 @@
+namespace boltmail
+
+priv fn invitation_scan(job: Job) -> bool {
+    job.task is .InviteFile | .EventProbe | .ImportEvent | .ReviseEvent | .RemoveCopy ||
+        (job.task == .Message && job.background && job.aux == "events") ||
+        (job.background && job.id == "events" && (job.task is .Folder | .Batch | .Metadata))
+}
+
+priv fn scan_calendar_mail(mut s: App) {
+    if s.sample || !s.prefs.auto_events || fetching(s.sync, .Folder, "events") { return }
+    let query = "newer_than:60d {filename:ics \"meet.google.com\" from:calendar-notification@google.com subject:invitation subject:\"reservation confirmed\" subject:\"booking confirmation\" subject:\"your tickets\" subject:\"your itinerary\" subject:appointment subject:\"meeting scheduled\" subject:\"meeting confirmed\" subject:\"meeting rescheduled\"} -in:spam -in:trash -in:sent -in:drafts"
+    enqueue(mut s, Job { task: .Folder, background: true, id: "events", folder: .Search,
+        request: message_list(.Search, query, "") })
+}
+
+// Gmail metadata omits the names of nested MIME parts. One narrow query
+// catches new invite.ics files with ordinary subjects, without downloading
+// every message body or starting a separate idle poller.
+priv fn scan_new_attachments(mut s: App) {
+    s.sync.invite_due = 0
+    if s.sample || !s.prefs.auto_events { return }
+    if s.sync.invite_check > s.seconds || fetching(s.sync, .Folder, "events") {
+        s.sync.invite_due = std.num.max(s.seconds + 1, s.sync.invite_check)
+        return
+    }
+    s.sync.invite_check = s.seconds + 20
+    let query = "{filename:ics \"meet.google.com\"} newer_than:2d -in:spam -in:trash -in:sent -in:drafts"
+    enqueue(mut s, Job { task: .Folder, background: true, id: "events", query: "attachments",
+        folder: .Search, request: message_list(.Search, query, "") })
+}
+
+priv fn request_invite_mail(mut s: App, id: str) {
+    if s.sample || !s.prefs.auto_events || !valid_id(id) || fetching(s.sync, .Message, id) ||
+        mail_event_for(s.store.invitations, id).is_some() { return }
+    enqueue(mut s, Job { task: .Message, request: message_get(id, true), id: id.clone(), aux: "events", background: true })
+}
+
+priv fn invite_part(m: Mail) -> Option<str> {
+    for a in m.attachments {
+        if a.size == 0 || a.size > 65536 || a.id.is_empty() || a.id.len() > 2048 || !safe_header(a.id) { continue }
+        if a.mime == "text/calendar" || a.mime == "application/ics" || a.mime == "application/icalendar" ||
+            a.name.ascii_lower_str().ends_with(".ics") { return .Some(a.id.clone()) }
+    }
+    .None
+}
+
+priv fn queue_probe(mut s: App, i: u64, manual: bool) {
+    if s.sample || !s.prefs.auto_events || i >= s.store.invitations.len() { return }
+    let mail = s.store.invitations[i]
+    if mail.dismissed || mail.ticket { return }
+    let url = "${event_path("primary")}?iCalUID=${encode(mail.uid)}&showDeleted=true&showHiddenInvitations=true&singleEvents=false&maxResults=16&timeZone=${encode(s.zone)}"
+    let job = Job { task: .EventProbe, id: mail.uid.clone(), aux: mail.source.clone(), day: mail.occurrence,
+        background: !manual, request: Request { url } }
+    enqueue(mut s, move job)
+}
+
+priv fn accept_invitations(mut s: App, move found: Vec<MailEvent>) {
+    if !s.prefs.auto_events { return }
+    let now = s.now
+    for item in move found {
+        let i = remember_invitation(mut s.store.invitations, move item, now) ?? continue
+        s.sync.calendar_changed = true
+        queue_probe(mut s, i, false)
+        note_change(mut s)
+    }
+}
+
+priv fn scan_invitation(mut s: App, i: u64, schema: Vec<str>) needs { Platform } {
+    if !s.prefs.auto_events || i >= s.store.mail.len() { return }
+    let m = s.store.mail[i]
+    let plain = looks_timed(m)
+    let link = mail_room(m)
+    if m.invite.is_empty() && schema.is_empty() && m.attachments.is_empty() && !plain && link.is_empty() { return }
+    if !mail_event_allowed(m, s.prefs) { return }
+    let found: Vec<MailEvent> = []
+    if !m.invite.is_empty() {
+        if mail_invitation(m.invite, s.store.account, m) is .Some(entry) {
+            if !m.bulk || entry.addressed { found.push(move entry) }
+        }
+    }
+    if found.is_empty() {
+        if invite_part(m) is .Some(id) {
+            if !s.sample && !fetching(s.sync, .InviteFile, m.id) {
+                let url = "$GMAIL/messages/${encode(m.id)}/attachments/${encode(id)}?fields=size%2Cdata"
+                let job = Job { task: .InviteFile, id: m.id.clone(), aux: id.clone(), background: true, request: Request { url } }
+                enqueue(mut s, move job)
+            }
+            return
+        }
+        for data in schema { mail_reservations(std.json.Cursor.new(data), m, mut found, 0) }
+    }
+    if found.is_empty() && plain {
+        let now = s.now
+        let account = s.store.account.clone()
+        if appointment_notice(mut s.store.mail[i], account, now) is .Some(item) { found.push(move item) }
+    }
+    if !link.is_empty() && found.is_empty() {
+        if meet_booking(s.store.mail[i], link, s.now) is .Some(item) { found.push(move item) }
+    } else if found.len() == 1 && found[0].meet.is_empty() && !link.is_empty() && s.store.mail[i].invite.is_empty() {
+        found[0].meet = link.clone()
+    }
+    if !found.is_empty() {
+        s.store.mail[i].calendar_hint = true
+        accept_invitations(mut s, move found)
+    }
+}
+
+priv fn ingest_invite_file(mut s: App, job: Job, root: std.json.Cursor) needs { Platform } {
+    if !s.prefs.auto_events { return }
+    let i = find_mail(s.store.mail, job.id) ?? return
+    let m = s.store.mail[i]
+    if !mail_event_allowed(m, s.prefs) || (invite_part(m) ?? "") != job.aux { return }
+    let size = root.u64_or("size", 0) ?? return
+    let data = sub(root, "data").as_str_raw() ?? return
+    if size == 0 || size > 65536 || data.len() > 87384 { return }
+    let raw = text_part(root) ?? return
+    if raw.len() != size { return }
+    let entry = mail_invitation(raw, s.store.account, m) ?? return
+    if m.bulk && !entry.addressed { return }
+    let opened = m.opened
+    s.store.mail[i].calendar_hint = true
+    if opened { s.store.mail[i].invite = move raw }
+    accept_invitations(mut s, [entry])
+    refresh_calendar_view(mut s)
+    note_change(mut s)
+}

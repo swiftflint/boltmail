@@ -1,0 +1,404 @@
+namespace boltmail
+
+// Public deterministic fixtures. Proofs also computed with Node crypto
+// using the exact bytes that the Worker signs with Web Crypto.
+priv const IMAGE_ID: str = "ICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICA"
+
+priv fn relay_fixture() -> RelayAccess {
+    RelayAccess { account: "me@sender.test", origin: "https://receipts.sender.test",
+        key: "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8" }
+}
+
+test "receipt relay enforces canonical keys and a credential-free HTTPS origin" {
+    let c = relay_fixture()
+    assert relay_valid(c)
+    for origin in ["https://localhost", "https://127.0.0.1", "http://some.test", "https://a.test/pixel",
+        "https://me@example.test", "https://example.test?data", "https://a.test:8080", "https://a.test#token",
+        "https://a..test", "https://printer.local", "https://bad.test\n", "https://bad.test/"] {
+        c.origin = origin.clone()
+        assert !relay_valid(c)
+    }
+    c.origin = "https://receipts.sender.test"
+    c.key = "incorrect"
+    assert !relay_valid(c)
+}
+
+test "only final tracked sends include an image and the message text has no extra footer" {
+    provide { Platform } {
+        let c = relay_fixture()
+        let id = IMAGE_ID.clone()
+        let url = receipt_image(c, 1800000000, id) ?? return assert_failed()
+        assert url == "https://receipts.sender.test/o/1800000000.$id.M5S6HRJ7iAA9wA5fsCzO6E07LfZNDOOX2s05LWFwuBM.gif"
+        assert signed_image_url(url) && !signed_image_url("$url\" onerror=\"alert")
+        let d = receipt_draft()
+        d.text = "Hi <script> & hello\nLast line."
+        assert message_request(d, c.account, true, "https://wrong.test/img").is_none()
+        d.attachments.push(Attachment { id: "", name: "test.txt", size: 2, data: "SGk=" })
+        let draft = wire_mime(d, c.account, false, url) ?? return assert_failed()
+        assert !draft.contains("multipart/alternative") && !draft.contains("text/html")
+        let wire = wire_mime(d, c.account, true, url) ?? return assert_failed()
+        assert wire.contains("multipart/mixed") && wire.contains("multipart/alternative")
+        assert wire.contains("--boltmail_alt_01--\r\n\r\n--boltmail_part_01\r\n")
+        let p = wire.split_once("Content-Type: text/html; charset=UTF-8\r\nContent-Transfer-Encoding: base64\r\n\r\n")?
+        let part = p.after.split_once("\r\n--boltmail_alt_01--")?
+        let decoded = std.enc.base64_decode_vec(part.before.replace("\r\n", ""), .Standard)?
+        let body = std.text.from_utf8(decoded)?
+        assert body.contains("Hi &lt;script&gt; &amp; hello<br>Last line.<img ")
+        assert !body.contains("<p") && !body.contains("Loading images") && !body.contains("<script>")
+        assert body.contains(url) && !body.contains(c.account) && !body.contains(c.key)
+        let content = Content {}
+        read_html(body, mut content)
+        assert content.blocked == 1 && content.pictures.is_empty()
+        assert content.rich.trim() == d.text
+        let forwarded = Content {}
+        read_html("<img src=\"$url\">", mut forwarded)
+        assert forwarded.blocked == 1 && forwarded.pictures.is_empty()
+        d.cc = "copy@test.org"
+        d.bcc = "hidden@paper.test"
+        let group = wire_mime(d, c.account, true, url) ?? return assert_failed()
+        assert group.contains("Cc: copy@test.org") && group.contains("Bcc: hidden@paper.test")
+        assert !group.contains("Disposition-Notification-To:") && !group.contains("Return-Receipt-To:")
+        assert group.contains("multipart/alternative") && !body.contains("hidden@paper.test")
+    }
+}
+
+test "signed open results are distinct from delivery, cannot be replayed and are time-bounded" {
+    provide { Platform } {
+        let s = receipt_app()
+        let c = relay_fixture()
+        assert install_relay(mut s, move c)
+        s.seconds = 1800002000
+        s.receipts.book.items[0].accepted = 1800000000
+        s.receipts.book.items[0].signal = IMAGE_ID.clone()
+        s.receipts.book.items[0].tracked = true
+        let query = "check/1800002000/AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8/$IMAGE_ID"
+        let job = OpenCheck { query, tokens: [IMAGE_ID.clone()] }
+        let good = r#"{"times":"1800001000","proof":"-XDjwBePcAnQgOXkL0Gd8PI6-DMCONyJFU0QqZQ0YHs"}"#
+        assert accept_opens(mut s, job, good.replace("1800001000", "1800000999")).is_none()
+        assert accept_opens(mut s, job, r#"{"times":"1800003600","proof":"zYKBtBAudNNLYRaQ5ABxwHFhO_L8tJHG_EqukoBH8Dc"}"#).is_none()
+        assert accept_opens(mut s, job, r#"{"times":"1799955000","proof":"DIjaj3kbgBiF06GaVKgQkC6Cme68i_PGkcveUIqiMYc"}"#) == .Some(false)
+        assert sent_state(s.receipts.book.items[0]) == .Sent
+        assert accept_opens(mut s, job, good) == .Some(true)
+        let item = s.receipts.book.items[0]
+        assert item.opened == 1800001000 && item.delivered == 0 && item.displayed == 0 && item.signal.is_empty()
+        assert sent_state(item) == .Opened && !pending_signal(item, s.seconds)
+        job.query = "check/1800002000/another-nonce/$IMAGE_ID"
+        assert accept_opens(mut s, job, good).is_none()
+    }
+}
+
+test "disconnecting a relay clears pending identifiers without stopping scheduled mail" {
+    provide { Platform } {
+        let s = receipt_app()
+        assert install_relay(mut s, relay_fixture())
+        s.queue[0].when = 1800000000
+        s.queue[0].signal = IMAGE_ID.clone()
+        s.queue[0].relay = s.receipts.tag.clone()
+        s.receipts.book.items[0].signal = IMAGE_ID.clone()
+        assert outgoing_request(mut s, 0).is_some()
+        assert !std.json.encode(s.queue[0].draft).contains(IMAGE_ID)
+        assert install_relay(mut s, RelayAccess {})
+        assert s.receipts.book.items[0].signal.is_empty()
+        assert outgoing_request(mut s, 0).is_some()
+        assert s.queue[0].signal.is_empty()
+    }
+}
+
+test "connected sends track automatically and Undo discards the original signal" {
+    provide { Platform } {
+        let s = receipt_app()
+        s.queue.clear()
+        s.seconds = 1800000000
+        assert install_relay(mut s, relay_fixture())
+        let draft = Draft { to: "rowan@paper.test", subject: "Proof", text: "For Thursday." }
+        begin_compose(mut s, move draft, "", 4)
+        queue_message(mut s, false)
+        assert s.queue.len() == 1 && opaque_token(s.queue[0].signal)
+        let id = s.queue[0].signal.clone()
+        assert !std.json.encode(s.queue).contains(s.receipts.access.key)
+        assert !std.json.encode(s.queue[0].draft).contains(id)
+        cancel_queued(mut s, 0)
+        assert s.draft.outgoing_mid.is_empty() && !std.json.encode(s.draft).contains(id)
+        queue_message(mut s, false)
+        assert s.queue[0].signal != id && opaque_token(s.queue[0].signal)
+        assert outgoing_request(mut s, 0).is_some()
+        register_sent(mut s, 0, "sent2")
+        let r = s.receipts.book.items[1]
+        assert !r.asked && r.tracked && r.signal == s.queue[0].signal && r.recipient == "rowan@paper.test"
+    }
+}
+
+test "one shared image for replies with attachments and Bcc never attributes a recipient" {
+    provide { Platform } {
+        let s = receipt_app()
+        s.queue.clear()
+        s.seconds = 1800000000
+        assert install_relay(mut s, relay_fixture())
+        let draft = receipt_draft()
+        draft.in_reply_to = "<previous@paper.test>"
+        draft.cc = "one@test.org, two@test.org"
+        draft.bcc = "hidden@paper.test"
+        draft.attachments.push(Attachment { id: "", name: "photo.png", size: 15, staged: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQ" })
+        begin_compose(mut s, move draft, "", 4)
+        queue_message(mut s, false)
+        assert s.queue.len() == 1 && opaque_token(s.queue[0].signal)
+        let req = outgoing_request(mut s, 0) ?? return assert_failed()
+        assert req.streaming && req.body.contains("multipart/alternative") && req.body.contains("In-Reply-To: <previous@paper.test>")
+        assert req.body.split("Content-Type: text/html").len() == 2 && !req.body.contains("Disposition-Notification-To")
+        register_sent(mut s, 0, "group")
+        let item = s.receipts.book.items[1]
+        assert item.tracked && !item.asked && item.recipient.is_empty()
+        assert !std.json.encode(item).contains("hidden@paper.test")
+        assert pending_signal(item, s.seconds)
+    }
+}
+
+test "automatic open updates coalesce scrolling and refresh a focused reader" {
+    let s = receipt_app()
+    s.page = .Mail
+    s.folder = .Sent
+    s.receipts.book.items.clear()
+    for i in 0..35 {
+        let id = "sent$i"
+        let m = example_mail()
+        m.flags.sent = true
+        m.id = id.clone()
+        s.store.mail.push(move m)
+        s.rows.push(i)
+        s.headings.push(0)
+        s.receipts.book.items.push(SentEvidence { id, mid: "", recipient: "", accepted: 1000,
+            signal: "signal$i", tracked: true })
+    }
+    // At 1120 x 708, 14 compact rows fit. Two more are in the same
+    // scroll group. Sitting in Sent doesn't keep checking the whole page.
+    let tokens = pending_opens(mut s)
+    assert tokens.len() == 16 && tokens[15] == "signal15"
+    for i in 0..16 { s.receipts.checked.put("sent$i", s.seconds) }
+    s.receipts.next = 0
+    assert pending_opens(mut s).is_empty() && s.receipts.next == s.seconds + 45
+    s.seconds += 4
+    s.list_scroll = inbox_row_height(s)
+    assert pending_opens(mut s).is_empty()
+    s.list_scroll = 8 * inbox_row_height(s)
+    let more = pending_opens(mut s)
+    assert more.len() == 8 && more[0] == "signal16" && more[7] == "signal23"
+    for i in 16..24 { s.receipts.checked.put("sent$i", s.seconds) }
+    s.list_scroll = 0
+    s.prefs.detailed = true
+    s.receipts.checked.clear()
+    assert pending_opens(mut s).len() == 8
+    // A tall display may show more than one batch. The second lookup
+    // must reach the bottom even with no scroll or user input.
+    s.prefs.detailed = false
+    s.h = 2000
+    assert pending_opens(mut s).len() == 32
+    for i in 0..32 { s.receipts.checked.put("sent$i", s.seconds) }
+    s.receipts.next = 0
+    let rest = pending_opens(mut s)
+    assert rest.len() == 3 && rest[0] == "signal32"
+    for i in 32..35 { s.receipts.checked.put("sent$i", s.seconds) }
+    s.page = .Reader
+    s.current = 23
+    assert pending_opens(mut s).is_empty() && s.receipts.next == s.seconds + 2
+    s.seconds += 2
+    let selected = pending_opens(mut s)
+    assert selected.len() == 1 && selected[0] == "signal23"
+    s.receipts.checked.put("sent23", s.seconds)
+    s.receipts.next = 0
+    assert pending_opens(mut s).is_empty() && s.receipts.next == s.seconds + 10
+    s.current = 34
+    assert pending_opens(mut s).len() == 1
+    s.receipts.book.items[34].opened = s.seconds
+    s.receipts.next = 0
+    assert pending_opens(mut s).is_empty() && s.receipts.next == -1
+}
+
+test "automatic open updates follow a send outside Sent and stop waking once observed" {
+    provide { Platform } {
+        let s = receipt_app()
+        s.page = .Mail
+        s.folder = .Inbox
+        assert install_relay(mut s, relay_fixture())
+        s.queue[0].signal = IMAGE_ID.clone()
+        s.queue[0].relay = s.receipts.tag.clone()
+        register_sent(mut s, 0, "fresh")
+        assert relay_available(s)
+        assert pending_opens(mut s).is_empty() && s.receipts.next == s.seconds + 2
+        s.seconds += 2
+        let tokens = pending_opens(mut s)
+        assert tokens.len() == 1 && tokens[0] == IMAGE_ID
+        let job = OpenCheck { query: "check/6902/probe/$IMAGE_ID", tokens }
+        let empty = relay_mac(s.receipts.access, "result/${job.query}/0") ?? return assert_failed()
+        s.receipts.changed = false
+        assert !finish_relay(mut s, job, 200, "{\"times\":\"0\",\"proof\":\"$empty\"}")
+        assert !s.receipts.changed && pending_opens(mut s).is_empty() && s.receipts.next == s.seconds + 3
+        s.page = .Calendar
+        assert pending_opens(mut s).is_empty() && s.receipts.next == s.seconds + 3
+        set_foreground(mut s, false)
+        assert pending_opens(mut s).is_empty() && s.receipts.next == s.seconds + 5
+        s.seconds += 5
+        assert pending_opens(mut s).len() == 1
+        let proof = relay_mac(s.receipts.access, "result/${job.query}/6906") ?? return assert_failed()
+        assert finish_relay(mut s, job, 200, "{\"times\":\"6906\",\"proof\":\"$proof\"}")
+        assert status_of(s, "fresh") == .Opened && s.receipts.changed
+        assert s.receipts.book.items[1].delivered == 0 && s.receipts.book.items[1].opened == 6906
+        assert receipt_time(s, 6906, true) == ("Today", "01:55:06")
+        assert receipt_time(s, 6900, false) == ("Today", "01:55")
+        assert sent_caption(.Opened) == "Opened" && sent_hint(.Opened).contains("preload")
+        assert pending_opens(mut s).is_empty() && s.receipts.next == -1
+        set_foreground(mut s, true)
+        assert pending_opens(mut s).is_empty() && s.receipts.next == -1
+    }
+}
+
+test "automatic open retries respect rate limits and do not wake after expiry or disconnect" {
+    provide { Platform } {
+        let s = receipt_app()
+        assert install_relay(mut s, relay_fixture())
+        s.receipts.book.items[0].signal = IMAGE_ID.clone()
+        s.receipts.book.items[0].tracked = true
+        let job = OpenCheck { query: "check/6900/probe/$IMAGE_ID", tokens: [IMAGE_ID.clone()] }
+        assert finish_relay(mut s, job, 503, "") && s.receipts.offline
+        assert pending_opens(mut s).is_empty() && s.receipts.next == s.seconds + 3
+        s.seconds += 3
+        assert pending_opens(mut s).len() == 1
+        assert !finish_relay(mut s, job, 429, "")
+        s.receipts.next = 0
+        assert pending_opens(mut s).is_empty() && s.receipts.next == s.seconds + 60
+        s.seconds += 60
+        let proof = relay_mac(s.receipts.access, "result/${job.query}/0") ?? return assert_failed()
+        assert finish_relay(mut s, job, 200, "{\"times\":\"0\",\"proof\":\"$proof\"}")
+        assert s.receipts.retry == 0 && !s.receipts.offline && s.receipts.failures == 0
+        s.seconds += 3600
+        assert pending_opens(mut s).is_empty() && s.receipts.next == -1
+        let m = example_mail()
+        m.flags.sent = true
+        m.id = "sent"
+        s.store.mail.push(move m)
+        s.page = .Reader
+        assert pending_opens(mut s).len() == 1
+        s.seconds += 2592000
+        s.receipts.next = 0
+        assert pending_opens(mut s).is_empty() && s.receipts.next == -1
+        assert install_relay(mut s, RelayAccess {})
+        assert !relay_available(s) && s.receipts.checked.len() == 0
+    }
+}
+
+priv fn pairing_result(job: OpenCheck) -> str needs { Platform } {
+    let c = relay_fixture()
+    let proof = relay_mac(c, "connect/${job.query}/$IMAGE_ID") ?? ""
+    "{\"sender\":\"$IMAGE_ID\",\"key\":\"${c.key}\",\"proof\":\"$proof\"}"
+}
+
+test "open tracking switches accept only a verified response for the current activation and account" {
+    provide { Platform } {
+        let s = receipt_app()
+        let job = OpenCheck { query: IMAGE_ID.clone(), tokens: [], account: s.store.account.clone() }
+        let data = pairing_result(job)
+        let expired = job.clone()
+        expired.query = relay_fixture().key.clone()
+        assert connection_result(expired, data).is_none()
+        assert connection_result(job, data.replace(IMAGE_ID, "bad")).is_none()
+        assert connection_result(job, data.replace("proof", "invalid")).is_none()
+        finish_connection(mut s, job, 429, data)
+        assert !tracking_selected(s.receipts) && s.receipts.setup_error.contains("minute")
+        finish_connection(mut s, job, 200, "{}")
+        assert !tracking_selected(s.receipts) && !s.receipts.setup_error.is_empty()
+        s.store.account = "other@example.test"
+        finish_connection(mut s, job, 200, data)
+        assert !tracking_selected(s.receipts) && s.receipts.access.key.is_empty()
+        s.store.account = job.account.clone()
+        s.popup = .Schedule
+        s.undo_send = "sending"
+        finish_connection(mut s, job, 200, data)
+        assert tracking_selected(s.receipts) && !tracking_connecting(s.receipts) && s.receipts.setup_error.is_empty()
+        assert s.popup == .Schedule && s.undo_send == "sending"
+        let access = s.receipts.access.clone()
+        assert access.sender == IMAGE_ID && access.origin == TRACKING_ORIGIN
+        let image = receipt_image(access, 1800000000, IMAGE_ID) ?? return assert_failed()
+        assert image.starts_with("$TRACKING_ORIGIN/o2/1800000000.$IMAGE_ID.") && signed_image_url(image)
+        assert !image.contains(access.key) && !image.contains(access.account)
+        let msg = Content {}
+        read_html("<img src=\"$image\">", mut msg)
+        assert msg.blocked == 1 && msg.pictures.is_empty()
+        access.origin = "https://receipts.sender.test"
+        assert !relay_valid(access) && receipt_image(access, 1800000000, IMAGE_ID).is_none()
+    }
+}
+
+test "open tracking preserves encrypted single-owner settings from previous builds" {
+    let legacy = std.json.decode<RelayAccess>(r#"{"account":"me@sender.test","origin":"https://receipts.sender.test","key":"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8"}"#) ?? return assert_failed()
+    assert legacy.sender.is_empty() && relay_valid(legacy)
+}
+
+test "open tracking uses a pending activation only if it finishes before the send" {
+    provide { Platform } {
+        let s = receipt_app()
+        s.seconds = 1800000000
+        s.queue.clear()
+        let job = OpenCheck { query: IMAGE_ID.clone(), tokens: [], account: s.store.account.clone() }
+        s.receipts.check = .Some(job.clone())
+        assert tracking_connecting(s.receipts) && tracking_selected(s.receipts)
+        for i in 0..2 {
+            let d = receipt_draft()
+            d.subject = "Queued $i"
+            begin_compose(mut s, move d, "", 4)
+            queue_message(mut s, false)
+            assert s.queue[i].relay == job.query && opaque_token(s.queue[i].signal)
+        }
+        // Already dispatched mail must never acquire a late signal.
+        assert outgoing_request(mut s, 0).is_some() && s.queue[0].signal.is_empty()
+        s.receipts.check = .None
+        finish_connection(mut s, job, 200, pairing_result(job))
+        assert s.queue[0].signal.is_empty() && s.queue[1].relay == s.receipts.tag
+        assert outgoing_request(mut s, 1).is_some() && opaque_token(s.queue[1].signal)
+        assert install_relay(mut s, RelayAccess {})
+        assert outgoing_request(mut s, 1).is_some() && s.queue[1].signal.is_empty()
+    }
+}
+
+test "open tracking never adds an image after a failed or superseded activation" {
+    provide { Platform } {
+        let s = receipt_app()
+        s.queue.clear()
+        let job = OpenCheck { query: IMAGE_ID.clone(), tokens: [], account: s.store.account.clone() }
+        s.receipts.check = .Some(job.clone())
+        begin_compose(mut s, receipt_draft(), "", 4)
+        queue_message(mut s, false)
+        s.receipts.check = .None
+        finish_connection(mut s, job, 503, "")
+        job.query = relay_fixture().key.clone()
+        finish_connection(mut s, job, 200, pairing_result(job))
+        assert s.queue[0].relay != s.receipts.tag
+        assert outgoing_request(mut s, 0).is_some() && s.queue[0].signal.is_empty()
+    }
+}
+
+test "automatic open waits use only verified managed results, renew without idle delay and stay memory only" {
+    provide { Platform } {
+        let s = receipt_app()
+        s.seconds = 1800000000
+        let config = relay_fixture()
+        config.origin = TRACKING_ORIGIN.clone()
+        config.sender = IMAGE_ID.clone()
+        assert install_relay(mut s, move config)
+        s.receipts.book.items[0].accepted = s.seconds - 10
+        s.receipts.book.items[0].tracked = true
+        s.receipts.book.items[0].signal = IMAGE_ID.clone()
+        let ticket = "1800000030.$IMAGE_ID"
+        assert relay_ticket(ticket) && !relay_ticket("1800000030.short") && !relay_ticket("18x0000030.$IMAGE_ID")
+        let job = OpenCheck { query: "watch/1800000000/nonce/$IMAGE_ID/$ticket", tokens: [IMAGE_ID.clone()], watch_started: s.seconds }
+        let proof = relay_mac(s.receipts.access, "result/${job.query}/0") ?? return assert_failed()
+        s.seconds += 6
+        let body = "{\"times\":\"0\",\"ticket\":\"$ticket\",\"proof\":\"$proof\"}"
+        assert accept_opens(mut s, job, body.replace(proof, "bad")).is_none() && s.receipts.ticket.is_empty()
+        assert !finish_relay(mut s, job, 200, body)
+        assert s.receipts.ticket == ticket && !std.json.encode(s.receipts.book).contains(ticket)
+        assert pending_opens(mut s).len() == 1
+        assert finish_relay(mut s, job, 503, "") && s.receipts.ticket.is_empty()
+        assert install_relay(mut s, relay_fixture())
+        assert !finish_relay(mut s, job, 200, body)
+        assert s.receipts.ticket.is_empty()
+    }
+}

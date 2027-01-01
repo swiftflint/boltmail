@@ -1,0 +1,46 @@
+namespace boltmail
+
+test "one native share row preserves each actual HTTPS action without converting unrelated links" {
+    let m = review_fixture(r#"<h3>Share</h3><ul><li><a href='https://x.com/intent/tweet?text=a'>X</a></li><li><a href='https://mastodonshare.com/?text=a'>Mastodon</a></li><li><a href='https://www.reddit.com/submit?url=a'>Reddit</a></li><li><a href='https://www.linkedin.com/sharing/share-offsite/?url=a'>LinkedIn</a></li></ul><p>After</p>"#)
+    let group = inline_group(m, 0, 0) ?? return assert_failed()
+    assert group.items.len() == 4 && group.items[1].glyph == "brand-mastodon" && group.items[3].link == 4
+    assert m.body[group.until..m.body.len()].trim() == "After"
+    assert m.body.contains("• X") && m.links[group.items[0].link - 1].ends_with("?text=a")
+    m.links[1] = "https://mastodonshare.com.attacker.test/?text=bad"
+    assert inline_group(m, 0, 0).is_none()
+    assert social_mark("Reddit", "https://www.reddit.com/settings").is_empty()
+    assert social_mark("X", "https://fake.example/intent/tweet").is_empty()
+    assert social_mark("X", "http://twitter.com/share").is_empty()
+}
+
+test "only verified GitHub thread footers use the compact unsubscribe action and stop before other content" {
+    let m = review_fixture(r#"<p>—<br>Reply to this email directly, <a href='https://github.com/app/repo/pull/42'>view it on GitHub</a> or <a href='https://github.com/notifications/unsubscribe-auth/test'>unsubscribe</a>.<br>You are receiving this because you authored the thread.</p><p>Triage notifications on the go with GitHub Mobile for <a href='https://apps.apple.com/us/app/github/'>iOS</a>.</p><p>Another paragraph.</p>"#)
+    m.address = "notifications@github.com"
+    assert inline_group(m, 0, 0).is_none()
+    m.verified = true
+    let row = inline_group(m, 0, 0) ?? return assert_failed()
+    assert row.footer && row.items[0].glyph == "brand-github" && row.items[0].link == 1
+    assert row.items[1].title == "Unsubscribe" && row.items[1].glyph == "bell-off"
+    assert m.links[row.items[1].link - 1].ends_with("unsubscribe-auth/test")
+    assert m.body[row.until..m.body.len()].trim() == "Another paragraph."
+    m.links[1] = "https://github.com.example/notifications/unsubscribe-auth/test"
+    assert inline_group(m, 0, 0).is_none()
+}
+
+test "a single unsubscribe link and narrow message actions keep their own targets" {
+    let m = review_fixture(r#"<p>Reply to this email directly or <a href='https://github.com/notifications/unsubscribe/test'>unsubscribe</a>.<br>You are receiving this email because you participated.</p><p>Keep this text.</p>"#)
+    m.address = "notifications@github.com"
+    m.verified = true
+    let row = inline_group(m, 0, 0) ?? return assert_failed()
+    assert row.items.len() == 1 && row.items[0].link == 1 && row.items[0].title == "Unsubscribe"
+    assert m.body[row.until..m.body.len()].trim() == "Keep this text."
+    for width in 32i64..400i64 {
+        let (a, b) = message_link_widths(width, 139, 128)
+        assert a > 0 && b > 0 && a + b <= width
+        assert (a <= 40 || a == 139) && (b <= 40 || b == 128)
+        if width >= 267 { assert a == 139 && b == 128 }
+        if width >= 179 && width < 267 { assert a == 139 && b == 40 }
+        let (single, extra) = message_link_widths(width, 128, 0)
+        assert single <= width && single > 0 && extra == 0
+    }
+}

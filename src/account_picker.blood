@@ -1,0 +1,197 @@
+namespace boltmail
+
+priv struct AccountPicker {
+    titlebar: bool = false,
+    search: Form = Form { fields: [""] }, rows: Vec<u64> = [], loaded: Vec<u64> = [], searching: bool = false
+}
+
+// Retain the domain and a little of the mailbox suffix when possible.
+// This keeps e.g. two team addresses distinct in a narrow sidebar.
+priv fn short_login(address: str, keep: u64) -> str {
+    if keep >= address.len() || keep < 4 || !address.is_ascii() { return address.clone() }
+    let at = address.find("@") ?? return address.clone()
+    let domain = address.len() - at
+    let tail = if domain + 3 <= keep { std.num.min(domain + 3, keep - 3) }
+        else { keep / 2 }
+    let start = address[0..keep - tail].clone().trim_matches(".")
+    let end = address[address.len() - tail..].clone().trim_matches(".")
+    "$start…$end"
+}
+
+priv fn profile_name(s: App, index: u64) -> str {
+    if index == s.accounts.book.current { return account_name(s) }
+    let item = s.accounts.book.items[index]
+    if !item.name.is_empty() { return item.name.clone() }
+    parse_sender(item.login.account).0
+}
+
+priv fn account_commands(s: App) -> Vec<MenuItem> {
+    let list: Vec<MenuItem> = []
+    if !onboarding(s) {
+        if s.sample && !s.demo_only {
+            list.push(MenuItem { title: "Connect Gmail", mark: "brand-google", action: .Connect })
+        } else if !s.sample {
+            if s.sync.paused || s.sync.session_only {
+                list.push(MenuItem { title: "Reconnect account", mark: "refresh", action: .Connect })
+            } else if !external_client(s.sync.client) && !s.sync.push.config.topic.is_empty() && !s.sync.push.granted {
+                list.push(MenuItem { title: "Enable live updates", mark: "bell", action: .Connect })
+            }
+            list.push(MenuItem { title: "Add account", mark: "plus", action: .SwitchAccount })
+            list.push(MenuItem { title: "Use another Google client", mark: "chevron-down", action: .AddWithClient })
+        }
+        list.push(MenuItem { title: "Settings", mark: "gear", action: .Settings, divider: !list.is_empty() })
+        list.push(MenuItem { title: "Keyboard shortcuts", mark: "keyboard", action: .Help })
+    }
+    if !s.sample { list.push(MenuItem { title: "Sign out", mark: "log-out", action: .Logout, danger: true }) }
+    move list
+}
+
+priv const ACCOUNT_ROW: i64 = 54
+priv const ACCOUNT_HEAD: i64 = 46
+priv const ACCOUNT_SEARCH: i64 = 43
+priv const ACCOUNT_BAR: i64 = 52
+priv const ACCOUNT_CONNECT: i64 = 39
+
+priv fn settings_account_anchor(s: App) -> bool {
+    s.page == .Settings && !onboarding(s) && !s.account_menu.titlebar
+}
+
+priv fn account_capacity(s: App) -> i64 {
+    // Even if a background refresh starts asking for reconnection, the
+    // selected row and all actions must still fit inside the window.
+    let edge = if settings_account_anchor(s) { 120 } else { 66 }
+    let room = s.h - edge - ACCOUNT_HEAD - ACCOUNT_BAR - ACCOUNT_CONNECT
+    if s.account_menu.searching { room -= ACCOUNT_SEARCH }
+    std.num.clamp(room / ACCOUNT_ROW, 1, 7)
+}
+
+priv fn account_slots(s: App) -> i64 {
+    std.num.clamp(s.account_menu.rows.len().to_i64(), 1, account_capacity(s))
+}
+
+priv fn account_top(s: App) -> i64 {
+    std.num.clamp(s.menu_scroll, 0, std.num.max(0, s.account_menu.rows.len().to_i64() - account_capacity(s)))
+}
+
+priv fn show_account_row(mut s: App, row: i64) {
+    let top = account_top(s)
+    let count = account_capacity(s)
+    if row < top { s.menu_scroll = std.num.max(0, row) }
+    else if row >= top + count { s.menu_scroll = row - count + 1 }
+}
+
+priv fn filter_accounts(mut s: App) {
+    let query = s.account_menu.search.fields[0].trim().lower()
+    let count = if s.demo_only { 1u64 } else { account_total(s) }
+    s.account_menu.rows.clear()
+    s.menu_scroll = 0
+    s.menu_choice = -1
+    for i in 0..count {
+        if !query.is_empty() && !account_email(s, i).ascii_lower_str().contains(query) &&
+            !profile_name(s, i).lower().contains(query) { continue }
+        s.account_menu.rows.push(i)
+    }
+    if query.is_empty() { show_account_row(mut s, s.accounts.book.current.to_i64()) }
+    else if !s.account_menu.rows.is_empty() { s.menu_choice = 0 }
+}
+
+priv fn open_account_picker(mut s: App) {
+    s.account_menu = AccountPicker { searching: account_total(s) > 4 }
+    filter_accounts(mut s)
+}
+
+priv fn account_search(mut s: App, clear: bool) {
+    s.account_menu.searching = true
+    if clear {
+        s.account_menu.search = Form { fields: [""] }
+        filter_accounts(mut s)
+    } else { focus_field(mut s.account_menu.search, 0, true) }
+}
+
+priv fn cycle_account(s: App, backward: bool) -> Action {
+    let n = account_total(s)
+    if n < 2 { return .Account }
+    let current = s.accounts.target ?? s.accounts.book.current
+    .UseAccount(if backward { (current + n - 1) % n } else { (current + 1) % n })
+}
+
+priv fn account_keys(mut s: App, key: i64) -> Action {
+    let rows = s.account_menu.rows.len().to_i64()
+    let commands = account_commands(s)
+    let count = rows + commands.len().to_i64()
+    if count == 0 { return .Dismiss }
+    if key == 13 && s.menu_choice < 0 && rows > 0 && !s.account_menu.search.fields[0].trim().is_empty() {
+        return .UseAccount(s.account_menu.rows[0])
+    }
+    if key == 13 && s.menu_choice >= 0 && s.menu_choice < count {
+        if s.menu_choice < rows { return .UseAccount(s.account_menu.rows[s.menu_choice.to_u64()]) }
+        return commands[(s.menu_choice - rows).to_u64()].action
+    }
+    let focus = s.menu_choice
+    let size = account_capacity(s)
+    if key == DOWN { s.menu_choice = (focus + 1) % count }
+    else if key == UP { s.menu_choice = if focus <= 0 { count - 1 } else { focus - 1 } }
+    else if key == HOME { s.menu_choice = 0 }
+    else if key == END { s.menu_choice = std.num.max(0, rows - 1) }
+    else if key == PAGE_UP { s.menu_choice = std.num.max(0, focus - size) }
+    else if key == PAGE_DOWN { s.menu_choice = std.num.max(0, std.num.min(rows - 1, focus + size)) }
+    if s.menu_choice >= 0 && s.menu_choice < rows { show_account_row(mut s, s.menu_choice) }
+    .None
+}
+
+priv fn account_input(mut s: App, input: Input, insert: str) -> Action needs { Window } {
+    let key = input.key
+    let ctrl = input.mods & CTRL != 0
+    let chord = Chord { key, mods: input.mods & (CTRL | SHIFT | ALT) }
+    if key == 27 || ctrl && key == 119 || input.kind == KEY && key != 0 && binding_for(s, "account") == chord { return .Dismiss }
+    if key == 9 { return account_keys(mut s, if input.mods & SHIFT != 0 { UP } else { DOWN }) }
+    if ctrl && key == 102 { account_search(mut s, false); return .None }
+    if key == 13 || key == UP || key == DOWN || key == PAGE_UP || key == PAGE_DOWN ||
+        (key == HOME || key == END) && (ctrl || s.account_menu.search.fields[0].is_empty()) {
+        return account_keys(mut s, key)
+    }
+    if !s.account_menu.searching && (insert.is_empty() || ctrl) { return .None }
+    let previous = s.account_menu.search.fields[0].clone()
+    let range = selection(s.account_menu.search)
+    if previous.len() - (range.end - range.start) + insert.len() > 512 { return .None }
+    if edit_key(mut s.account_menu.search, input, insert, false) && s.account_menu.search.fields[0] != previous {
+        s.account_menu.searching = true
+        filter_accounts(mut s)
+    }
+    .None
+}
+
+priv fn scroll_accounts(mut s: App, delta: i64) -> bool {
+    let top = account_top(s)
+    s.menu_scroll = top + (if delta > 0 { 1 } else { -1 })
+    s.menu_scroll = account_top(s)
+    s.menu_choice = -1
+    top != s.menu_scroll
+}
+
+// The native LRU already bounds decoded thumbnails. Reuse it for only the
+// visible rows, outside the paint loop, with keys disjoint from contacts.
+priv fn account_face_key(i: u64) -> i32 { 8192 + i.to_i32() }
+
+priv fn load_account_faces(mut s: App) needs { Platform } {
+    if s.accounts.key.is_empty() || s.files.busy { return }
+    if s.sync.active is .Some(job) { if job.request.streaming { return } }
+    let top = account_top(s).to_u64()
+    let end = std.num.min(s.account_menu.rows.len(), top + account_capacity(s).to_u64())
+    let changed = false
+    let visible: Vec<u64> = []
+    for row in top..end {
+        let i = s.account_menu.rows[row]
+        if i == s.accounts.book.current { continue }
+        let profile = s.accounts.book.items[i]
+        if profile.face == 0 { continue }
+        visible.push(i)
+        if s.account_menu.loaded.contains(i) { continue }
+        if Platform.profile(profile.directory) == 1 {
+            changed = true
+            if open_storage(profile.login.storage) { let _ = load_face(profile.face - 1, profile.stamp, account_face_key(i)) }
+        }
+    }
+    if changed { let _ = resume_profile(s.accounts.book.items[s.accounts.book.current]) }
+    s.account_menu.loaded = move visible
+}

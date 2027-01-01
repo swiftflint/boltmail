@@ -1,0 +1,143 @@
+namespace boltmail
+
+test "profile handoff clears the sample outbox, rules and search before dispatch" {
+    provide { Platform, Network } {
+        let s = App { store: sample_account(29001080), now: 29001080, seconds: 1740064800 }
+        s.queue.push(Queued { id: "local-1", draft: Draft { text: "Offline" }, when: s.seconds + 500 })
+        s.prefs.rules.push(Preference { sender: "demo@example.com", mode: "quiet" })
+        s.undo_id = "abc"
+        toggle_search(mut s, true)
+        s.query = "the sample"
+        s.prefs.mcp = true
+        // No refresh token means that no keyring is opened by this test.
+        let root = std.json.Cursor.new(r#"{"emailAddress":"me@example.com","historyId":"100"}"#)
+        accept_profile(mut s, root, "connect")
+        assert !s.sample && s.store.account == "me@example.com"
+        assert s.sync.session_only && s.sync.verified
+        assert s.prefs.rules.is_empty() && !s.prefs.mcp && s.queue.is_empty() && !s.searching
+        assert s.store.mail.is_empty() && s.store.events.is_empty() && s.store.orders.is_empty()
+        assert s.undo_id.is_empty() && s.sync.pending.len() == 1
+        assert s.sync.pending[0].task == .Labels && seed_job(s.sync.pending[0])
+        assert s.sync.background.is_empty() && welcome_screen(s) == .Syncing
+        assert s.store.history == "100"
+    }
+}
+
+test "wrong account cannot run pending jobs in the original mailbox" {
+    provide { Platform, Network } {
+        let s = App { sample: false, bound: "first@example.com", store: Store { account: "first@example.com" } }
+        let root = std.json.Cursor.new(r#"{"emailAddress":"other@example.com","historyId":"100"}"#)
+        accept_profile(mut s, root, "resume")
+        assert s.store.account == "first@example.com" && s.sync.paused && !s.sync.verified
+        assert pick_request(mut s).is_none() && s.popup == .Connect
+    }
+}
+
+test "a retired or missing desktop client cannot refresh a mailbox" {
+    provide { Platform } {
+        for id in ["", "retired.apps.googleusercontent.com"] {
+            let s = App { sample: false, seconds: 1234 }
+            s.sync.client.id = id.clone()
+            s.sync.refresh = "fixture"
+            request_folder(mut s)
+            assert pick_request(mut s).is_none() && s.sync.paused
+            assert s.sync.pending.len() == 1 && s.sync.pending[0].task == .Folder
+        }
+    }
+}
+
+test "an expired access token refreshes once ahead of the same request" {
+    provide { Platform } {
+        let s = App { sample: false, seconds: 1234 }
+        s.sync.client = Client { id: "owner.apps.googleusercontent.com", personal: true }
+        s.sync.refresh = "fixture"
+        request_folder(mut s)
+        let first = pick_request(mut s) ?? return assert_failed()
+        assert first.task == .Refresh && s.sync.pending.len() == 1
+        let token = std.json.Cursor.new(r#"{"access_token":"fake-access","expires_in":3600}"#)
+        assert accept_token(mut s, token, .None)
+        let next = pick_request(mut s) ?? return assert_failed()
+        assert next.task == .Folder && s.sync.expires == 4834
+        assert s.sync.pending.is_empty() && s.sync.refresh == "fixture"
+        assert transport_kind(.Unsubscribe) == 4 && !google_api(.Unsubscribe)
+        assert transport_kind(.Carrier) == 3 && !google_api(.Carrier)
+    }
+}
+
+test "optimistic actions roll back on rejection and an ambiguous send remains held" {
+    let s = App { sample: false, store: Store { account: "me@example.com" } }
+    let message = parse_gmail(std.json.Cursor.new(server_message("msg1", "Hi")), 0, false) ?? return assert_failed()
+    s.store.mail.push(move message.mail)
+    apply_change(mut s, 0, .Trash, true)
+    assert s.store.mail[0].flags.trash
+    let job = s.sync.pending.remove(0)?
+    reject_job(mut s, job, 403)
+    assert !s.store.mail[0].flags.trash
+    s.queue.push(Queued { id: "msg", when: 0, draft: Draft { text: "Held" }, held: true })
+    let send = Job { task: .Send, id: "msg", request: Request { url: "" } }
+    reject_job(mut s, send, 500)
+    assert s.queue[0].held && s.sync.pending.is_empty()
+}
+
+test "cache omits full body, inline attachment contents, queued mail and OAuth state" {
+    let s = App { sample: false, store: Store { account: "me@example.com" } }
+    let m = Mail { id: "msg", sender: "A", address: "a@example.com", subject: "Subject", when: 55,
+        body: "content sentinel", loaded: true, attachments: [Attachment { id: "a1", name: "test.txt", data: "bytes sentinel" }] }
+    s.store.mail.push(m)
+    s.sync.refresh = "refresh sentinel"
+    s.store.mail.push(outgoing_row(Draft { text: "queue sentinel" }, "local-abc", "me@example.com", 91, Flags { scheduled: true }))
+    let json = cache_mailbox(s)
+    assert !json.contains("sentinel")
+    let store = std.json.decode<Store>(json)?
+    assert store.mail.len() == 1 && !store.mail[0].loaded
+    assert store.mail[0].attachments[0].id == "a1" && store.mail[0].attachments[0].data.is_empty()
+}
+
+test "disabling order detection cancels queued scans, ignores late bodies and still allows manual reads" {
+    provide { std.sys.Host, Platform, Network } {
+        let s = App { sample: false, store: sample_account(29001080) }
+        let id = s.store.mail[0].id.clone()
+        strip_body(mut s.store.mail[0])
+        supplemental_mail(mut s, true)
+        supplemental_mail(mut s, false)
+        maybe_fetch_receipt(mut s, id, false)
+        let active = s.sync.background.remove(2)?
+        s.sync.active = .Some(active.clone())
+        let retry = Job { task: .Batch, request: metadata_batch([id.clone()]), background: true, id: "orders" }
+        s.sync.pending.push(move retry)
+        settings_action(mut s, .AutoOrders)
+        supplemental_mail(mut s, true)
+        assert !s.prefs.auto_orders && s.sync.pending.is_empty()
+        assert s.sync.background.len() == 1 && s.sync.background[0].id == "subscriptions"
+        load_full(mut s, 0, .None)
+        assert s.sync.pending.len() == 1 && !s.sync.pending[0].background
+        let data = server_message(id, "Receipt")
+        finish_request(mut s, move active, Reply { status: 200, data: data.clone() })
+        assert !s.store.mail[0].loaded
+        let direct = s.sync.pending.remove(0)?
+        finish_request(mut s, move direct, Reply { status: 200, data })
+        assert s.store.mail[0].loaded
+    }
+}
+
+test "small encrypted snapshots keep sync state, headers, safety flags and attachment metadata" {
+    let s = App { store: sample_account(29001080) }
+    fill_sample(mut s.store.mail, 29001080)
+    s.store.history = "100000001"
+    s.store.mail[0].subject = "Line 1\n\"Café\" · 82% \\"
+    s.store.mail[0].misleading_link = true
+    s.store.mail[0].links.push("https://sensitive.example/")
+    s.store.mail[0].opened = true
+    s.store.mail[0].attachments.push(Attachment { id: "x", name: "文書", size: 852, mime: "text/plain", data: "NODISK" })
+    let data = cache_mailbox(s)
+    let saved = std.json.decode<Store>(data)?
+    assert !data.contains("sensitive.example") && !data.contains("NODISK")
+    assert saved.history == s.store.history && saved.account == s.store.account
+    assert saved.mail.len() == HEADER_LIMIT && saved.mail[0].subject == s.store.mail[0].subject
+    assert saved.mail[0].opened && saved.mail[0].misleading_link && !saved.mail[0].loaded
+    assert saved.mail[0].attachments[0].name == "文書" && saved.mail[0].attachments[0].mime == "text/plain"
+    assert saved.mail[0].attachments[0].size == 852 && saved.mail[0].attachments[0].data.is_empty()
+    assert s.store.mail[0].loaded && !s.store.mail[0].body.is_empty() && s.store.mail[0].links.len() > 0
+    assert saved.mail[500].flags == s.store.mail[500].flags && saved.mail[500].labels == s.store.mail[500].labels
+    assert saved.orders.len() == s.store.orders.len() && saved.events.len() == s.store.events.len()
+}

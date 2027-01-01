@@ -1,0 +1,665 @@
+namespace boltmail
+
+// Sample data is opt-in. A signed-out or locked window never has a
+// mailbox underneath it, even for the first paint or after signing out.
+priv fn open_account(mut s: App, full: bool) needs { std.sys.Env, Platform } {
+    if s.demo_only {
+        s.store = sample_account(s.now)
+        sample_calendars(mut s)
+        sample_silence(mut s)
+        if full { fill_sample(mut s.store.mail, s.now) }
+        return
+    }
+    s.welcome = .Main
+    s.saved_indexes = has_saved_indexes()
+    configure_client(mut s)
+    restore_account(mut s)
+    if s.sample && s.bound.is_empty() { load_device_client(mut s) }
+}
+
+priv fn configure_client(mut s: App) needs { std.sys.Env, Platform } {
+    if s.demo_only { return }
+    let logo = std.sys.Env.var_non_empty("BOLTMAIL_LOGO_TOKEN") ?? ""
+    if logo.starts_with("pk_") && logo.len() < 200 && safe_header(logo) { s.photos.logo_key = move logo }
+    let topic = std.sys.Env.var_non_empty("BOLTMAIL_PUBSUB_TOPIC") ?? ""
+    let subscription = std.sys.Env.var_non_empty("BOLTMAIL_PUBSUB_SUBSCRIPTION") ?? ""
+    s.sync.push.config = push_config(topic, subscription)
+    s.sync.shippo = std.sys.Env.var_non_empty("BOLTMAIL_SHIPPO_TOKEN") ?? ""
+}
+
+priv fn restore_account(mut s: App) needs { Platform } {
+    if s.demo_only { return }
+    let session = read_slot(SESSION)
+    if session != "connected" && session != "renewed" { return }
+    s.accounts.locked = has_account_book()
+    let vault = read_vault(0)
+    if (try std.json.decode<AccountKey>(vault)) is .Ok(key) {
+        let login = load_accounts(mut s, move key) ?? return locked_account(mut s)
+        hydrate_account(mut s, move login)
+        standby_init(mut s)
+        return
+    }
+    let credential = std.json.decode<Credential>(vault) ?? return locked_account(mut s)
+    if !email_address(credential.account) || credential.refresh.is_empty() ||
+        Platform.profile("") != 1 || Platform.mailbox(credential.bucket) != 1 || !open_storage(credential.storage) { locked_account(mut s); return }
+    if session == "renewed" {
+        // Only a previously unlocked, matching Keychain item can open this
+        // replacement. Never silently use its stale token if the file is lost.
+        let update = std.json.decode<Credential>(read_slot(RENEWAL)) ?? return locked_account(mut s)
+        if !update.account.eq_ignore_ascii_case(credential.account) || update.client.id != credential.client.id ||
+            update.refresh.is_empty() { locked_account(mut s); return }
+        credential.refresh = move update.refresh
+        credential.imap = update.imap
+        credential.can_imap = update.can_imap
+        credential.photo_grants = update.photo_grants
+        credential.live_topic = move update.live_topic
+    }
+    s.accounts.locked = false
+    hydrate_account(mut s, move credential)
+}
+
+priv fn hydrate_account(mut s: App, move credential: Credential) needs { Platform } {
+    s.sample = false
+    s.welcome = .Off
+    s.bound = credential.account.clone()
+    s.sync.push.granted = !credential.live_topic.is_empty() && credential.live_topic == s.sync.push.config.topic
+    s.photos.scopes = credential.photo_grants
+    // Older versions distinguished a granted scope from an enabled mode.
+    s.sync.imap = !external_client(credential.client) && (credential.imap || credential.can_imap)
+    // Never use credentials copied from an older app build, including a
+    // refresh in the background. Keep local data until the owner reconnects.
+    let personal = usable_client(credential.client)
+    if personal {
+        s.sync.client = move credential.client
+        s.sync.refresh = move credential.refresh
+    }
+    s.sync.storage = move credential.storage
+    s.sync.bucket = move credential.bucket
+    s.sync.email = credential.account.clone()
+    s.prefs = std.json.decode<Preferences>(read_slot(SETTINGS)) ?? Preferences {}
+    s.keys.menu_dirty = true
+    restore_intelligence(mut s)
+    restore_receipts(mut s)
+    s.photos.ask_contacts = s.prefs.contact_photos
+    s.store = Store { account: credential.account }
+    if s.prefs.keep_cache {
+        if (try std.json.decode<Store>(read_slot(CACHE))) is .Ok(saved) {
+            if saved.account == s.bound { s.store = move saved }
+        }
+    }
+    if s.prefs.keep_cache && restore_library(mut s) && (s.library.book.complete || !s.library.entries.is_empty()) {
+        // Never gate a saved inbox on the next network round trip. Even a
+        // partial checkpoint can open cached messages with Gmail offline.
+        s.seed.background = !s.library.book.complete
+        if s.sync.subject.is_empty() { s.sync.subject = s.library.book.subject.clone() }
+        let lost: Vec<str> = []
+        for m in s.store.mail {
+            let at = s.library.lookup.get_str(m.id) ?? continue
+            if s.library.entries[at].removed { lost.push(m.id.clone()) }
+        }
+        if !lost.is_empty() { s.store.mail.retain { m => !lost.contains(m.id) } }
+        s.store.mail.retain { m => s.library.lookup.contains(m.id) }
+        for m in mut s.store.mail {
+            let i = s.library.lookup.get_str(m.id) ?? continue
+            overlay_ref(mut m, expand_ref(s.library, i))
+        }
+    } else {
+        s.store.mail.clear()
+        s.welcome = .Syncing
+    }
+    restore_photos(mut s)
+    prepare_contact_cache(mut s)
+    reserve_headers(mut s, 0)
+    restore_queue(mut s)
+    if (try std.json.decode<Recovery>(read_slot(RECOVERY))) is .Ok(item) {
+        restore_editors(mut s, move item)
+    }
+    s.staged = active_parts(s)
+    resume_countdown(mut s)
+    if !personal {
+        s.sync.paused = true
+        s.sync.next_sync = 0
+        s.seed.reconnect = true
+        s.seed.issue = "Set up your own Google client to resume sync."
+        open_client_setup(mut s)
+        return
+    }
+    let job = Job { task: .Profile, request: Request { url: "$GMAIL/profile" }, id: "resume" }
+    enqueue(mut s, move job)
+}
+
+priv fn locked_account(mut s: App) {
+    s.bound = "locked"
+    s.error = if onboarding(s) { "" } else { "Unlock your system keyring and try again." }
+    s.popup = .Connect
+}
+
+priv fn remember_account(mut s: App) -> bool needs { Platform } {
+    if s.sync.refresh.is_empty() || s.sync.email.is_empty() { return false }
+    let existing = !s.sync.storage.is_empty() && !s.sync.session_only
+    if s.sync.storage.is_empty() { s.sync.storage = random_key() ?? return false }
+    if !open_storage(s.sync.storage) { return false }
+    let credential = current_credential(s)
+    if !s.accounts.key.is_empty() { return replace_login(mut s, move credential) }
+    if !save_credential(std.json.encode(credential)) {
+        // A saved account can be readable while its keyring item is
+        // temporarily read-only. Seal only the verified replacement grant
+        // under the original storage key. Never persist a session-only login.
+        if !existing { return false }
+        let session = read_slot(SESSION)
+        if session != "connected" && session != "renewed" { return false }
+        credential.storage = ""
+        credential.client.secret = ""
+        return save_slot(RENEWAL, std.json.encode(credential)) &&
+            (session == "renewed" || save_slot(SESSION, "renewed"))
+    }
+    if !s.staged.is_empty() && Platform.keep_files() != 1 { return false }
+    if !save_slot(SESSION, "connected") { return false }
+    let _ = save_slot(RENEWAL, "")
+    true
+}
+
+priv fn save_account(mut s: App) needs { Platform } {
+    if !checkpoint_account(mut s) { notice(mut s, "Couldn’t update the encrypted cache") }
+}
+
+priv fn checkpoint_account(mut s: App) -> bool needs { Platform } {
+    s.sync.next_cache = 0
+    s.sync.dirty = false
+    if s.demo_only || s.sample || s.sync.session_only || s.sync.storage.is_empty() { return true }
+    let ok = save_slot(SETTINGS, std.json.encode(s.prefs))
+    ok = save_photo_index(mut s) && ok
+    ok = save_annotations(mut s) && ok
+    ok = save_receipts(mut s) && ok
+    if s.prefs.keep_cache {
+        if local_mail(s) && !s.library.transient && !s.library.broken {
+            sync_working_set(mut s)
+            s.library.book.history = s.store.history.clone()
+            ok = flush_headers(mut s) && commit_library(mut s.library) && ok
+        }
+        let data = cache_mailbox(s)
+        ok = !data.is_empty() && save_slot(CACHE, data) && ok
+    }
+    else { ok = save_slot(CACHE, "") && ok }
+    if s.store.mail.len() >= 128 { let _ = std.mem.trim_heap() }
+    ok
+}
+
+priv fn forget_account(mut s: App, retain_mail: bool) needs { Platform, Network } {
+    if s.demo_only { return }
+    // A locked roster has no selected identity. Never interpret "sign out"
+    // as permission to erase every other account or its original root.
+    if s.sample && has_account_book() {
+        dismiss(mut s)
+        s.error = "Unlock your accounts before signing out."
+        return
+    }
+    let outgoing = s.accounts.book.current
+    let adjacent = if outgoing > 0 { outgoing - 1 } else { 1u64 }
+    if standby_writing(s.accounts, adjacent) || standby_writing(s.accounts, outgoing) ||
+        (adjacent < s.accounts.background.boxes.len() && s.accounts.background.boxes[adjacent].writing) {
+        dismiss(mut s)
+        notice(mut s, "Another account is finishing a request. Try again shortly.")
+        return
+    }
+    if retain_mail && !save_for_sign_in(mut s) {
+        dismiss(mut s)
+        notice(mut s, "Couldn’t save the index. Unlock the keyring and try again.")
+        return
+    }
+    let remaining = s.accounts.book.items.len() > 1
+    if remaining {
+        let book = s.accounts.book.clone()
+        let _ = book.items.remove(book.current) ?? return
+        if book.current > 0 { book.current -= 1 }
+        if !write_book(s.accounts.key, book, s.sync.storage) {
+            if retain_mail { let _ = release_saved_index(mut s) }
+            dismiss(mut s)
+            notice(mut s, "Couldn’t remove this login. The account is still connected.")
+            return
+        }
+        stop_standby_read(mut s.accounts, adjacent)
+        let _ = s.accounts.background.boxes.remove(outgoing) ?? PassiveMailbox {}
+        s.accounts.background.open = 0
+        s.accounts.book = move book
+    }
+    let watch = s.sync.push.granted && (s.sync.push.expires > s.seconds || fetching(s.sync, .Watch, ""))
+    revoke_clients(mut s)
+    stop_account_workers(mut s)
+    let ok = remaining || save_credential("")
+    let removed = retire_parts(mut s, true)
+    removed = forget_photos(mut s) && removed
+    removed = clear_brief_pages() && removed
+    removed = clear_calendar_pages() && removed
+    // A locked login has no selected directory. Its root can belong to
+    // a different signed-out account on a shared device.
+    if !retain_mail && !(s.saved_indexes && (s.sample || s.sync.session_only)) {
+        removed = Platform.clear_mail() == 1 && removed
+    }
+    for slot in [SETTINGS, CACHE, OUTBOX, RECOVERY, ACTIVITY, SESSION, EVENTS, MODEL_CONFIG, MODEL_NOTES, SENT_EVIDENCE, RECEIPT_CONFIG, RENEWAL] {
+        if slot == SESSION && remaining { continue }
+        if !save_slot(slot, "") { removed = false }
+    }
+    if !remaining && !s.accounts.key.is_empty() && !save_slot(ACCOUNTS, "") { removed = false }
+    let _ = Platform.unlock("")
+    let _ = Platform.mailbox("")
+    let _ = Platform.profile("")
+    let fresh = fresh_session(mut s)
+    if watch { fresh.sync.push.stop_token = std.mem.replace(mut s.sync.token, "") }
+    if remaining {
+        fresh.accounts.book = move s.accounts.book
+        fresh.accounts.key = move s.accounts.key
+    } else {
+        let discard = fresh.accounts.background.active == .Discard
+        fresh.accounts.background = Standby { active: if discard { .Discard } else { .Idle } }
+    }
+    let address = s.bound.clone()
+    s = move fresh
+    stop_watch(mut s)
+    if remaining { resume_selection(mut s) }
+    else { load_device_client(mut s); rebuild_mail(mut s); rebuild_calendar(mut s) }
+    if !removed { notice(mut s, "Signed out. Some local files could not be removed.") }
+    else if !ok { notice(mut s, "Signed out. Check your system keyring for a saved credential.") }
+    else if remaining { notice(mut s, "Signed out of $address") }
+    else { notice(mut s, "Signed out") }
+}
+
+priv fn begin_login(mut s: App) needs { Platform, Window, Network } {
+    if s.demo_only { notice(mut s, "Start Boltmail without --demo to connect"); return }
+    if s.bound == "locked" {
+        restore_account(mut s)
+        if !s.sample { dismiss(mut s); rebuild_mail(mut s); rebuild_calendar(mut s) }
+        else { s.error = "Your account is still locked. Unlock the keyring and try again." }
+        return
+    }
+    if s.sync.validating { return }
+    if !s.accounts.key.is_empty() || !s.sample && s.sync.candidate.is_some() { s.sync.reauthorizing = true }
+    if s.sync.reauthorizing && (s.sync.active.is_some() || s.sync.cancelled) {
+        s.sync.waiting_login = true
+        s.error = ""
+        return
+    }
+    if s.sync.active.is_some() || s.sync.cancelled { s.error = "Wait for the current request to finish."; return }
+    if s.sample && s.sync.candidate.is_none() && s.sync.saved_client && !usable_client(s.sync.client) {
+        load_device_client(mut s)
+        if !usable_client(s.sync.client) { return }
+    }
+    let client = login_client(s)
+    if !usable_client(client) || s.sample && !external_client(client) && !(s.sync.saved_client || s.sync.once) {
+        open_client_setup(mut s)
+        return
+    }
+    cancel_push(mut s)
+    if client.provider == "imap" {
+        if client.secret.is_empty() { end_login(mut s, "Enter your app password."); return }
+        let request = Request { url: "mailbox:connect", method: "POST", form: true, body: client.secret.clone() }
+        client.secret = ""
+        s.sync.candidate = .Some(move client)
+        s.sync.validating = true
+        s.sync.paused = false
+        s.sync.waiting_login = false
+        s.busy = "Checking incoming and outgoing mail…"
+        s.popup = .Connect
+        s.error = ""
+        s.sync.pending.insert(0, Job { task: .Exchange, request }) ?? return
+        return
+    }
+    let port = Network.listen()
+    let login = start_login(port) ?? return end_login(mut s, "Couldn’t start a local sign-in callback.")
+    if client.provider == "fastmail" { login.redirect = "http://127.0.0.1:$port${FASTMAIL_REDIRECT_PATH}" }
+    if client.provider == "microsoft" { login.redirect = "http://localhost:$port/" }
+    login.choose = s.accounts.adding.active
+    if !s.sample && !login.choose { login.hint = s.bound.clone() }
+    login.contacts = s.photos.ask_contacts
+    login.live = !s.sync.push.config.topic.is_empty()
+    let url = authorize_url(client, login)
+    if Network.submit(5, "GET", "", "", "", "") == 0 { end_login(mut s, "The sign-in listener couldn’t start."); return }
+    s.sync.login = .Some(move login)
+    s.sync.active = .Some(Job { task: .Callback, request: Request { url: "" } })
+    s.sync.validating = true
+    s.sync.paused = false
+    s.sync.cancelled = false
+    s.busy = "Signing in…"
+    s.popup = .Connect
+    s.error = ""
+    if Window.link(url) == 0 {
+        cancel_login(mut s)
+        s.error = "Couldn’t open your browser. Check your default browser and try again."
+        s.popup = .Connect
+    }
+}
+
+// A token exchange can finish before the user cancels or Gmail verifies
+// the account. Never carry grants from that attempt into a second sign-in.
+priv fn discard_unverified(mut s: App) {
+    if !s.sample { return }
+    s.sync.refresh = ""
+    s.sync.token = ""
+    s.sync.expires = 0
+    s.sync.push.granted = false
+    s.sync.imap = false
+    s.sync.subject = ""
+    s.sync.email = ""
+    s.sync.bucket = ""
+    s.photos.scopes = 0
+}
+
+priv fn end_login(mut s: App, reason: str) needs { Network } {
+    Network.cancel()
+    let candidate = std.mem.replace(mut s.sync.candidate, .None)
+    if !s.sample { s.sync.once = false }
+    s.sync.login = .None
+    s.sync.validating = false
+    s.sync.grant = .None
+    if s.accounts.adding.active {
+        s.sync.paused = s.accounts.adding.paused
+        s.accounts.adding = AddingAccount { active: true, paused: s.sync.paused }
+        s.accounts.target = .None
+    }
+    s.sync.waiting_login = false
+    if s.sync.reauthorizing && !s.sync.verified { s.sync.paused = true }
+    if !s.sync.reauthorizing {
+        s.sync.paused = !s.sample
+        s.sync.token = ""
+    }
+    s.busy = ""
+    discard_unverified(mut s)
+    s.popup = .Connect
+    if candidate is .Some(client) {
+        let back = !onboarding(s) && s.accounts.adding.active
+        if external_client(client) {
+            open_provider(mut s, client_provider_page(client), client)
+        } else if client.id == s.sync.client.id && client.secret == s.sync.client.secret {
+            show_client_setup(mut s, Client { id: client.id.clone() }, back)
+        } else { show_client_setup(mut s, client, back) }
+    }
+    s.error = reason.clone()
+}
+
+priv fn cancel_login(mut s: App) needs { Network } {
+    if !s.sample { s.sync.once = false }
+    s.sync.candidate = .None
+    s.sync.waiting_login = false
+    s.sync.grant = .None
+    if s.sync.validating {
+        Network.cancel()
+        s.sync.cancelled = s.sync.active.is_some()
+        if s.sync.reauthorizing { s.sync.pending.retain { j => j.task != .Exchange && !grant_profile(j) } }
+        else { s.sync.pending.retain { j => !(j.task is .Exchange | .Profile | .Refresh) } }
+        s.sync.login = .None
+        s.sync.validating = false
+        if !s.sync.reauthorizing || !s.sync.verified { s.sync.paused = !s.sample }
+        s.busy = ""
+        discard_unverified(mut s)
+    }
+    if s.accounts.adding.active {
+        s.sync.paused = s.accounts.adding.paused
+        s.photos.ask_contacts = s.prefs.contact_photos
+        s.accounts.adding = AddingAccount {}
+        s.accounts.target = .None
+    }
+    s.sync.reauthorizing = false
+    dismiss(mut s)
+}
+
+priv fn sign_in_exchange(mut s: App, path: str) needs { Network } {
+    let login = std.mem.replace(mut s.sync.login, .None) ?? return end_login(mut s, "Sign-in expired. Try again.")
+    let client = login_client(s)
+    let callback = if client.provider == "fastmail" { oauth_callback_code(path, login.state, true) }
+        else { callback_code(path, login.state) }
+    let code = callback ?? return end_login(mut s, "Sign-in didn’t finish. Try again when you’re ready.")
+    let request = exchange(client, login, code)
+    let aux = if client.provider == "fastmail" { FASTMAIL_SCOPES.clone() } else { login_scopes(login) }
+    s.sync.pending.insert(0, Job { task: .Exchange, request, aux }) ?? return
+}
+
+priv fn accept_token(mut s: App, root: std.json.Cursor, move requested: Option<str>) -> bool {
+    let exchange_token = requested.is_some()
+    let token = field(root, "access_token")
+    if token.is_empty() || !safe_header(token) || token.len() > 8192 { return false }
+    let refresh = field(root, "refresh_token")
+    let ttl = root.i64_or("expires_in", 3600) ?? 3600
+    let expires = s.seconds + std.num.clamp(ttl, 30, 86400)
+    // RFC 6749 §5.1 allows scope to be omitted if the grant was unchanged.
+    // Only the original exchange carries the scopes sent for this login.
+    let declared = root.get_field("scope") ?? return false
+    let scope = match declared {
+        .Some(value) => value.as_str() ?? return false,
+        .None => (requested ?? "").clone()
+    }
+    let client = if exchange_token { login_client(s) } else { s.sync.client.clone() }
+    let other = external_client(client)
+    let scopes = scope.split(" ")
+    if other && exchange_token && refresh.is_empty() { return false }
+    if client.provider == "fastmail" {
+        if !refresh.is_empty() && (refresh.len() > 8192 || !safe_header(refresh)) { return false }
+        if (exchange_token || declared.is_some()) && !scopes.contains(FASTMAIL_MAIL_SCOPE) { return false }
+    }
+    let contacts = if client.provider == "microsoft" || client.provider == "imap" && !client.carddav.is_empty() { FACE_CONTACTS }
+        else if other { 0u64 } else { photo_scopes(scopes) }
+    if !other && exchange_token && s.sync.candidate.is_some() && (refresh.is_empty() || !scopes.contains(IMAP_SCOPE)) { return false }
+    if exchange_token && s.sync.reauthorizing {
+        if refresh.is_empty() || !other && !scopes.contains(IMAP_SCOPE) { return false }
+        s.sync.grant = .Some(Reauthorization { token, refresh, expires, contacts,
+            push: !other && !s.sync.push.config.topic.is_empty() && scopes.contains(PUBSUB_SCOPE) })
+        let add = s.accounts.adding.active
+        let verify = add || !s.accounts.key.is_empty() || s.sync.candidate.is_some()
+        let profile = Job { task: .Profile, request: Request { url: if verify { USERINFO.clone() } else { "$GMAIL/profile" } },
+            id: if add { "add-identity" } else if verify { "reconnect-identity" } else { "connect" } }
+        s.sync.pending.insert(0, move profile) ?? return false
+        return true
+    }
+    if !refresh.is_empty() { s.sync.refresh = refresh }
+    else if exchange_token && s.sample { s.sync.refresh = "" }
+    s.sync.token = token
+    s.sync.expires = expires
+    if exchange_token || s.sync.verified { s.sync.retries = 0 }
+    if exchange_token {
+        s.sync.imap = !other && scopes.contains(IMAP_SCOPE)
+        s.photos.scopes = contacts
+        s.sync.push.granted = !other && !s.sync.push.config.topic.is_empty() && scopes.contains(PUBSUB_SCOPE)
+        let identify = s.sample && (s.saved_indexes || s.sync.candidate.is_some())
+        let job = Job { task: .Profile, request: Request { url: if identify { USERINFO.clone() } else { "$GMAIL/profile" } },
+            id: if identify { "identity" } else { "connect" } }
+        s.sync.pending.insert(0, move job) ?? return false
+    } else if declared.is_some() {
+        // A refresh may omit scope. If present it is authoritative, even
+        // for accounts connected before the IMAP reader was introduced.
+        s.sync.imap = !other && scopes.contains(IMAP_SCOPE)
+        s.photos.scopes = contacts
+    }
+    true
+}
+
+priv fn reindex_action(mut s: App, action: Action) {
+    if action == .ConfirmReindex {
+        if s.popup != .Reindex { return }
+        dismiss(mut s)
+    }
+    if s.sample || fetching(s.sync, .Profile, "rebuild") { return }
+    if s.sync.paused || s.sync.validating || !s.sync.verified {
+        notice(mut s, "Connect to your mailbox before re-indexing")
+        return
+    }
+    if action == .Reindex { s.popup = .Reindex; return }
+    enqueue(mut s, Job { task: .Profile, request: Request { url: "$GMAIL/profile" }, id: "rebuild" })
+}
+
+priv fn superseded_index_job(job: Job) -> bool {
+    offline_job(job) || job.task == .History || job.task == .Profile && job.id == "resync" ||
+        (job.task is .Batch | .Metadata) && job.id == "history"
+}
+
+priv fn rebuild_index(mut s: App, email: str, root: std.json.Cursor) needs { Platform } {
+    let cursor = number_or_text(root, "historyId")
+    if s.sample || !s.sync.verified || !email_address(email) || !email.eq_ignore_ascii_case(s.bound) || cursor.is_empty() {
+        notice(mut s, "Couldn’t verify your mailbox. Your index is unchanged.")
+        return
+    }
+    // The profile check is serialized with Google writes. Retire only old
+    // downloads and cursors. Keep local drafts, the outbox and user actions.
+    s.sync.pending.retain { j => !superseded_index_job(j) }
+    s.sync.background.retain { j => !superseded_index_job(j) }
+    s.sync.delta.clear()
+    s.sync.history_id = ""
+    s.sync.history_next = ""
+    s.sync.history_work = 0
+    s.sync.offline_at = 0
+    if s.settings_origin == .Reader { s.settings_origin = .Mail }
+    let total = root.i64_or("messagesTotal", 0) ?? 0
+    start_import(mut s, cursor, std.num.max(0i64, total).to_u64(), true)
+}
+
+priv fn accept_profile(mut s: App, root: std.json.Cursor, reason: str) needs { Platform, Network } {
+    let email = field(root, "emailAddress")
+    if reason == "rebuild" { rebuild_index(mut s, email, root); return }
+    if !email_address(email) { end_login(mut s, "Google didn’t return a mailbox address."); return }
+    if !s.bound.is_empty() && !email.eq_ignore_ascii_case(s.bound) {
+        if s.sync.reauthorizing { end_login(mut s, "Choose the same Google account to continue."); return }
+        s.sync.refresh = ""
+        s.sync.verified = false
+        end_login(mut s, "This isn’t the original account. Sign out to switch.")
+        return
+    }
+    let first = s.sample
+    let returning = false
+    let consent = reason == "connect"
+    let saved_change = false
+    if consent && first && s.sync.candidate.is_some() && !s.sync.email.eq_ignore_ascii_case(email) {
+        end_login(mut s, "The account and mailbox addresses didn’t match.")
+        return
+    }
+    if consent && s.sync.reauthorizing {
+        let grant = std.mem.replace(mut s.sync.grant, .None) ?? return end_login(mut s, "Google didn’t grant full mail access.")
+        if s.sync.candidate.is_some() && !s.sync.session_only && !s.sync.storage.is_empty() {
+            if !save_client_change(mut s, grant) {
+                end_login(mut s, "Unlock your keyring to change the Google client.")
+                return
+            }
+            saved_change = true
+        }
+        s.sync.token = move grant.token
+        s.sync.refresh = move grant.refresh
+        s.sync.expires = grant.expires
+        s.photos.scopes = grant.contacts
+        s.sync.push.granted = grant.push
+        s.sync.imap = !external_client(login_client(s))
+        s.sync.reauthorizing = false
+    }
+    if first {
+        // No sample labels, rules, messages or deferred actions can cross
+        // this boundary. Only appearance choices carry over.
+        if !s.staged.is_empty() { let _ = retire_parts(mut s, true) }
+        if !s.sync.storage.is_empty() { let _ = Platform.unlock(""); s.sync.storage = "" }
+        if !s.sync.once && !select_index(mut s, email) {
+            let _ = Platform.unlock("")
+            end_login(mut s, "Couldn’t unlock saved mail. Check your keyring and try again.")
+            return
+        }
+        returning = !s.sync.storage.is_empty()
+        let prefs = Preferences { appearance: s.prefs.appearance.clone(), accent: s.prefs.accent, design: s.prefs.design, collapsed: s.prefs.collapsed,
+            ui_font: s.prefs.ui_font.clone(), mail_font: s.prefs.mail_font.clone(),
+            detailed: s.prefs.detailed, opaque: s.prefs.opaque, reduce_motion: s.prefs.reduce_motion, contact_photos: s.prefs.contact_photos }
+        s.prefs = move prefs
+        s.keys.menu_dirty = true
+        s.agents = AgentState {}
+        s.conversation = Conversation {}
+        s.waiting = WaitingList { stale: true }
+        s.replies = ReplyBatch {}
+        s.store = Store { account: email.clone() }
+        s.queue.clear()
+        s.receipts = Receipts { cancelled: s.receipts.cancelled }
+        s.lists.clear()
+        s.plans.clear()
+        s.paid = true
+        s.sub_pages = SubscriptionPages {}
+        s.list_scan = ListScan {}
+        s.form = Form {}
+        s.draft = Draft {}
+        s.aid = ComposeAid {}
+        s.sheet = ComposeSheet {}
+        s.view_cache = ScheduleView {}
+        s.picks = Selection {}
+        s.finder = Finder {}
+        s.tabs.clear()
+        s.tab = 0
+        s.recovery_due = 0
+        s.sync.pending.clear()
+        s.sync.background.clear()
+        s.sync.meeting = ""
+        s.sync.meeting_calendar = ""
+        s.sync.meet_due = 0
+        s.current = 0
+        s.sample = false
+        s.welcome = .Off
+        s.welcome_focus = .None
+        reset_selection(mut s)
+        set_folder(mut s, .Inbox)
+        rebuild_calendar(mut s)
+    }
+    if consent && s.sync.candidate is .Some(client) {
+        s.sync.client = client.clone()
+        s.sync.candidate = .None
+    }
+    s.sync.validating = false
+    s.sync.verified = true
+    s.sync.retries = 0
+    s.sync.paused = false
+    s.sync.email = email.clone()
+    s.bound = email.clone()
+    process_warmed_mail(mut s)
+    history_ok(mut s, true)
+    s.sync.next_carrier = s.seconds + 600
+    if consent {
+        let transient = s.sync.once
+        s.sync.once = false
+        let saved = !transient && (saved_change || remember_account(mut s))
+        s.sync.session_only = !saved && s.accounts.key.is_empty()
+        dismiss(mut s)
+        if !saved && !s.sync.session_only { notice(mut s, "Couldn’t save the new login. Check available storage.") }
+        else if transient { notice(mut s, "Connected for this session only") }
+        else if s.sync.session_only { notice(mut s, "Connected for this session. Unlock your system keyring to save.") }
+        else { notice(mut s, "Connected to $email") }
+    }
+    if consent {
+        s.prefs.contact_photos = s.photos.ask_contacts && s.photos.scopes & (FACE_CONTACTS | FACE_OTHERS) != 0
+        apply_contact_grant(mut s)
+    }
+    if returning && !s.sync.session_only && !reopen_index(mut s) {
+        s.welcome = .Syncing
+        import_storage_error(mut s)
+        return
+    }
+    refresh_photos(mut s)
+    let cursor = number_or_text(root, "historyId")
+    if reason == "resume" || reason == "resync" || returning { check_latest(mut s) }
+    let stale = reason == "resync" || (returning || !first) && s.store.history.is_empty() && !s.library.entries.is_empty()
+    if !s.library.book.complete || s.library.broken || stale || importing(s) {
+        let total = root.i64_or("messagesTotal", 0) ?? 0
+        if stale { reconcile_index(mut s, cursor) }
+        start_import(mut s, cursor, std.num.max(0i64, total).to_u64(), first && (!returning || s.sync.session_only))
+        if s.seed.background && s.store.history != cursor { request_history(mut s, "") }
+        return
+    }
+    if !s.store.history.is_empty() && s.store.history != cursor { request_history(mut s, "") }
+    else { s.store.history = cursor }
+    get_labels(mut s)
+    after_import(mut s)
+}
+
+priv fn reset_selection(mut s: App) {
+    s.alerts = AlertState {}
+    s.arrivals = Arrivals {}
+    s.error = ""
+    s.toast = ""
+    s.undo_id = ""
+    s.time_undo = TimeUndo {}
+    s.sync.shifted.clear()
+    s.undo_send = ""
+    s.undo_label = ""
+    s.toast_end = 0
+    s.recovery_due = 0
+    s.edit_source = ""
+    s.event = 0
+    s.order = 0
+}

@@ -1,0 +1,32 @@
+namespace boltmail
+
+// A new-message batch can include the entire MIME payload. A subject
+// like “An update” and a greeting in the preview give us no shipping
+// signal. Check text parts only, leaving HTML layout to the cached read.
+priv fn parcel_payload(c: std.json.Cursor, depth: u64) -> bool {
+    if depth > 12 || !field(c, "filename").is_empty() { return false }
+    let kind = field(c, "mimeType").ascii_lower_str()
+    if kind == "text/plain" || kind == "text/html" {
+        let body = sub(c, "body")
+        if !field(body, "attachmentId").is_empty() { return false }
+        let source = text_part(body) ?? return false
+        let text = bounded(source, 98304).ascii_lower_str()
+        return text.contains("parceldelivery") || text.contains("ordernumber") || text.contains("trackingnumber") ||
+            text.contains("delivery") || text.contains("shipped") || text.contains("undelivered") || delivery_text(text)
+    }
+    if !kind.starts_with("multipart/") && !kind.is_empty() { return false }
+    let children = sub(c, "parts")
+    for _ in 0..64 {
+        let child = children.next_elem() ?? break
+        if child is .Some(part) {
+            if parcel_payload(part, depth + 1) { return true }
+        } else { break }
+    }
+    false
+}
+
+priv fn probe_delivery(mut s: App, m: Mail, payload: std.json.Cursor) {
+    if s.sample || !s.prefs.auto_orders || !m.verified || m.auth_failed || m.flags.sent || m.flags.trash ||
+        m.flags.spam || m.flags.draft || m.report || delivery_candidate(m) || parsed_receipt(s, m.id) { return }
+    if parcel_payload(payload, 0) { maybe_fetch_receipt(mut s, m.id, false) }
+}

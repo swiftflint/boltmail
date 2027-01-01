@@ -1,0 +1,110 @@
+namespace boltmail
+
+test "native PKCE uses a fresh verifier, independent state and S256" {
+    provide { Platform } {
+        let login = start_login(55023) ?? return assert_failed()
+        assert login.verifier.len() == 43 && login.state != login.verifier
+        assert pkce("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk") == .Some("E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM")
+        assert !device_zone().is_empty()
+        let client = Client { id: "test.apps.googleusercontent.com", secret: "example" }
+        let url = authorize_url(client, login)
+        assert !url.contains(login.verifier) && !url.contains(client.secret) && url.contains("code_challenge_method=S256")
+        assert exchange(client, login, "code/1").body.contains("code=code%2F1")
+        assert refresh_access(client, "demo").form
+    }
+}
+
+test "OAuth loopback rejects missing or unrelated state" {
+    assert callback_code("/?code=a&state=wrong", "expected").is_none()
+    assert callback_code("/?state=s&code=4%2Fxyz", "s") == .Some("4/xyz")
+    assert callback_code("/?error=denied&state=s", "s").is_none()
+    assert callback_code("/?error=access_denied&code=a&state=s", "s").is_none()
+    assert callback_code("/elsewhere?code=4&state=s", "s").is_none()
+}
+
+test "one sign-in covers Gmail indexing without duplicate mail scopes" {
+    provide { Platform } {
+        let login = start_login(4456) ?? return assert_failed()
+        let client = Client { id: "desktop" }
+        login.hint = "reader+alias@example.test"
+        let url = authorize_url(client, login)
+        assert url.contains(encode(IMAP_SCOPE)) && !url.contains("gmail.modify")
+        assert url.contains(encode(CONTACTS_SCOPE)) && url.contains(encode(login.hint))
+        let s = App {}
+        let grant = r#"{"access_token":"sample","refresh_token":"renew","scope":"https://mail.google.com/"}"#
+        assert accept_token(mut s, std.json.Cursor.new(grant), .Some(SCOPES)) && s.sync.imap
+        let omitted = r#"{"access_token":"sample"}"#
+        assert accept_token(mut s, std.json.Cursor.new(omitted), .Some(login_scopes(login))) && s.sync.imap
+        assert s.photos.scopes & FACE_CONTACTS != 0
+        login.contacts = false
+        assert accept_token(mut s, std.json.Cursor.new(omitted), .Some(login_scopes(login))) && s.sync.imap
+        assert s.photos.scopes == FACE_PROFILE
+        let narrow = r#"{"access_token":"sample","scope":"https://www.googleapis.com/auth/gmail.modify"}"#
+        assert accept_token(mut s, std.json.Cursor.new(narrow), .Some(login_scopes(login))) && !s.sync.imap
+        assert !accept_token(mut s, std.json.Cursor.new(r#"{"access_token":"sample","scope":null}"#), .Some(SCOPES))
+        assert !s.sync.imap
+    }
+}
+
+test "an IMAP upgrade stages credentials until the same mailbox is verified" {
+    provide { Platform, Network, Window, std.sys.Host } {
+        let s = early_inbox()
+        s.sync.token = "initial"
+        s.sync.refresh = "saved"
+        s.sync.expires = s.seconds + 60
+        let book = s.library.book.count
+        activate(mut s, .Connect, Input {})
+        assert s.popup == .Connect && s.sync.reauthorizing
+        s.sync.validating = true
+        let grant = r#"{"access_token":"other","refresh_token":"replacement","scope":"https://mail.google.com/"}"#
+        assert accept_token(mut s, std.json.Cursor.new(grant), .Some(SCOPES))
+        assert s.sync.token == "initial" && s.sync.refresh == "saved" && !s.sync.imap
+        let profile = next_request(mut s) ?? return assert_failed()
+        assert profile.task == .Profile && s.sync.grant.is_some()
+        accept_profile(mut s, std.json.Cursor.new(r#"{"emailAddress":"other@example.com"}"#), "connect")
+        assert s.sync.grant.is_none() && !s.sync.imap && s.sync.verified && !s.sync.paused
+        assert s.sync.token == "initial" && s.sync.refresh == "saved"
+        assert s.library.book.count == book && s.bound == "me@example.com" && s.seed.background
+        s.sync.validating = true
+        auth_failure(mut s, 403)
+        assert !s.sync.paused && s.sync.verified && s.seed.issue.is_empty()
+        s.sync.validating = true
+        assert accept_token(mut s, std.json.Cursor.new(grant), .Some(SCOPES))
+        cancel_login(mut s)
+        assert !s.sync.paused && s.sync.verified && !s.sync.reauthorizing && !s.sync.imap && s.sync.grant.is_none()
+        assert s.sync.token == "initial" && s.sync.refresh == "saved" && s.library.book.count == book
+    }
+}
+
+test "a renewed grant resumes an existing range and explicit scope loss falls back" {
+    provide { Platform, Network, Window, std.sys.Host } {
+        let s = early_inbox()
+        let full = r#"{"access_token":"new","scope":"openid https://mail.google.com/"}"#
+        let narrow = r#"{"access_token":"basic","scope":"https://www.googleapis.com/auth/gmail.modify"}"#
+        let omitted = r#"{"access_token":"renewed"}"#
+        s.library.book.bulk_next = 3800
+        s.library.book.bulk_validity = 71
+        assert accept_token(mut s, std.json.Cursor.new(full), .None)
+        assert s.sync.imap
+        assert accept_token(mut s, std.json.Cursor.new(omitted), .None)
+        assert s.sync.imap && start_bulk_import(mut s)
+        s.seed.bulk.folders = ["All", "", ""]
+        s.seed.bulk.phase = .Examine
+        bulk_result(mut s, 200, "* 4200 EXISTS\r\n* OK [UIDVALIDITY 71] valid\r\n")
+        assert s.seed.bulk.high == 3800 && s.seed.bulk.low == 3545
+        assert accept_token(mut s, std.json.Cursor.new(narrow), .None)
+        assert !s.sync.imap && !start_bulk_import(mut s)
+    }
+}
+
+test "renewal detects full access for credentials saved before bulk indexing" {
+    provide { Platform, Network } {
+        let old = r#"{"account":"me@example.com","client":{"id":"fixture"},"refresh":"saved"}"#
+        let credential = std.json.decode<Credential>(old) ?? return assert_failed()
+        assert !credential.imap && !credential.can_imap
+        let s = early_inbox()
+        let full = r#"{"access_token":"new","scope":"https://mail.google.com/"}"#
+        assert accept_token(mut s, std.json.Cursor.new(full), .None)
+        assert s.sync.imap && start_bulk_import(mut s)
+    }
+}

@@ -1,0 +1,105 @@
+namespace boltmail
+
+// Only retain the text, nesting and server type used by DAV and autoconfig.
+// The Blood XML scanner never loads external entities.
+priv struct WireNode {
+    name: str, tag: str, parent: u64, kind: str = "", text: str = "", end: u64 = 0
+}
+
+priv fn wire_xml(source: [u8], limit: u64) -> Vec<WireNode> fails { WireError } {
+    let scanner = xml.Scanner.new()
+    let input = if source.len() >= 3 && source[0] == 0xEF && source[1] == 0xBB && source[2] == 0xBF { source[3..] } else { source }
+    scanner.push(input)
+    scanner.finish()
+    let nodes: Vec<WireNode> = []
+    let stack: Vec<u64> = []
+    loop {
+        let step = scanner.next() ?? fail WireError { code: 400 }
+        let .Token { token } = step else { break }
+        let buffer = scanner.buffer()
+        let parent = if stack.is_empty() { std.u64.MAX } else { stack[stack.len()-1] }
+        match token.kind {
+            .StartTag | .EmptyTag => {
+                if nodes.len() >= limit || stack.len() >= 128 { fail WireError { code: -3 } }
+                if parent == std.u64.MAX && !nodes.is_empty() { fail WireError { code: 400 } }
+                let name = std.text.from_utf8_slice(token.local(buffer)) ?? fail WireError { code: 400 }
+                let tag = std.text.from_utf8_slice(token.qualified(buffer)) ?? fail WireError { code: 400 }
+                let kind = if token.attr(buffer,"type") is .Some(attr) { attr.value(buffer) } else { "" }
+                let index = nodes.len()
+                nodes.push(WireNode { name,tag,parent,kind,end:index+1 })
+                if token.kind == .StartTag { stack.push(index) }
+            },
+            .EndTag => {
+                let index = stack.pop() ?? fail WireError { code: 400 }
+                let tag = std.text.from_utf8_slice(token.qualified(buffer)) ?? fail WireError { code: 400 }
+                if tag != nodes[index].tag { fail WireError { code: 400 } }
+                let end = nodes.len()
+                nodes[index].end = end
+            },
+            .Text | .Cdata => {
+                let value = if token.kind == .Text { xml.decode(token.content(buffer)) }
+                    else { std.text.from_utf8_slice(token.content(buffer)) ?? fail WireError { code: 400 } }
+                if parent != std.u64.MAX { nodes[parent].text.push(value) }
+                else if !value.trim().is_empty() { fail WireError { code: 400 } }
+            },
+            .Declaration => fail WireError { code: 400 },
+            _ => {}
+        }
+    }
+    if !stack.is_empty() || nodes.is_empty() { fail WireError { code: 400 } }
+    move nodes
+}
+
+priv fn xml_field(nodes: Vec<WireNode>, parent: u64, key: str, direct: bool) -> str {
+    for i in parent+1..nodes[parent].end {
+        if nodes[i].name == key && (!direct || nodes[i].parent == parent) { return nodes[i].text.trim() }
+    }
+    ""
+}
+
+priv fn discovered_host(nodes: Vec<WireNode>, parent: u64, domain: str, smtp: bool) -> str {
+    let tag = if smtp { "outgoingServer" } else { "incomingServer" }
+    let kind = if smtp { "smtp" } else { "imap" }
+    for i in parent+1..nodes[parent].end {
+        if nodes[i].parent != parent || nodes[i].name != tag || nodes[i].kind != kind { continue }
+        let host = xml_field(nodes,i,"hostname",true).replace("%EMAILDOMAIN%",domain)
+        let port = std.num.parse_u64(xml_field(nodes,i,"port",true)) ?? continue
+        if host.contains(":") || !server_field(host) || port == 0 || port > 65535 { continue }
+        let upgrade = if smtp { port == 25 || port == 587 } else { port == 143 }
+        let expected = if upgrade { "STARTTLS" } else { "SSL" }
+        if xml_field(nodes,i,"socketType",true) == expected { return "$host:$port" }
+    }
+    ""
+}
+
+priv fn server_settings(raw: [u8], domain: str) -> str fails { WireError } {
+    let nodes = wire_xml(raw,4000)?
+    for i in 0..nodes.len() {
+        if nodes[i].name != "emailProvider" { continue }
+        let matches = for k in i+1..nodes[i].end {
+            if nodes[k].parent == i && nodes[k].name == "domain" && nodes[k].text.trim().eq_ignore_ascii_case(domain) { break true }
+        } else { false }
+        if !matches { continue }
+        let incoming = discovered_host(nodes,i,domain,false)
+        let outgoing = discovered_host(nodes,i,domain,true)
+        if !incoming.is_empty() && !outgoing.is_empty() {
+            return "{\"incoming\":${quote(incoming)},\"outgoing\":${quote(outgoing)}}"
+        }
+    }
+    fail WireError { code: 404 }
+}
+
+priv fn discover_servers(r: ProviderCall) -> str needs { WireIO,Platform } fails { WireError } {
+    let session = HttpSession {}
+    defer { close_session(mut session) }
+    let domain = r.client.id
+    if !server_field(domain) || domain.contains(":") || !domain.contains(".") || ics_digits(domain.replace(".","")) {
+        fail WireError { code: 400 }
+    }
+    for url in ["https://autoconfig.$domain/mail/config-v1.1.xml", "https://$domain/.well-known/autoconfig/mail/config-v1.1.xml"] {
+        let res = wire_http(mut session, r.job,"GET",url,WireHeaders {},"") ?? continue
+        let config = server_settings(res.data,domain) ?? continue
+        return move config
+    }
+    fail WireError { code: 404 }
+}

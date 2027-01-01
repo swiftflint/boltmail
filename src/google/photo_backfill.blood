@@ -1,0 +1,101 @@
+namespace boltmail
+
+// The cursor belongs to the library. Replacing an index or switching
+// accounts also discards its decrypted header page.
+priv struct PhotoScan { cursor: u64 = 0, file: u32 = 0, headers: str = "", next: i64 = 0 }
+
+// Only cache definitive public misses. A failed connection must never
+// suppress another attempt on the next launch.
+priv fn photo_miss(mut s: App, job: PhotoRequest, status: i32) needs { Platform } {
+    let absent = status == 404
+    let until = s.seconds + (if absent { 86400 } else { 900 })
+    s.photos.failed.put(job.key.clone(), until)
+    if status < 0 || status == 429 || status >= 500 {
+        s.library.photo_scan.next = Platform.millis() + 30000
+    }
+    if absent && job.rank < 2 && photo_disk(s) && s.photos.book.misses.len() < PHOTO_MISS_LIMIT {
+        s.photos.book.misses.push(MissingPhoto { key: job.key.clone(), until })
+        s.photos.changed = true
+    }
+}
+
+priv fn apply_photo_misses(mut s: App) {
+    // Restore after the contact directory so an old Gravatar miss can
+    // never suppress a newly available Google contact photo.
+    let live: Vec<MissingPhoto> = []
+    for miss in s.photos.book.misses {
+        let rank = if miss.key.starts_with("@") { 0u64 } else { 1u64 }
+        if miss.until <= s.seconds || miss.until > s.seconds + 86400 || !photo_allowed(s, rank) ||
+            s.photos.sources.contains_str(miss.key) { continue }
+        s.photos.failed.put(miss.key.clone(), miss.until)
+        live.push(MissingPhoto { key: miss.key.clone(), until: miss.until })
+    }
+    if live.len() != s.photos.book.misses.len() { s.photos.changed = true }
+    s.photos.book.misses = move live
+}
+
+priv fn scanning_photos(s: App) -> bool {
+    photo_disk(s) && local_mail(s) && !s.demo_only && !s.library.transient && !s.library.broken &&
+        s.welcome != .Syncing && s.library.book.account == s.bound && s.store.account == s.bound &&
+        s.sync.verified && !s.sync.paused && !s.sync.validating && !s.sync.token.is_empty() &&
+        s.seconds < s.sync.expires - 20 && s.photos.directory_ready && !s.photos.cancelled &&
+        s.photos.active.is_none() && s.photos.pending.is_empty() &&
+        (s.prefs.public_photos || company_icons_enabled(s)) && s.photos.lookup.len() < PHOTO_LIMIT &&
+        s.photos.failed.len() < PHOTO_MISS_LIMIT && s.library.photo_scan.cursor < s.library.entries.len()
+}
+
+priv fn header_photo(mut s: App, m: Mail) -> bool needs { Platform } {
+    if !can_read_part(m) || m.auth_failed || m.misleading_link { return false }
+    let sent = m.flags.sent
+    if !sent && !m.verified { return false }
+    let key = if sent {
+        let comma = m.recipient.find(",") ?? m.recipient.len()
+        parse_sender(m.recipient[0..comma]).1.ascii_lower_str()
+    } else { m.address.ascii_lower_str() }
+    if key.is_empty() || key.eq_ignore_ascii_case(s.bound) || s.photos.lookup.contains_str(key) || !email_address(key) { return false }
+    let domain = sender_domain(key)
+    let local = !mark_for(domain).is_empty()
+    let contact = s.photos.sources.contains_str(key)
+    let public = !sent && s.prefs.public_photos && !local
+    if (contact || public) && (s.photos.failed.get_str(key) ?? 0) <= s.seconds {
+        let _ = resolve_portraits(mut s, [PhotoNeed { key: key.clone(), cached: false, external: public }])
+        if !s.photos.pending.is_empty() { return true }
+    }
+    if local || !company_icons_enabled(s) || sent && (contact || !s.photos.logo_key.is_empty()) { return false }
+    let logo = "@$domain"
+    if s.photos.lookup.contains_str(logo) { return false }
+    external_photo(mut s, PhotoNeed { key: move logo, cached: false, external: true, company: move domain })
+    !s.photos.pending.is_empty()
+}
+
+// One page in memory and at most one network job per idle slice. Revisit
+// the same row after a lookup to try the domain if no portrait was found.
+priv fn scan_photo_headers(mut s: App) needs { Platform } {
+    let start = Platform.millis()
+    let first = s.library.photo_scan.cursor
+    let end = std.num.min(first + 96, s.library.entries.len())
+    s.library.photo_scan.next = start + 10
+    while s.library.photo_scan.cursor < end {
+        let i = s.library.photo_scan.cursor
+        if i > first && (i - first) % 4 == 0 && Platform.millis() >= start + 2 { break }
+        let row = s.library.entries[i]
+        s.library.photo_scan.cursor += 1
+        if row.removed || row.file == 0 || row.flags.spam || row.flags.trash || row.flags.draft || row.flags.scheduled ||
+            row.group.to_u64() >= FOCUS.len() || FOCUS[row.group.to_u64()] == .Review { continue }
+        if s.library.photo_scan.file != row.file {
+            s.library.photo_scan.file = row.file
+            s.library.photo_scan.headers = library_read(s.library, MAIL_HEADERS + row.file.to_i32())
+        }
+        let m = cached_header(s.library.photo_scan.headers, expand_ref(s.library, i)) ?? continue
+        if header_photo(mut s, m) {
+            s.photos.background = s.photos.pending[0].key.clone()
+            s.library.photo_scan.cursor = i
+            s.library.photo_scan.next = Platform.millis() + 100
+            return
+        }
+    }
+    if s.library.photo_scan.cursor >= s.library.entries.len() {
+        s.library.photo_scan.headers = ""
+        s.library.photo_scan.file = 0
+    }
+}

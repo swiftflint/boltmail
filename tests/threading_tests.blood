@@ -1,0 +1,351 @@
+namespace boltmail
+
+priv fn proxy_letter(n: u64) -> Mail {
+    let mine = n % 2 == 1
+    let m = sample_message("p$n", if mine { "Alex" } else { "Sam Rivers" },
+        if mine { "me@example.test" } else if n < 3 { "sam_at_example.net_private@duck.com" } else { "sam@example.net" },
+        if n == 0 { "Did the studio fees reach you?" } else { "Re: Did the studio fees reach you?" },
+        "Message $n", "Body $n", 31000000 + (n * 8).to_i64(), n == 2, false)
+    m.recipient = if mine { "Sam Rivers <sam@example.net>" } else if n < 3 { "private@duck.com" } else { "me@example.test" }
+    m.flags.sent = mine
+    if n > 0 { m.in_reply_to = "<p${n - 1}@example.com>" }
+    move m
+}
+
+test "A six-message exchange through Duck and a direct reply is one row with the original reply route" {
+    let s = App { store: Store { account: "me@example.test" } }
+    for i in [3u64, 1, 4, 5, 0, 2] {
+        let m = proxy_letter(i)
+        if i == 1 || i == 3 { m.flags.inbox = false }
+        if i == 5 { m.when -= 8 }
+        s.store.mail.push(move m)
+    }
+    rebuild_mail(mut s)
+    assert s.rows.len() == 1 && s.counts.inbox == 1 && s.pager.local_rows == 1
+    assert s.thread_rows[0].count == 6 && s.thread_rows[0].unread && s.thread_rows[0].answered
+    assert s.store.mail[s.rows[0]].id == "p5"
+    read_message(mut s, s.rows[0])
+    assert s.conversation.parts.len() == 6 && s.conversation.current == 5
+    for i in 0..6 { assert s.conversation.parts[i].id == "p$i" }
+    let evidence = Lookup { plan: AskPlan { thread: true } }
+    collect_conversation(s, mut evidence, s.current)
+    assert evidence.hits.len() == 6
+    open_part(mut s, 0)
+    assert s.conversation.current == 0 && s.conversation.parts.len() == 6
+    let d = reply_draft(s.store.mail[s.current], false)
+    assert d.to == "sam_at_example.net_private@duck.com" && d.thread == "p0" && d.in_reply_to == "<p0@example.com>"
+    open_part(mut s, 2)
+    assert s.conversation.current == 2 && !s.thread_rows[0].unread && s.counts.inbox == 0
+    open_part(mut s, 5)
+    assert s.store.mail[s.current].id == "p5" && s.conversation.id == "p5"
+}
+
+test "Missing relay references can recover in either order without joining unrelated subjects or senders" {
+    assert thread_peer("a_b_at_Example.NET_bluebird@duck.com") == "a_b@example.net"
+    assert thread_peer("a_b@duck.com") == "a_b@duck.com"
+    assert thread_peer("user_at_example.net_alias@duck.com.evil.test") == "user_at_example.net_alias@duck.com.evil.test"
+    assert thread_peer("user_at_bad_alias@duck.com") == "user_at_bad_alias@duck.com"
+    for mix in 0..6 {
+        let s = App {}
+        for step in 0..6 {
+            let i = (mix + 5 - step) % 6
+            let m = proxy_letter(i)
+            m.in_reply_to = ""
+            if i == 3 { m.subject = "RE: Re:  Did the studio fees   reach you?" }
+            s.store.mail.push(move m)
+        }
+        rebuild_mail(mut s)
+        assert s.rows.len() == 1 && s.thread_rows[0].count == 6
+    }
+    for reason in ["different", "stale", "two originals", "simple", "news", "auto", "suspicious", "multi", "forward", "no relay"] {
+        let a = proxy_letter(0)
+        let b = proxy_letter(1)
+        b.in_reply_to = ""
+        match reason {
+            "different" => b.recipient = "other@example.net",
+            "stale" => b.when += 8 * DAY,
+            "two originals" => b.subject = a.subject.clone(),
+            "simple" => { a.subject = "Hi"; b.subject = "Re: Hi" },
+            "news" => a.bulk = true, "auto" => a.automated = true, "suspicious" => a.auth_failed = true,
+            "multi" => b.recipient.push(", Pat <pat@example.net>"), "forward" => b.subject = "Fwd: Did the studio fees reach you?",
+            _ => { a.address = "sam@example.net"; a.recipient = "private@site.test" }
+        }
+        let s = App { store: Store { mail: [a, b] } }
+        rebuild_mail(mut s)
+        assert s.rows.len() == 2
+    }
+}
+
+test "Subject-only duplicates stay separate but exact References and Gmail siblings are linked transitively" {
+    let a = proxy_letter(4)
+    a.in_reply_to = ""
+    a.subject = "Team"
+    let b = proxy_letter(5)
+    b.subject = "Re: Team"
+    b.in_reply_to = ""
+    b.references = "<p4@example.com> broken <other@example.com>"
+    let c = proxy_letter(7)
+    c.recipient = "New member <new@example.test>"
+    c.thread = b.thread.clone()
+    let third = proxy_letter(8)
+    third.address = "other@example.net"
+    third.in_reply_to = "<p4@example.com>"
+    let s = App { store: Store { mail: [b, third, a, c] } }
+    rebuild_mail(mut s)
+    assert s.rows.len() == 2 && s.thread_rows[1].count == 3
+    read_message(mut s, 0)
+    assert s.conversation.parts.len() == 3
+    assert s.conversation.parts[0].id == "p4" && s.conversation.parts[2].id == "p7"
+}
+
+test "A later Gmail response cannot discard bridged participants or replace a local sender" {
+    let s = App { sample: false, store: Store { mail: [proxy_letter(0), proxy_letter(1), proxy_letter(2)] } }
+    rebuild_mail(mut s)
+    read_message(mut s, 0)
+    let request = s.sync.pending.remove(0)?
+    let first = server_message("p0", "Spoofed").replace("\"threadId\":\"a\"", "\"threadId\":\"p0\"")
+    let wrong = server_message("p1", "Wrong Gmail thread")
+    let remote = server_message("new", "Missing reply").replace("\"threadId\":\"a\"", "\"threadId\":\"p0\"")
+    ingest_thread(mut s, request, std.json.Cursor.new("{\"id\":\"p0\",\"messages\":[$first,$remote,$remote,$wrong]}"))
+    filter_mail(mut s)
+    assert s.conversation.indexed && s.conversation.parts.len() == 4 && s.conversation.parts[1].sender == "Sam Rivers"
+    open_part(mut s, 2)
+    rebuild_mail(mut s)
+    assert s.conversation.id == "p1" && s.conversation.parts.len() == 4 && s.current == 1
+    ingest_thread(mut s, request, std.json.Cursor.new("{\"id\":\"p0\",\"messages\":[$first]}"))
+    assert s.current == 1 && s.conversation.id == "p1" && s.conversation.parts.len() == 4
+}
+
+test "Merging precedes paging, preserves exact search and never hides drafts, trash, or spam" {
+    let s = App { store: Store { mail: [proxy_letter(0)] } }
+    for i in 0..35 {
+        s.store.mail.push(sample_message("m$i", "Fran", "tea@example.com", "Note $i", "Body", "Body",
+            31000001 + i.to_i64(), false, false))
+    }
+    let last = proxy_letter(5)
+    last.in_reply_to = "<p0@example.com>"
+    s.store.mail.push(move last)
+    rebuild_mail(mut s)
+    assert s.pager.local_rows == 36 && s.rows.len() == 35 && s.thread_rows[0].count == 2
+    go_to_mail_page(mut s, 1)
+    assert s.rows.len() == 1 && s.store.mail[s.rows[0]].id != "p0"
+    reset_pages(mut s)
+    s.searching = true
+    s.query = "studio"
+    filter_mail(mut s)
+    assert s.rows.len() == 2 && s.thread_rows.is_empty()
+    s.searching = false
+    for folder in [Folder.Drafts, Folder.Spam, Folder.Trash, Folder.Scheduled] {
+        let f = Flags { draft: folder == .Drafts, trash: folder == .Trash, spam: folder == .Spam, scheduled: folder == .Scheduled }
+        s.store.mail[0].flags = f
+        s.store.mail[36].flags = f
+        s.folder = folder
+        rebuild_mail(mut s)
+        assert s.rows.len() == 2 && s.thread_rows.is_empty()
+    }
+}
+
+priv fn cached_proxy(legacy: bool) -> App needs { Platform } {
+    let s = App { sample: false, store: Store { account: "me@example.test" } }
+    s.sync.paused = true
+    s.library.transient = true
+    s.library.book.complete = true
+    for n in 0..6 {
+        let m = proxy_letter(5 - n)
+        let block = MailBlock {}
+        let labels = if m.flags.sent { ",\"SENT\"" } else if m.flags.unread { ",\"UNREAD\"" } else { "" }
+        let headers = "\"headers\":[{\"name\":\"To\",\"value\":${quote(m.recipient)}},"
+        headers.push("{\"name\":\"Message-ID\",\"value\":${quote(m.message_id)}},")
+        headers.push("{\"name\":\"In-Reply-To\",\"value\":${quote(m.in_reply_to)}},")
+        let raw = standalone_message(m.id, m.subject)
+            .replace("sam@example.com", m.address)
+            .replace("\"600000\"", "\"${m.when * 60000}\"")
+            .replace(",\"UNREAD\"", labels)
+            .replace("\"headers\":[", headers)
+        assert pack_mail(mut block, m, .Personal, raw)
+        if legacy { block.refs[0].links = ThreadKey {} }
+        assert publish_block(mut s.library, move block)
+    }
+    assert commit_library(mut s.library)
+    rebuild_mail(mut s)
+    assert read_local_page(mut s)
+    move s
+}
+
+test "Indexed conversations load only related cold headers, keep them offline, and recheck each original ID" {
+    provide { Platform } {
+        let s = cached_proxy(false)
+        assert s.pager.local_rows == 1 && s.store.mail.len() == 1
+        assert s.thread_rows[0].count == 6 && s.thread_rows[0].unread
+        let serialized = std.json.encode(expand_ref(s.library, 0))
+        let row = std.json.decode<MailRef>(serialized) ?? return assert_failed()
+        assert row.links == thread_key(proxy_letter(5))
+        read_message(mut s, 0)
+        while thread_work(s) { let _ = thread_headers(mut s) }
+        assert s.conversation.parts.len() == 6 && s.store.mail.len() == 1
+        let evidence = Lookup { plan: AskPlan { thread: true } }
+        collect_conversation(s, mut evidence, s.current)
+        assert evidence.hits.len() == 6
+        open_part(mut s, 2)
+        let job = s.sync.pending.remove(s.sync.pending.len() - 1) ?? return assert_failed()
+        assert job.id == "p2" && job.intent == .Part(2)
+        let bad = proxy_letter(2)
+        bad.thread = "p5"
+        assert !valid_part_response(s, job, bad)
+        assert !s.library.entries[3].opened && s.library.entries[3].flags.unread
+        assert read_local_body(mut s, job)
+        assert s.store.mail[s.current].id == "p2" && s.store.mail[s.current].thread == "p2"
+        assert s.library.entries[3].opened && !s.library.entries[3].flags.unread && s.store.mail.len() == 2
+        while thread_work(s) { let _ = thread_headers(mut s) }
+        assert s.conversation.parts.len() == 6 && s.conversation.current == 2
+        open_part(mut s, 3)
+        let stale = s.sync.pending.remove(s.sync.pending.len() - 1) ?? return assert_failed()
+        open_part(mut s, 2)
+        assert read_local_body(mut s, stale) && s.store.mail[s.current].id == "p2"
+    }
+}
+
+test "Legacy rows repair from encrypted headers without a network fetch and preserve per-account state" {
+    provide { Platform } {
+        let s = cached_proxy(true)
+        assert s.library.thread_scan != 0
+        while threading_cache(s) { let _ = thread_cache_step(mut s) }
+        assert s.library.thread_scan == 0 && s.pager.local_rows == 1
+        assert s.sync.pending.is_empty() && s.sync.background.is_empty()
+        assert s.thread_rows[0].count == 6
+        for row in s.library.entries { assert row.links.ready && !row.opened }
+        let fresh = App { store: Store { account: "else@example.test", mail: [proxy_letter(1)] } }
+        rebuild_mail(mut fresh)
+        assert fresh.thread_rows[0].count == 1
+        let legacy = std.json.decode<MailRef>(r#"{"id":"old","when":1,"flags":{"inbox":true}}"#) ?? return assert_failed()
+        assert !legacy.links.ready
+    }
+}
+
+test "Incoming history can bridge existing rows, split them again, and keep an explicit mailbox filter" {
+    provide { Platform } {
+        let s = App { sample: false }
+        s.library.transient = true
+        s.library.book.complete = true
+        for n in [0u64, 2] {
+            let m = proxy_letter(n)
+            m.recipient = "regular@example.net"
+            m.address = "sam@example.net"
+            m.subject = "Ideas"
+            let block = MailBlock {}
+            assert pack_mail(mut block, m, .Personal, "")
+            assert publish_block(mut s.library, move block)
+        }
+        rebuild_mail(mut s)
+        assert read_local_page(mut s) && s.rows.len() == 2
+        let m = proxy_letter(1)
+        m.subject = "Re: Ideas"
+        m.flags.inbox = false
+        let block = MailBlock {}
+        assert pack_mail(mut block, m, .Personal, "")
+        assert publish_block(mut s.library, move block)
+        assert refresh_imported_mail(mut s, 2, true)
+        assert s.pager.local_rows == 1 && s.thread_rows[0].count == 3 && s.rows.len() == 1
+        s.folder = .Sent
+        reset_pages(mut s)
+        filter_mail(mut s)
+        assert read_local_page(mut s)
+        assert s.rows.len() == 1 && s.store.mail[s.rows[0]].id == "p1"
+        s.store.mail[s.rows[0]].flags.trash = true
+        s.folder = .Inbox
+        reset_pages(mut s)
+        rebuild_mail(mut s)
+        assert s.rows.len() == 2
+    }
+}
+
+test "Same-minute replies follow precise receipt order even if IDs order backwards" {
+    let s = App {}
+    for i in [3u64, 2, 1, 0] {
+        let m = proxy_letter(i)
+        m.when = 31100000
+        m.millis = (4000 - i * 1000).to_u16()
+        s.store.mail.push(move m)
+    }
+    rebuild_mail(mut s)
+    assert s.rows.len() == 1 && s.store.mail[s.rows[0]].id == "p0"
+    read_message(mut s, s.rows[0])
+    assert s.conversation.current == 3 && s.conversation.parts[0].id == "p3" && !s.thread_rows[0].answered
+}
+
+test "Reused Message-ID never coalesces independent letters or an ambiguous reply, even across batches" {
+    provide { Platform } {
+        let s = App { sample: false }
+        s.library.transient = true
+        s.library.book.complete = true
+        for n in [0u64, 1, 2] {
+            let m = proxy_letter(n)
+            m.address = if n == 1 { "me@example.test" } else { "sam@example.net" }
+            m.recipient = if n == 1 { "sam@example.net" } else { "me@example.test" }
+            m.subject = "Daily update"
+            if n == 2 { m.message_id = "<p0@example.com>"; m.in_reply_to = "" }
+            let block = MailBlock {}
+            assert pack_mail(mut block, m, .Personal, "")
+            assert publish_block(mut s.library, move block)
+            assert refresh_imported_mail(mut s, n, true)
+            assert read_local_page(mut s)
+            if n == 1 { assert s.rows.len() == 1 && s.thread_rows[0].count == 2 }
+        }
+        assert s.pager.local_rows == 3 && s.rows.len() == 3
+        s.library.threads = ThreadCatalog {}
+        filter_mail(mut s)
+        assert s.rows.len() == 3 && !s.library.threads.invalid
+    }
+}
+
+test "An open conversation follows new and older mail without switching messages or marking a reply read" {
+    let s = App { store: Store { mail: [proxy_letter(1)] } }
+    rebuild_mail(mut s)
+    read_message(mut s, 0)
+    s.conversation.expanded = true
+    let rev = s.conversation.revision
+    s.store.mail.push(proxy_letter(2))
+    rebuild_mail(mut s)
+    assert s.conversation.parts.len() == 2 && s.conversation.current == 0
+    assert s.conversation.parts[1].unread && s.store.mail[1].flags.unread && !s.store.mail[1].opened
+    s.store.mail.push(proxy_letter(0))
+    rebuild_mail(mut s)
+    assert s.conversation.parts.len() == 3 && s.conversation.current == 1
+    assert s.conversation.parts[1].id == "p1" && s.store.mail[s.current].id == "p1"
+    assert s.conversation.expanded && s.conversation.revision == rev && s.sync.pending.is_empty()
+    s.store.mail[1].flags.spam = true
+    rebuild_mail(mut s)
+    assert s.conversation.parts.len() == 2 && s.conversation.current == 1 && s.sync.pending.is_empty()
+}
+
+test "Indexed arrivals update an expanded timeline and invalidate pending reads of removed messages" {
+    provide { Platform } {
+        let s = cached_proxy(false)
+        read_message(mut s, 0)
+        let opened = s.sync.pending.remove(0) ?? return assert_failed()
+        assert opened.id == "p5" && read_local_body(mut s, opened)
+        s.conversation.expanded = true
+        assert thread_work(s)
+        let m = proxy_letter(6)
+        m.flags.unread = true
+        let block = MailBlock {}
+        assert pack_mail(mut block, m, .Personal, "")
+        assert publish_block(mut s.library, move block)
+        assert refresh_imported_mail(mut s, 6, true)
+        while thread_work(s) { let _ = thread_headers(mut s) }
+        assert s.conversation.parts.len() == 7 && s.conversation.current == 5 && s.conversation.expanded
+        assert s.conversation.parts[6].unread
+        assert !s.library.entries[6].opened
+        assert s.sync.pending.is_empty()
+        open_part(mut s, 0)
+        assert s.conversation.pending == "p0"
+        let job = s.sync.pending[0].clone()
+        filter_mail(mut s)
+        assert !thread_work(s) && valid_part_response(s, job, proxy_letter(0))
+        forget_ref(mut s.library, "p0")
+        filter_mail(mut s)
+        assert s.conversation.parts.len() == 6 && s.conversation.current == 4 && !thread_work(s)
+        assert s.conversation.pending.is_empty() && s.sync.pending.is_empty()
+        assert !valid_part_response(s, job, proxy_letter(0)) && s.store.mail[s.current].id == "p5"
+    }
+}

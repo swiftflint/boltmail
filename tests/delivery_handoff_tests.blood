@@ -1,0 +1,83 @@
+namespace boltmail
+
+priv fn courier_change(id: str, day: str, status: str) -> Mail {
+    parcel_mail(id, "courier.example", day, "A shipping update",
+        "$status\nProduct: The Accidental CTO - Diwali Gift")
+}
+
+test "a new courier can move a date, then cancel the same purchase without knowing the merchant reference" {
+    let day = date_key("2026-12-22") ?? return assert_failed()
+    let receipt = dukaan_receipt()
+    receipt.body.push("\nDelivery by Dec 20")
+    let messages = [receipt, courier_change("change", "2026-12-19", "Delivery rescheduled for Dec 22"),
+        courier_change("stop", "2026-12-21", "Delivery cancelled")]
+    for i in 0..3 {
+        for j in 0..3 {
+            if i == j { continue }
+            let s = App { sample: false, day, period: .Day, page: .Calendar }
+            for n in [i, j, 3u64 - i - j] {
+                ingest_parcel(mut s, messages[n].clone())
+                rebuild_calendar(mut s)
+                assert s.store.orders.len() == 1
+                if s.store.order_mail.len() == 2 && n != 2 && i != 2 {
+                    assert s.shown.len() == 1 && s.shown[0].start == day * DAY
+                }
+            }
+            assert s.store.order_mail.len() == 3 && s.shown.is_empty()
+            let o = s.store.orders[0]
+            assert o.vendor == "Dukaan" && delivery_badge(o) == "Cancelled"
+            assert delivery_timeline(o).labels == ["Ordered", "Rescheduled", "Cancelled"]
+            for m in s.store.mail { assert order_index(s.store.orders, m.order) == .Some(0) }
+        }
+    }
+}
+
+test "a separate courier reschedule and return attach to the dispatched product in chronological order" {
+    let receipt = dukaan_receipt()
+    receipt.body.push("\nDelivery by Dec 20")
+    let dispatch = parcel_mail("ship", "post.example", "2026-12-17", "Your parcel has shipped",
+        "Order ID: SAMPLE443322\nProduct: The Accidental CTO - Diwali Gift")
+    for before in [true, false] {
+        let s = App { sample: false }
+        let date = if before { "2026-12-16" } else { "2026-12-18" }
+        let change = courier_change("date", date, "Your delivery has been rescheduled for Dec 22")
+        let outcome = courier_change("return", "2026-12-22", "Your parcel has been returned to sender")
+        ingest_parcel(mut s, move outcome)
+        ingest_parcel(mut s, dispatch.clone())
+        ingest_parcel(mut s, move change)
+        ingest_parcel(mut s, receipt.clone())
+        assert s.store.orders.len() == 1
+        let path = delivery_timeline(s.store.orders[0])
+        if before { assert path.labels == ["Ordered", "Rescheduled", "Packed", "Shipped", "Returned"] }
+        else { assert path.labels == ["Ordered", "Packed", "Shipped", "Rescheduled", "Returned"] }
+        assert path.current == 4 && !pending_delivery(s.store.orders[0])
+    }
+}
+
+test "a product match cannot transfer a cancellation to an ambiguous, unrelated or already delivered purchase" {
+    for case in 0..7 {
+        let s = App { sample: false }
+        let first = dukaan_receipt()
+        let other = courier_change("cancel", "2026-12-20", "Your order has been cancelled")
+        other.subject = "Order #OTHER72002 cancelled"
+        match case {
+            0 => { other.verified = false },
+            1 => { other.when -= 12 * DAY },
+            2 => { other.body = other.body.replace("Diwali Gift", "Diwali Gift XL") },
+            3 => { first.body.push("\nTracking ID: OTHER1234"); other.body.push("\nTracking ID: CHANGE456") },
+            4 => {
+                let again = dukaan_receipt()
+                again.id = "repeat"
+                again.subject = "Dukaan confirmed your order #129832312192"
+                ingest_parcel(mut s, move again)
+            },
+            5 => { first.subject = "Order #81123456789012 delivered" },
+            _ => { other.body.push("\nOrder placed on Dec 18, 2026") }
+        }
+        ingest_parcel(mut s, move first)
+        ingest_parcel(mut s, move other)
+        assert s.store.orders.len() == (if case == 4 { 3u64 } else { 2u64 })
+        let index = order_index(s.store.orders, "mail:purchase") ?? return assert_failed()
+        assert !closed_shipment(s.store.orders[index])
+    }
+}

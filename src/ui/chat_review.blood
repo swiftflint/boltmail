@@ -1,0 +1,157 @@
+namespace boltmail
+
+priv fn review_heading(kind: str) -> str {
+    match kind {
+        "send" => "Send email", "schedule_send" => "Schedule email", "reply" => "Send reply",
+        "draft" | "draft_reply" => "Open draft", "forward" => "Forward email",
+        "rsvp" => "Respond to invite", "category" => "Change category",
+        _ => proposal_label(kind)
+    }
+}
+
+priv fn approval_caption(kind: str) -> str {
+    match kind {
+        "send" | "reply" | "forward" | "rsvp" => "Approve & send",
+        "draft" | "draft_reply" => "Open draft", "schedule_send" => "Schedule",
+        "move_to_trash" => "Move to Trash", "mark_spam" => "Mark as spam", _ => "Approve"
+    }
+}
+
+priv fn review_detail_height(item: ReviewField) -> i64 {
+    let count = item.lines.len().to_i64()
+    if item.name.is_empty() { 14 + 21 * count } else { 6 + 18 * count }
+}
+
+// Wrap actual values, including long addresses, before drawing. The cached
+// line breaks survive hover, animation and scrolling inside the transcript.
+priv fn review_layout(mut t: ChatTurn, width: i64) -> i64 needs { Window } {
+    let card = std.mem.replace(mut t.review, .None) ?? return 0
+    if card.width != width {
+        card.width = width
+        if letter_card(card) { measure_letter(mut card, width) }
+        else {
+            card.height = 46 + 58
+            let key = 0i64
+            for row in card.details { key = std.num.max(key, Window.measure(row.name, 12, 450)) }
+            card.column = std.num.clamp(key + 12, 48, 85)
+            for row in mut card.details {
+                let column = if row.name.is_empty() { 0i64 } else { card.column }
+                row.lines = chat_wrap(row.text, width - 32 - column)
+                card.height += review_detail_height(row)
+            }
+        }
+    }
+    let h = card.height
+    t.review = .Some(move card)
+    h
+}
+
+priv fn review_hit(mut f: Frame, view: Rect, r: Rect, action: Action, stable: bool) {
+    // Don't activate a barely visible sliver while scrolling or sliding in.
+    if stable && r.y >= view.y && r.y + r.h <= view.y + view.h { hit(mut f, r, action) }
+}
+
+priv fn draw_chat_review(card: ChatReview, mut f: Frame, view: Rect, top: i64, open: i64) needs { Window } {
+    let p = f.p
+    let r = rect(view.x + 1, top + tween(8, 0, open), view.w - 2, card.height)
+    let id = card.item.number
+    let kind = card.item.kind
+    let x = r.x + 16
+    let end = r.x + r.w - 16
+    let inner = end - x
+    let destructive = kind == "move_to_trash" || kind == "mark_spam"
+    let edit = card.mail.is_some() && kind != "draft" && kind != "draft_reply"
+    let accent = if destructive { p.red } else { brief_accent(f.dark) }
+    let surface = if f.dark { p.raised } else { p.paper }
+    // The transcript owns the clip. panel_shadow changes it internally,
+    // which would let a tall proposal draw over the title and input.
+    rounded_shadow(r, 14, 2, 3, if f.dark { 8 } else { 4 })
+    fill(r, 14, blend(surface, p.ink, if f.dark { 26 } else { 30 }))
+    box(r.x + 1, r.y + 1, r.w - 2, r.h - 2, 13, surface)
+    let cy = r.y + 23
+    let mark = if kind == "schedule_send" { "clock" } else if kind == "draft_reply" { "pencil-square" } else { proposal_mark(kind) }
+    if cy >= view.y - 17 && cy <= view.y + view.h + 17 {
+        if !letter_card(card) {
+            glyph(mark, x + 7, cy, 16, accent)
+            label(review_heading(kind), x + 24, cy, inner - if edit { 62 } else { 24 }, 14, 590, p.ink)
+        }
+        if edit {
+            let action = Action.ChatEdit(id)
+            let heat = warmth(f, action)
+            let button = rect(end - 22, cy - 14, 28, 28)
+            if heat > 0 { tint(button, 8, p.ink, tween(0, 17, heat)) }
+            glyph("pencil-square", end - 8, cy, 15, hover_color(p.secondary, p.ink, heat))
+            if f.hover == action { hint(mut f, "Edit in composer", end - 8, cy) }
+            review_hit(mut f, view, button, action, open == 1000)
+        }
+    }
+    if letter_card(card) { draw_letter(card, f, view, r) }
+    else {
+        let y = r.y + 46
+        for row in card.details {
+            let h = review_detail_height(row)
+            if y >= view.y + view.h { break }
+            if y + h > view.y {
+                let body = row.name.is_empty()
+                let col = if body { 0i64 } else { card.column }
+                if body { tint(rect(x, y + 3, inner, 1), 0, p.ink, 21) }
+                else { label(row.name, x, y + 9, col - 6, 12, 450, p.secondary) }
+                let at = y + if body { 24 } else { 9 }
+                let lh = if body { 21i64 } else { 18i64 }
+                for line in row.lines {
+                    if at >= view.y + view.h + 12 { break }
+                    if at >= view.y - 12 {
+                        Window.text(row.text[line.start..line.end], x + col, at, inner - col, if body { 14 } else { 13 }, 400, p.ink, 0)
+                    }
+                    at += lh
+                }
+            }
+            y += h
+        }
+    }
+    let bottom = r.y + r.h - 44
+    if bottom + 32 >= view.y && bottom < view.y + view.h {
+        let deny = Action.ChatReject(id)
+        let accept = Action.ChatApprove(id)
+        let caption = if kind == "event" && card.event is .Some(e) && !e.guests.is_empty() { "Approve & invite" }
+            else { approval_caption(kind) }
+        let w = std.num.clamp(Window.measure(caption, 13, 520) + 28, (inner - 9) / 2, inner - 82)
+        let yes = rect(end - w, bottom, w, 31)
+        let no = rect(x, bottom, inner - w - 9, 31)
+        action_face(mut f, no, 9, p.shade, warmth(f, deny), pressure(f, deny), deny)
+        center("Reject", no.x, bottom + 15, no.w, 13, 510, p.ink)
+        action_face(mut f, yes, 9, if destructive { 0xcc2d40 } else { p.button }, warmth(f, accept), pressure(f, accept), accept)
+        center(caption, yes.x + 3, bottom + 15, w - 6, 13, 520, if destructive { 0xffffff } else { p.on_button })
+        review_hit(mut f, view, no, deny, open == 1000)
+        review_hit(mut f, view, yes, accept, open == 1000)
+    }
+    if open < 1000 { tint(r, 14, p.paper, tween(203, 0, open)) }
+}
+
+priv fn draw_chat_receipt(t: ChatTurn, mut f: Frame, view: Rect, top: i64, progress: i64) needs { Window } {
+    let p = f.p
+    let state = t.outcome
+    let undo = state == .Queued && !t.outbox.is_empty()
+    let x = view.x + 6
+    let cy = top + 13 + tween(4, 0, progress)
+    let mark = match state {
+        .Queued | .Approved | .Expired => "clock", .Failed => "shield-alert",
+        .Editing => "pencil-square", .Rejected | .Replaced => "x", _ => "check"
+    }
+    let color = if state == .Done { p.green } else if state == .Failed { p.yellow }
+        else if state is .Queued | .Approved | .Editing { p.accent } else { p.muted }
+    tint(rect(x, cy - 10, 20, 20), 10, color, 24)
+    glyph(mark, x + 10, cy, tween(9, 13, progress), color)
+    let y = cy
+    for line in t.lines {
+        Window.text(t.answer[line.start..line.end], x + 29, y, view.w - if undo { 95 } else { 42 }, 13, 400, p.secondary, 0)
+        y += 19
+    }
+    if undo {
+        let action = Action.ChatUndo(t.number)
+        let r = rect(view.x + view.w - 55, cy - 13, 54, 27)
+        tint(r, 8, p.ink, tween(0, 17, warmth(f, action)))
+        center("Undo", r.x, cy, r.w, 13, 550, p.action_ink)
+        review_hit(mut f, view, r, action, progress == 1000)
+    }
+}

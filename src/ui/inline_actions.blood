@@ -1,0 +1,88 @@
+namespace boltmail
+
+// Measure once with the reader layout. In a narrow reference pane, fold
+// the secondary caption first, keeping both original links reachable.
+priv fn message_link_widths(width: i64, first: i64, second: i64) -> (i64, i64) {
+    if first + second <= width { return (first, second) }
+    if second == 0 { return (std.num.min(40, width), 0) }
+    if first + 40 <= width { return (first, 40) }
+    let space = std.num.min(80, width)
+    (space / 2, space - space / 2)
+}
+
+priv fn measure_inline_group(mut group: InlineGroup, width: i64) needs { Window } {
+    if !group.footer && !group.connect { return }
+    let first = Window.measure(group.items[0].title, 13, 520) + 48
+    let second = if group.items.len() > 1 { Window.measure(group.items[1].title, 13, 480) + 48 } else { 0 }
+    let (a, b) = message_link_widths(width, first, second)
+    group.items[0].width = a
+    if b > 0 { group.items[1].width = b }
+}
+
+// The shared outline belongs to the letter. Only the hovered link lights
+// up, so sender actions stay distinct from the app's Reply and Forward.
+priv fn message_link(f: Frame, item: InlineAction, first: bool, r: Rect, heat: i64, down: i64) needs { Window } {
+    let p = f.p
+    let cy = r.y + r.h / 2
+    let labeled = r.w > 40
+    let cx = r.x + (if labeled { 21 } else { r.w / 2 })
+    let ink = if first { blend(p.ink, p.paper, 12) } else { p.secondary }
+    let active = if f.control == .Link(item.link - 1) { 1000i64 } else { heat }
+    let color = hover_color(ink, p.action_ink, active)
+    if active > 0 || down > 0 {
+        let inset = tween(3, 4, down)
+        let face = rect(r.x + inset, r.y + inset, r.w - 2 * inset, r.h - 2 * inset)
+        tint(face, face.h / 2, p.accent, tween(0, 23, active) + tween(0, 15, down))
+    }
+    let mark_y = cy + tween(0, 1, down)
+    if item.glyph == "brand-github" {
+        if f.dark { circle(cx, mark_y, 14, p.ink) }
+        glyph(item.glyph, cx, mark_y, tween(22, 20, down), color)
+    } else {
+        glyph(item.glyph, cx, mark_y, tween(15, 13, down), color)
+    }
+    if labeled { label(item.title, r.x + 35, cy, r.w - 44, 13, if first { 520 } else { 480 }, color) }
+}
+
+priv fn draw_inline_group(s: App, mut f: Frame, m: Mail, group: InlineGroup, x: i64, y: i64, width: i64, view: Rect) needs { Window } {
+    let p = f.p
+    let at = x
+    let cy = y + 20
+    let links = group.footer || group.connect
+    if links {
+        let w = group.items[0].width
+        if group.items.len() > 1 { w += group.items[1].width }
+        box(x, cy - 17, w, 34, 17, blend(p.paper, p.ink, 14))
+        box(x + 1, cy - 16, w - 2, 32, 16, blend(p.paper, p.ink, 3))
+        if group.items.len() > 1 { box(x + group.items[0].width, cy - 7, 1, 14, 0, blend(p.paper, p.ink, 16)) }
+    } else {
+        label("Share", x, cy, 47, 13, 520, p.secondary)
+        at += 49
+    }
+    for item in group.items {
+        let action = Action.Link(item.link - 1)
+        let heat = warmth(f, action)
+        let down = pressure(f, action)
+        let r = rect(at, cy - 17, 35, 34)
+        if links {
+            r.w = item.width
+            message_link(f, item, at == x, r, heat, down)
+            at += r.w
+        } else {
+            let offset = tween(0, 2, heat) - tween(0, 2, down)
+            if heat > 0 { tint(r, 10, p.ink, tween(0, 17, heat)) }
+            let size = tween(23, 25, heat) - tween(0, 3, down)
+            brand_tile(f, item.glyph, at + 17, cy - offset, size)
+            at += 39
+        }
+        if !s.selecting {
+            inline_link(mut f, m, item.link, r, view, false)
+            if heat > 0 && action == f.hover {
+                let host = https_host(m.links[item.link - 1]) ?? ""
+                let label = if links { item.title.clone() } else { "Share on ${item.title}" }
+                hint(mut f, "$label  ·  $host", r.x + r.w / 2, cy + 2)
+            }
+        }
+        if at >= x + width { break }
+    }
+}

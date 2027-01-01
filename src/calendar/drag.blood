@@ -1,0 +1,141 @@
+namespace boltmail
+
+@derive(Copy, Eq)
+priv enum GridMode { Idle, Draw, Move, Begin, End }
+
+// A gesture is only a preview. Calendar refreshes may rebuild s.shown while the
+// pointer is down, so never carry a row index across the press/release boundary.
+priv struct GridDrag {
+    mode: GridMode = .Idle, moved: bool = false, inside: bool = true,
+    x: i64 = 0, y: i64 = 0, scroll: i64 = 0, anchor: i64 = 0, start: i64 = 0, end: i64 = 0,
+    old_start: i64 = 0, old_end: i64 = 0, color: u64 = 0,
+    calendar: str = "", id: str = "", etag: str = "", title: str = ""
+}
+
+priv fn grid_gutter(width: i64) -> i64 { if width < 720 { 56 } else { 78 } }
+
+priv fn grid_left(s: App) -> i64 {
+    let edge = sidebar(s)
+    edge + grid_gutter(s.w - edge)
+}
+
+priv fn grid_minute(s: App, y: i64) -> i64 {
+    std.num.clamp(s.cal_scroll + ((y - GRID_TOP) * 60 + HOUR_H / 2) / HOUR_H, 0, DAY)
+}
+
+priv fn grid_time(s: App, x: i64, y: i64) -> Option<i64> {
+    let left = grid_left(s)
+    let w = s.w - left - 12
+    if w <= 0 || x < left || x >= left + w || y < GRID_TOP || y >= s.h - 12 { return .None }
+    let (a, b) = bounds(s.day, s.period)
+    // Invert the rounded column boundaries used to draw the grid.
+    let day = a + ((x - left + 1) * (b - a) - 1) / w
+    .Some(day * DAY + grid_minute(s, y))
+}
+
+priv fn draggable(e: Event) -> bool {
+    e.editable && !e.all_day && !e.declined && e.source_order.is_empty() &&
+        !e.id.is_empty() && e.end > e.start && e.repeat.is_empty()
+}
+
+priv fn grid_active(s: App) -> bool {
+    s.page == .Calendar && s.popup == .None && (s.period is .Day | .Week)
+}
+
+priv fn press_grid(mut s: App, action: Action, input: Input) -> bool {
+    if input.kind != CLICK || !grid_active(s) || s.saving { return false }
+    let point = grid_time(s, input.x, input.y) ?? return false
+    s.reveal_day = .None
+    if action is .NewSlot(slot) {
+        if time_of(slot) != 0 { return false }
+        let start = slot + std.num.min(DAY - 15, grid_minute(s, input.y) / 15 * 15)
+        s.grid = GridDrag { mode: .Draw, x: input.x, y: input.y, scroll: s.cal_scroll, anchor: start, start, end: start + 60 }
+        return true
+    }
+    let mode: GridMode = .Move
+    let index = match action {
+        .Event(i) => i,
+        .ResizeEvent(i, first) => { mode = if first { .Begin } else { .End }; i },
+        _ => return false
+    }
+    if index >= s.shown.len() || !draggable(s.shown[index]) { return false }
+    let e = s.shown[index]
+    s.grid = GridDrag { mode, x: input.x, y: input.y, scroll: s.cal_scroll, anchor: point, start: e.start, end: e.end,
+        old_start: e.start, old_end: e.end, color: e.color, calendar: e.calendar.clone(),
+        id: e.id.clone(), etag: e.etag.clone(), title: e.title.clone() }
+    true
+}
+
+priv fn follow_grid(mut s: App, x: i64, y: i64) -> bool {
+    if s.grid.mode == .Idle { return false }
+    if !grid_active(s) { s.grid = GridDrag {}; return true }
+    let pointer = grid_time(s, x, y)
+    if pointer.is_none() {
+        let changed = s.grid.inside && s.grid.moved
+        s.grid.inside = false
+        return changed
+    }
+    let point = pointer ?? return false
+    if !s.grid.moved && x > s.grid.x - 4 && x < s.grid.x + 4 &&
+        y > s.grid.y - 4 && y < s.grid.y + 4 && s.cal_scroll == s.grid.scroll {
+        s.grid.inside = true
+        return false
+    }
+    let start = s.grid.old_start
+    let end = s.grid.old_end
+    let snap = (point + 7) / 15 * 15
+    match s.grid.mode {
+        .Draw => {
+            start = std.num.min(s.grid.anchor, snap)
+            end = std.num.max(start + 15, std.num.max(s.grid.anchor, snap))
+        },
+        .Move => {
+            let delta = point - s.grid.anchor
+            let by = (delta + (if delta < 0 { -7 } else { 7 })) / 15 * 15
+            start += by
+            end += by
+        },
+        .Begin => start = std.num.min(snap, end - 15),
+        .End => end = std.num.max(snap, start + 15),
+        .Idle => return false
+    }
+    let changed = !s.grid.moved || !s.grid.inside || s.grid.start != start || s.grid.end != end
+    s.grid.moved = true
+    s.grid.inside = true
+    s.grid.start = start
+    s.grid.end = end
+    changed
+}
+
+priv fn editor_time(mut s: App, start: i64, end: i64) {
+    s.editing.start = start
+    s.editing.end = end
+    s.form.fields[1] = iso(day_of(start))
+    s.form.fields[2] = clock_text(start)
+    s.form.fields[3] = iso(day_of(end))
+    s.form.fields[4] = clock_text(end)
+}
+
+priv fn release_grid(mut s: App, input: Input) {
+    let _ = follow_grid(mut s, input.x, input.y)
+    let drag = std.mem.replace(mut s.grid, GridDrag {})
+    if drag.mode == .Idle || !drag.inside { return }
+    if drag.mode == .Draw {
+        create_event(mut s, drag.start, false, false)
+        editor_time(mut s, drag.start, drag.end)
+        return
+    }
+    let index = event_index(s.shown, drag.calendar, drag.id) ?? return notice(mut s, "This event is no longer available")
+    let e = s.shown[index]
+    if e.etag != drag.etag || e.start != drag.old_start || e.end != drag.old_end || !draggable(e) {
+        notice(mut s, "Event changed while dragging. Open it again.")
+        return
+    }
+    if drag.moved && drag.old_start == drag.start && drag.old_end == drag.end { return }
+    if !drag.moved {
+        open_appointment(mut s,index,input.x,input.y)
+        return
+    }
+    let event = e.clone()
+    change_time(mut s, move event, drag.start, drag.end, false)
+}

@@ -1,0 +1,32 @@
+namespace boltmail
+
+priv fn tracking_detail(s: App) -> str {
+    if !s.receipts.setup_error.is_empty() { return s.receipts.setup_error.clone() }
+    if tracking_connecting(s.receipts) { return "Turning on… Switch off to cancel." }
+    if !s.receipts.tag.is_empty() && s.sync.session_only { return "On for new mail until you quit Boltmail." }
+    "Track opens with a small image. Some mail apps preload it."
+}
+
+// Settings and the composer control one account preference. Switching
+// never takes focus away from the draft or interrupts an undo countdown.
+priv fn tracking_button(s: App, mut f: Frame, x: i64, cy: i64, room: i64) needs { Window } {
+    if s.sample || s.demo_only || !tracking_available() || room < SWITCH_WIDTH + 8 { return }
+    let p = f.p
+    let active = tracking_selected(s.receipts)
+    let pending = tracking_connecting(s.receipts)
+    let failed = !s.receipts.setup_error.is_empty()
+    let action = Action.ToggleTracking
+    let label_room = if room >= 130 { 84i64 } else if room >= 71 { 25i64 } else { 0i64 }
+    let left = x + 4
+    let w = label_room + SWITCH_WIDTH + 8
+    let ink = if failed { p.red } else { hover_color(p.secondary, p.ink, warmth(f, action)) }
+    if label_room > 25 {
+        let title = if pending { "Enabling…" } else if failed { "Try again" } else { "Track opens" }
+        label(title, left, cy, label_room - 5, 13, 490, ink)
+    } else if label_room > 0 {
+        glyph(if pending { "clock" } else { "eye" }, left + 9, cy, 15, ink)
+    }
+    small_toggle(mut f, left + label_room, cy, active, action)
+    hit(mut f, rect(x, cy - 16, w, 32), action)
+    if f.hover == action { hint(mut f, tracking_detail(s), x + w / 2, cy) }
+}

@@ -1,0 +1,155 @@
+namespace boltmail
+
+priv fn indexed_fixture(count: u64) -> App needs { Platform } {
+    let s = App { sample: false, bound: "alex@example.test", store: Store { account: "alex@example.test" } }
+    s.sync.verified = true
+    s.ai.settings.provider = "openai"
+    s.library.transient = true
+    let block = MailBlock {}
+    for i in 0..count {
+        let m = example_message()
+        m.id = "id$i"
+        m.flags.inbox = true
+        m.subject = "Print set $i"
+        if !pack_received(mut s.library, mut block, m, .Priority, "") { return App {} }
+    }
+    if !publish_block(mut s.library, move block) { return App {} }
+    s.library.book.complete = true
+    prepare_classifier(mut s)
+    move s
+}
+
+test "all 735 headers are reclassified in slices without growing the working set" {
+    provide { Platform } {
+        let s = indexed_fixture(735)
+        assert s.library.entries.len() == 735 && repairing(s)
+        for _ in 0..200 {
+            s.ai.next_scan = 0
+            let _ = repair_categories(mut s)
+            if !repairing(s) { break }
+        }
+        assert !repairing(s) && s.store.mail.is_empty()
+        for row in s.library.entries { assert FOCUS[row.group.to_u64()] == .Personal }
+        assert commit_library(mut s.library)
+        assert !s.library.book.history_allowed && s.library.book.analyzed == 0
+        assert next_background_label(mut s).is_none()
+        assert s.library.book.analyzed == 0
+        history_control(mut s, .LabelHistory)
+        assert s.popup == .HistoryConsent && !older_enabled(s)
+        history_control(mut s, .ApproveHistory)
+        assert older_enabled(s)
+        let first = next_background_label(mut s) ?? return assert_failed()
+        assert first.history && first.id == "id0" && first.data.contains("Print set 0")
+        assert !first.data.contains("See you on Friday")
+        let _ = record_decision(mut s, first, focus_code(.Reply).to_u8())
+        assert s.library.book.analyzed == 1
+        history_control(mut s, .LabelHistory)
+        assert next_background_label(mut s).is_none() && s.library.book.analyzed == 1
+        history_control(mut s, .LabelHistory)
+        let next = next_background_label(mut s) ?? return assert_failed()
+        assert next.id == "id1"
+        // A restart mid-request leaves the unfinished row eligible.
+        assert s.library.book.analyzed == 1
+        let restored = std.json.decode<MailBook>(std.json.encode(s.library.book)) ?? return assert_failed()
+        assert restored.history_allowed && restored.analyzed == 1
+        for n in 0..530 {
+            record_annotation(mut s.ai, Annotation { id: "id$n", category: "reply", summary: "Review prints.", author: "OpenAI" })
+        }
+        assert !s.ai.lookup.contains_str("id0")
+        let persisted = std.json.decode<MailRef>(std.json.encode(expand_ref(s.library, 0))) ?? return assert_failed()
+        let m = cached_header(library_read(s.library, MAIL_HEADERS + 1), persisted) ?? return assert_failed()
+        assert mail_insight(s, m).group == .Reply && mail_insight(s, m).author == "OpenAI"
+        let block = MailBlock {}
+        assert pack_mail(mut block, m, .Reply, "body")
+        assert publish_block(mut s.library, move block)
+        assert s.library.entries[0].model == focus_code(.Reply).to_u8()
+        s.ai.settings.generation += 1
+        prepare_classifier(mut s)
+        assert !older_enabled(s) && s.library.book.analyzed == 0 && s.library.entries[0].model == 0
+    }
+}
+
+test "history excludes sensitive, deleted and outgoing mail and never crowds out an arrival" {
+    provide { Platform } {
+        let s = indexed_fixture(10)
+        s.library.entries[0].flags.sent = true
+        s.library.entries[1].flags.draft = true
+        s.library.entries[2].removed = true
+        s.library.entries[3].flags.spam = true
+        s.library.entries[4].flags.trash = true
+        s.library.entries[5].flags.scheduled = true
+        let sensitive = example_message()
+        sensitive.id = "id6"
+        sensitive.subject = "Your sign-in code is 135790"
+        let block = MailBlock {}
+        assert pack_mail(mut block, sensitive, .Priority, "")
+        assert publish_block(mut s.library, move block)
+        s.library.entries[9].model = AWAITING_MODEL
+        s.library.book.history_allowed = true
+        let arrival = next_background_label(mut s) ?? return assert_failed()
+        assert arrival.id == "id9" && !arrival.history
+        let _ = record_decision(mut s, arrival, focus_code(.Orders).to_u8())
+        let old = next_background_label(mut s) ?? return assert_failed()
+        assert old.id == "id7" && old.history
+        let _ = record_decision(mut s, old, MODEL_DECLINED)
+        let more = next_background_label(mut s) ?? return assert_failed()
+        assert more.id == "id8" && more.history
+        let _ = record_decision(mut s, more, focus_code(.Personal).to_u8())
+        assert next_background_label(mut s).is_none()
+        assert !waiting_for_labels(s)
+        assert s.library.book.analyzed == 10
+    }
+}
+
+test "a classifier update reconsiders generic alerts without repeating completed model requests" {
+    provide { Platform } {
+        let s = indexed_fixture(2)
+        s.library.book.classifier = 3
+        s.library.book.history_allowed = true
+        s.library.book.analyzed = 2
+        s.library.entries[0].model = focus_code(.Personal).to_u8()
+        let m = example_message()
+        m.id = "id1"
+        m.address = "noreply@forum.test"
+        m.subject = "New activity"
+        let block = MailBlock {}
+        assert pack_mail(mut block, m, .Updates, "")
+        assert publish_block(mut s.library, move block)
+        prepare_classifier(mut s)
+        assert s.library.book.analyzed == 0 && older_enabled(s)
+        let job = next_background_label(mut s) ?? return assert_failed()
+        assert job.id == "id1" && job.history
+        assert s.library.entries[0].model == focus_code(.Personal).to_u8()
+    }
+}
+
+test "relabeling existing bot mail preserves provider consent, billing progress and manual choices" {
+    provide { Platform } {
+        let s = indexed_fixture(8)
+        let m = example_message()
+        m.id = "id1"
+        m.sender = "coderabbitai[bot]"
+        m.address = "notifications@github.com"
+        m.subject = "Re: [Example/Editor] Fix the preview"
+        m.snippet = "Review comments and actionable comments"
+        let block = MailBlock {}
+        assert pack_mail(mut block, m, .Reply, "")
+        assert publish_block(mut s.library, move block)
+        s.library.entries[1].reviewed = 2
+        s.library.entries[1].model = focus_code(.Reply).to_u8()
+        s.library.book.history_allowed = true
+        s.library.book.classifier = 4
+        s.library.book.analyzed = 5
+        prepare_classifier(mut s)
+        assert s.library.book.analyzed == 5 && older_enabled(s)
+        let _ = repair_categories(mut s)
+        assert FOCUS[s.library.entries[1].group.to_u64()] == .Updates && s.library.entries[1].reviewed == 1
+        assert s.library.entries[1].model == focus_code(.Reply).to_u8()
+        queue_analysis(mut s, m, false)
+        assert s.ai.queue.is_empty()
+        m.loaded = true
+        m.body = "A real review finding. Fix the preview before rendering the new page."
+        queue_analysis(mut s, m, true)
+        assert s.ai.queue.len() == 1 && s.ai.queue[0].detail
+    }
+}

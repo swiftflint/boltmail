@@ -1,0 +1,149 @@
+namespace boltmail
+
+// A category belongs to one Gmail ID. Human choices survive changes of
+// AI source and never train a rule for every message from that sender.
+@derive(std.Json)
+priv struct MailChoice { id: str, category: str }
+
+priv fn choice_position(items: Vec<MailChoice>, id: str) -> u64 {
+    let lo = 0u64
+    let hi = items.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if items[mid].id.cmp(id) == .Less { lo = mid + 1 }
+        else { hi = mid }
+    }
+    lo
+}
+
+priv fn choice_for(items: Vec<MailChoice>, id: str) -> str {
+    let i = choice_position(items, id)
+    if i < items.len() && items[i].id == id { return items[i].category.clone() }
+    ""
+}
+
+priv fn categorize_message(mut s: App, index: u64, category: str) {
+    if index >= s.store.mail.len() { return }
+    let id = s.store.mail[index].id.clone()
+    let pos = choice_position(s.prefs.choices, id)
+    let exists = pos < s.prefs.choices.len() && s.prefs.choices[pos].id == id
+    if category == "automatic" {
+        if exists { let _ = s.prefs.choices.remove(pos) ?? return }
+    } else {
+        if model_category(category).is_none() { return }
+        if exists { s.prefs.choices[pos].category = category.clone() }
+        else { s.prefs.choices.insert(pos, MailChoice { id, category: category.clone() }) ?? return }
+    }
+    update_insight(mut s, index)
+    count_and_filter(mut s)
+    note_change(mut s)
+    notice(mut s, if category == "automatic" { "Automatic category restored" } else { "Category updated" })
+}
+
+priv fn change_request(mut s: App, i: u64, name: str, args: std.json.Cursor) -> ToolReply needs { Platform } {
+    let m = s.store.mail[i]
+    if m.flags.sent || m.flags.draft || m.flags.scheduled || m.flags.trash || m.flags.spam {
+        return tool_error("Only received messages can be changed.")
+    }
+    let p = Proposal { kind: field(args, "action"), message: m.id.clone(),
+        before: m.flags, target: m.address.clone(), subject: m.subject.clone() }
+    if name == "propose_category" {
+        p.kind = "category"
+        p.value = field(args, "category")
+        p.previous = choice_for(s.prefs.choices, m.id)
+        if p.value == "automatic" {
+            if p.previous.is_empty() { return tool_error("This message uses automatic categories.") }
+            p.caption = "Automatic"
+        } else {
+            let category = model_category(p.value) ?? return tool_error("Choose a local category.")
+            if p.value == p.previous { return tool_error("This category is already set.") }
+            p.caption = focus_name(category)
+        }
+    } else if name == "propose_label" || name == "propose_move" {
+        if name == "propose_label" && external_client(s.sync.client) {
+            return tool_error("This account uses folders. Use propose_move or a local category.")
+        }
+        p.value = field(args, "label")
+        let label = label_index(s.store.labels, p.value) ?? return tool_error("Choose an existing label or folder ID.")
+        p.caption = s.store.labels[label].name.clone()
+        if name == "propose_move" {
+            if m.labels.contains(p.value) && !m.flags.inbox { return tool_error("Already in this folder.") }
+            p.kind = "move_folder"
+            return submit_agent_action(mut s, move p)
+        }
+        let remove = field(args, "operation") == "remove"
+        if m.labels.contains(p.value) != remove { return tool_error("No label change is needed.") }
+        p.kind = if remove { "untag" } else { "tag" }
+    } else if name == "propose_snooze" {
+        let when = local_stamp(field(args, "date"), field(args, "time")) ?? return tool_error("Invalid local time.")
+        if !m.flags.inbox || when <= s.now || when > s.now + 365 * DAY { return tool_error("Use an Inbox message and a future time within a year.") }
+        p.kind = "snooze"
+        p.start = when
+        p.caption = "${iso(day_of(when))} · ${clock_text(when)}"
+    } else {
+        let op = proposed_change(p.kind) ?? return tool_error("Unknown action.")
+        if changed(m.flags, op) == m.flags { return tool_error("No change is needed.") }
+    }
+    submit_agent_action(mut s, move p)
+}
+
+priv fn proposal_mark(kind: str) -> str {
+    match kind {
+        "propose_empty_trash" | "propose_empty_spam" | "propose_clear_drafts" | "propose_delete_draft" => "trash",
+        "move_folder" => "folder",
+        "send" => "paper-plane", "forward" => "forward",
+        "event" | "reschedule" | "rsvp" => "calendar", "draft" => "pencil-square", "reply" => "reply",
+        "category" | "tag" | "untag" => "tag", "snooze" => "clock",
+        "archive" => "archive", "move_to_trash" => "trash", "star" | "unstar" => "star",
+        "mark_spam" => "shield-alert", "inbox" => "inbox", _ => "envelope"
+    }
+}
+
+priv fn proposal_question(item: Proposal) -> str {
+    if item.kind == "move_folder" { return "Move to “${item.caption}”?" }
+    if item.kind == "rsvp" { return "Send RSVP · ${item.caption}?" }
+    if item.kind == "category" {
+        if item.value == "automatic" { return "Restore automatic categories?" }
+        return "Categorize as ${item.caption}?"
+    }
+    if item.kind == "snooze" { return "Snooze until ${item.caption}?" }
+    if item.kind == "tag" { return "Add “${item.caption}”?" }
+    if item.kind == "untag" { return "Remove “${item.caption}”?" }
+    "${proposal_label(item.kind)}?"
+}
+
+priv fn proposal_title(item: Proposal) -> str {
+    let text = proposal_label(item.kind)
+    if item.caption.is_empty() { return text }
+    "$text · ${item.caption}"
+}
+
+priv fn apply_agent_change(mut s: App, p: Proposal) -> str needs { Platform } {
+    let i = find_mail(s.store.mail, p.message) ?? return "Message no longer available"
+    if s.sync.paused || s.store.mail[i].flags != p.before || s.store.mail[i].subject != p.subject ||
+        s.store.mail[i].address != p.target || !agent_visible(s, i) {
+        return "Message changed. Refresh mail_search and try again."
+    }
+    if p.kind == "category" {
+        if choice_for(s.prefs.choices, p.message) != p.previous { return "Category changed since the request" }
+        categorize_message(mut s, i, p.value)
+    } else if p.kind == "move_folder" {
+        let label = label_index(s.store.labels, p.value) ?? return "Folder no longer available"
+        if s.store.labels[label].name != p.caption { return "Folder changed since the request" }
+        if move_message_to_label(mut s, i, label, false).is_empty() { return "Couldn’t move the message." }
+    } else if p.kind == "tag" || p.kind == "untag" {
+        let label = label_index(s.store.labels, p.value) ?? return "Label no longer available"
+        if external_client(s.sync.client) || !valid_id(p.value) || s.store.labels[label].name != p.caption || s.store.mail[i].labels.contains(p.value) != (p.kind == "untag") {
+            return "Label changed since the request"
+        }
+        tag_one(mut s, i, label)
+    } else if p.kind == "snooze" {
+        if p.start <= s.now { return "The snooze time has passed" }
+        let utc = local_instant(p.start, s.offset) ?? return "The clock skips this time. Choose another."
+        set_snooze(mut s, i, utc)
+    } else {
+        let op = proposed_change(p.kind) ?? return "Unknown action."
+        change_message(mut s, i, op, true, false)
+    }
+    ""
+}

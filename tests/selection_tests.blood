@@ -1,0 +1,82 @@
+namespace boltmail
+
+test "ranges remember IDs and select-all never covers arrivals after selection" {
+    let s = App { store: sample_account(29001080) }
+    rebuild_mail(mut s)
+    pick_mail(mut s, 0, false)
+    pick_mail(mut s, 2, true)
+    assert s.picks.ids.len() == 3 && s.picks.ids.contains("m1")
+    pick_set(mut s, .All)
+    let count = s.picks.ids.len()
+    let fresh = sample_message("new", "News", "news@example.net", "Hello", "", "", 29001082, true, true)
+    s.store.mail.insert(0, move fresh) ?? return assert_failed()
+    rebuild_mail(mut s)
+    assert s.picks.ids.len() == count && !s.picks.ids.contains("new")
+    apply_many(mut s, .Archive, "", false)
+    assert s.rows.len() == 1 && s.store.mail[s.rows[0]].id == "new"
+    undo_change(mut s)
+    assert s.rows.len() == count + 1
+    assert s.sync.pending.is_empty()
+}
+
+test "one batch updates only unread items, undo preserves other flags" {
+    let s = App { sample: false, store: sample_account(29001080) }
+    rebuild_mail(mut s)
+    pick_mail(mut s, 0, false)
+    pick_mail(mut s, 2, true)
+    assert selection_read(s) == .Read
+    apply_many(mut s, .Read, "", false)
+    assert s.sync.pending.len() == 1 && s.sync.pending[0].task == .Bulk
+    let j = s.sync.pending[0]
+    assert j.request.url.ends_with("/messages/batchModify") && j.ids.len() == 2
+    assert j.ids.contains("m0") && j.ids.contains("m2") && !j.ids.contains("m1")
+    assert !s.store.mail[0].flags.unread && !s.store.mail[2].flags.unread
+    s.store.mail[0].flags.starred = false
+    undo_change(mut s)
+    assert s.store.mail[0].flags.unread && !s.store.mail[0].flags.starred && !s.store.mail[1].flags.unread
+    assert s.sync.pending.len() == 2 && s.sync.pending[1].id == "UNREAD"
+}
+
+test "mixed labels add only the missing tags and reverse cleanly on provider failure" {
+    let s = App { sample: false, store: sample_account(29001080) }
+    rebuild_mail(mut s)
+    pick_mail(mut s, 0, false)
+    pick_mail(mut s, 2, true)
+    assert selected_tag_count(s, "studio") == 1
+    apply_many(mut s, .Archive, "studio", false)
+    let job = s.sync.pending.remove(0) ?? return assert_failed()
+    assert job.ids.len() == 2 && s.store.mail[1].labels.contains("studio")
+    reject_job(mut s, job, 403)
+    assert !s.store.mail[1].labels.contains("studio") && s.store.mail[2].labels.contains("studio")
+    assert s.picks.undo.is_empty()
+}
+
+test "trash confirmation and undo keep inbox and archived messages in their original locations" {
+    let s = App { store: sample_account(29001080) }
+    rebuild_mail(mut s)
+    toggle_search(mut s, true)
+    s.query = "from:priya"
+    filter_mail(mut s)
+    pick_set(mut s, .All)
+    assert s.picks.ids.len() == 2
+    selection_action(mut s, .Bulk(.Trash), Input {})
+    assert s.popup == .BulkConfirm && !s.store.mail[2].flags.trash
+    selection_action(mut s, .ConfirmBulk, Input {})
+    assert s.store.mail[2].flags.trash && s.picks.undo.len() == 2
+    undo_change(mut s)
+    let original = find_mail(s.store.mail, "visit1") ?? return assert_failed()
+    assert !s.store.mail[original].flags.trash && !s.store.mail[original].flags.inbox
+    assert !s.store.mail[2].flags.trash && s.store.mail[2].flags.inbox
+}
+
+test "a rejected in-flight batch drops a matching queued inverse" {
+    let s = App { sample: false, store: sample_account(29001080) }
+    rebuild_mail(mut s)
+    pick_set(mut s, .Unread)
+    apply_many(mut s, .Read, "", false)
+    let job = s.sync.pending.remove(0) ?? return assert_failed()
+    undo_change(mut s)
+    assert s.sync.pending.len() == 1
+    reject_job(mut s, job, 500)
+    assert s.sync.pending.is_empty() && s.store.mail[0].flags.unread
+}

@@ -1,0 +1,233 @@
+namespace boltmail
+
+priv struct ServerGroup {
+    folder: ServerFolder, full: bool, uids: Vec<u64> = [], positions: Vec<u64> = []
+}
+
+priv fn server_groups(items: Vec<WireItem>, write: bool) -> Vec<ServerGroup> fails { WireError } {
+    let groups: Vec<ServerGroup> = []
+    for i in 0..items.len() {
+        let (f,uid) = server_identity(items[i].id) catch { WireError { code } => {
+            if write { fail WireError { code } }
+            continue
+        } }
+        let at = for n in 0..groups.len() {
+            let group = groups[n]
+            if group.folder.name == f.name && group.folder.epoch == f.epoch && group.folder.role == f.role &&
+                group.full == items[i].full && group.uids.len() < 300 { break n }
+        } else { groups.len() }
+        if at == groups.len() { groups.push(ServerGroup { folder: f, full: items[i].full }) }
+        groups[at].uids.push(uid)
+        groups[at].positions.push(i)
+    }
+    move groups
+}
+
+// Never generate a wildcard or bridge a hole in a reviewed UID set.
+priv fn uid_set(uids: Vec<u64>) -> str {
+    let sorted = uids.clone()
+    sorted.sort()
+    let ranges: Vec<str> = []
+    let i = 0u64
+    while i < sorted.len() {
+        let first = sorted[i]
+        let last = first
+        i += 1
+        while i < sorted.len() && sorted[i] - last <= 1 { last = sorted[i]; i += 1 }
+        ranges.push(if first == last { "$first" } else { "$first:$last" })
+    }
+    std.text.join(ranges,",")
+}
+
+priv fn imap_received(line: str) -> i64 {
+    let pair = line.split_once("INTERNALDATE \"") ?? return 0
+    let time = pair.after.split_once("\"") ?? return 0
+    let split = time.before.split_whitespace()
+    if split.len() != 3 { return 0 }
+    let stamp = split[0].replace("-", " ")
+    (internet_date("$stamp ${split[1]} ${split[2]}") ?? 0) * 1000
+}
+
+priv fn imap_fetch(mut s: WireSocket, items: Vec<WireItem>, attachment: str) -> Vec<WireResult> needs { WireIO, Platform } fails { WireError } {
+    let result: Vec<WireResult> = Vec.filled(items.len(), WireResult { code: 404 })
+    for group in server_groups(items, false)? {
+        let _ = select_folder(mut s, group.folder, false)?
+        let section = if group.full { "" } else { "HEADER" }
+        let set = uid_set(group.uids)
+        let frames = imap_command(mut s,"UID FETCH $set (UID FLAGS INTERNALDATE BODY.PEEK[$section])")?
+        for frame in frames {
+            let uid = wire_number(frame.line,"UID ") ?? continue
+            if frame.data.is_empty() || has_flag(frame.line,"\\Deleted") { continue }
+            for n in 0..group.uids.len() {
+                if group.uids[n] != uid { continue }
+                let index = group.positions[n]
+                let id = items[index].id
+                let labels = server_labels(group.folder,frame.line)
+                let data = provider_message(id,id,frame.data,labels,group.full,attachment,imap_received(frame.line)) catch {
+                    WireError { code } => { result[index] = WireResult { code }; continue }
+                }
+                result[index] = WireResult { data }
+            }
+        }
+    }
+    move result
+}
+
+// The no-CONDSTORE cursor must stay compatible with existing checkpoints.
+@overflow(wrap)
+priv fn flag_fingerprint(frames: Vec<ServerFrame>) -> (u64,Vec<u64>) {
+    let rows: Vec<(u64,u64)> = []
+    for f in frames {
+        let uid = wire_number(f.line,"UID ") ?? continue
+        let bits = 0u64
+        if has_flag(f.line,"\\Seen") { bits += 1 }
+        if has_flag(f.line,"\\Flagged") { bits += 2 }
+        if has_flag(f.line,"$$Important") { bits += 4 }
+        if has_flag(f.line,"\\Deleted") { bits += 8 }
+        rows.push((uid,bits))
+    }
+    rows.sort_by { a,b => a.0.cmp(b.0) }
+    let hash = 0xcbf29ce484222325u64
+    let uids: Vec<u64> = []
+    for (uid,bits) in rows {
+        for i in 0..8 { hash = (hash ^ ((uid >> (i*8)) & 255)) * 0x100000001b3 }
+        hash = (hash ^ bits) * 0x100000001b3
+        if bits & 8 == 0 { uids.push(uid) }
+    }
+    (hash, move uids)
+}
+
+priv fn recent_flags(mut s: WireSocket, count: u64) -> (u64, Vec<u64>) needs { WireIO } fails { WireError } {
+    if count == 0 { return (0, []) }
+    let start = count - std.num.min(count, 200u64) + 1
+    flag_fingerprint(imap_command(mut s,"FETCH $start:$count (UID FLAGS)")?)
+}
+
+priv fn imap_history(mut s: WireSocket, r: ProviderCall, sel: SelectionInfo) -> str needs { WireIO } fails { WireError } {
+    let old = parameter(r.url,"startHistoryId").split("_")
+    if old.len() != 4 && old.len() != 5 { fail WireError { code: 404 } }
+    let values: Vec<u64> = []
+    for v in old { values.push(std.num.parse_u64(v) ?? fail WireError { code: 404 }) }
+    let next = values[1]
+    if values[0] != sel.folder.epoch || next == 0 || sel.next < next || sel.next - next > 500 || sel.count < values[2] {
+        fail WireError { code: 404 }
+    }
+    let added: Vec<str> = []
+    let changes: Vec<u64> = []
+    let digest = ""
+    if next < sel.next {
+        let rows = imap_command(mut s, "UID FETCH $next:* (UID FLAGS)")?
+        for row in rows {
+            let uid = wire_number(row.line, "UID ") ?? continue
+            if uid >= next && !has_flag(row.line,"\\Deleted") {
+                added.push("{\"message\":{\"id\":${quote(server_id(sel.folder,uid))}}}")
+            }
+        }
+    }
+    if sel.count - values[2] != added.len() { fail WireError { code: 404 } }
+    if sel.count > 0 && values[3] > 0 && sel.modseq > values[3] {
+        let frames = imap_command(mut s,"UID FETCH 1:* (UID FLAGS) (CHANGEDSINCE ${values[3]})")?
+        for f in frames { if wire_number(f.line,"UID ") is .Some(uid) { changes.push(uid) } }
+    } else if sel.count > 0 && (sel.modseq == 0 || values[3] == 0) {
+        let (hash,ids) = recent_flags(mut s,sel.count)?
+        digest = "_$hash"
+        if values.len() < 5 || values[4] != hash { changes = move ids }
+    }
+    let changed: Vec<str> = []
+    for uid in changes {
+        if uid < next { changed.push("{\"message\":{\"id\":${quote(server_id(sel.folder,uid))}}}") }
+    }
+    let cursor = "${sel.folder.epoch}_${sel.next}_${sel.count}_${sel.modseq}$digest"
+    "{\"historyId\":\"$cursor\",\"history\":[{\"messagesAdded\":[${std.text.join(added,",")}],\"labelsAdded\":[${std.text.join(changed,",")}]}]}"
+}
+
+priv fn server_idle(mut s: WireSocket, job: u64) -> str needs { WireIO, Platform } fails { WireError } {
+    if !capability(imap_command(mut s,"CAPABILITY")?, "IDLE") { fail WireError { code: 400 } }
+    let _ = select_folder(mut s, ServerFolder { name: "INBOX", role: "INBOX" }, false)?
+    command_line(s,"A IDLE")?
+    if !wire_line(mut s,65536)?.starts_with("+") { fail WireError { code: 400 } }
+    if WireIO.hint(job) == 0 { fail WireError { code: -2 } }
+    let until = Platform.millis() + 1440000
+    while Platform.millis() < until {
+        s.timeout = std.num.clamp((until - Platform.millis()) / 1000, 1i64, 1440i64).to_i32()
+        let row = wire_line(mut s,65536) catch { WireError { code } => {
+            if Platform.millis() >= until - 1000 { break }
+            fail WireError { code }
+        } }
+        if !row.starts_with("* ") || row.starts_with("* BYE") { fail WireError { code: -1 } }
+        if (row.contains(" EXISTS") || row.contains(" FETCH") || row.contains(" EXPUNGE")) && WireIO.hint(job) == 0 {
+            fail WireError { code: -2 }
+        }
+    }
+    command_line(s,"DONE")?
+    ""
+}
+
+priv fn server_call(r: ProviderCall) -> str needs { WireIO, Platform } fails { WireError } {
+    let oauth = r.client.provider == "fastmail"
+    if oauth && r.path == "refresh" { fail WireError { code: 400 } }
+    if r.path == "refresh" || r.path == "connect" {
+        if r.path == "connect" {
+            let imap = imap_connect(r)?
+            WireIO.close(imap.handle)
+            let smtp = if oauth { smtp_connect(r)? } else { smtp_connect(r) ?? fail WireError { code: -8 } }
+            WireIO.close(smtp.handle)
+        }
+        let secret = quote(r.secret)
+        if oauth { return "{\"access_token\":$secret}" }
+        return "{\"access_token\":$secret,\"refresh_token\":$secret,\"expires_in\":86400}"
+    }
+    if r.path.starts_with("calendars/") || r.path == "users/me/calendarList" || r.path == "contacts" {
+        if oauth { fail WireError { code: 400 } }
+        return dav_call(r)?
+    }
+    let s = imap_connect(r)?
+    defer { WireIO.close(s.handle) }
+    if r.path == "idle" && r.method == "IDLE" { return server_idle(mut s,r.job)? }
+    let address = r.client.id
+    if r.path == "identity" {
+        let subject = "imap:${mail_host(r.client,false)}:${imap_user(r.client)}"
+        return "{\"email\":${quote(address)},\"name\":${quote(address.split("@")[0])},\"email_verified\":true,\"sub\":${quote(subject)}}"
+    }
+    if r.path is "profile" | "history" | "labels/INBOX" {
+        let _ = imap_command(mut s,"ENABLE CONDSTORE") ?? []
+        let sel = select_folder(mut s,ServerFolder { name:"INBOX",role:"INBOX" },false)?
+        if r.path == "history" { return imap_history(mut s,r,sel)? }
+        if r.path == "labels/INBOX" {
+            for f in imap_command(mut s, "STATUS INBOX (UNSEEN)")? {
+                if wire_number(f.line,"UNSEEN ") is .Some(n) { return "{\"messagesUnread\":$n}" }
+            }
+            fail WireError { code: -1 }
+        }
+        let cursor = "${sel.folder.epoch}_${sel.next}_${sel.count}_${sel.modseq}"
+        if sel.modseq == 0 && sel.count > 0 {
+            let (digest, _) = recent_flags(mut s,sel.count)?
+            cursor.push("_$digest")
+        }
+        return "{\"emailAddress\":${quote(address)},\"historyId\":\"$cursor\",\"messagesTotal\":${sel.count}}"
+    }
+    if r.path == "labels" && r.method == "GET" {
+        let labels: Vec<str> = []
+        for f in server_folders(mut s)? {
+            if f.role.is_empty() { labels.push("{\"name\":${quote(f.name)},\"id\":\"f${wire_id(f.name)}\",\"type\":\"user\"}") }
+        }
+        return "{\"labels\":[${std.text.join(labels,",")}]}"
+    }
+    if r.path == "batch" { return wire_multipart(imap_fetch(mut s,wire_batch(r.body)?,"")?)? }
+    if (r.path == "messages" || r.path == "drafts") && r.method == "GET" { return imap_listing(mut s,r)? }
+    if r.method == "DELETE" { return imap_delete(mut s,r)? }
+    if (r.path is "messages/send" | "drafts/send" | "drafts") || r.path.starts_with("drafts/") && r.method == "PUT" {
+        return imap_deliver(mut s,r)?
+    }
+    if r.path == "messages/batchModify" { return imap_change(mut s,r,change_ids(r)?)? }
+    if r.path.starts_with("messages/") || r.path.starts_with("threads/") {
+        let parts = r.path.split("/")
+        if r.method != "GET" { return imap_change(mut s,r,[parts[1].clone()])? }
+        let file = parts.get_cloned(3) ?? ""
+        let item = WireItem { id: parts[1].clone(), full: !file.is_empty() || parameter(r.url,"format") == "full" }
+        let row = wire_single(imap_fetch(mut s,[item],file)?)?
+        if parts[0] == "threads" { return "{\"messages\":[$row]}" }
+        return move row
+    }
+    fail WireError { code: 400 }
+}

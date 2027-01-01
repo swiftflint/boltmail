@@ -1,0 +1,87 @@
+namespace boltmail
+
+// A bounce between accounts shouldn't reparse tens of thousands of JSON
+// rows. Move just the ID/flag index out of the departing session. Never keep
+// a second Store, message headers, bodies, editors, pages or decoded files.
+// All recent accounts share this budget and expire even when the UI is idle.
+priv const RECENT_INDEX_BUDGET: u64 = 786432
+priv const RECENT_INDEX_TTL: i64 = 90
+
+priv struct RecentIndex {
+    account: str, folder: str, bucket: str, subject: str,
+    until: i64, size: u64, manifest: str, rows: Library
+}
+
+priv fn estimate_index(lib: Library) -> u64 {
+    // Includes dense rows, map keys, buckets, and optional per-ID data.
+    let bytes = (std.mem.size_of<MailRow>() + 4) * lib.entries.len() +
+        4 * lib.lookup.slots.len() + 8 * lib.thread_refs.ids.len() +
+        std.mem.size_of<ThreadRefs>() * lib.thread_refs.full.len() +
+        128 * lib.details.len() + 112 * lib.signals.keys.len()
+    if bytes > RECENT_INDEX_BUDGET { return bytes }
+    for block in lib.lookup.blocks { bytes += block.len() }
+    for i in lib.details.keys_view() {
+        let detail = lib.details.get_view(i) ?? continue
+        bytes += detail.order.len() + detail.draft.len()
+        for label in detail.labels { bytes += label.len() + 32 }
+    }
+    for key in lib.signals.keys.keys_view() { bytes += key.len() }
+    for rows in lib.signals.rows { bytes += rows.len() * 8 }
+    bytes
+}
+
+priv fn expire_indexes(mut a: Accounts, now: i64) {
+    if a.indexes.is_empty() || a.indexes[0].until > now { return }
+    a.indexes.retain { v => v.until > now }
+}
+
+priv fn recent_rows(mut s: App) -> Option<RecentIndex> {
+    let count = s.library.entries.len()
+    if !s.prefs.keep_cache || !local_mail(s) || s.library.broken || s.library.transient ||
+        count < 1024 || count != s.library.book.count || count != s.library.lookup.len() ||
+        !s.library.dirty.is_empty() || !s.library.fresh.is_empty() || s.library.book.account != s.bound { return .None }
+    let size = estimate_index(s.library)
+    if size > RECENT_INDEX_BUDGET { return .None }
+    let rows = Library { thread_scan: s.library.thread_scan, entries: std.mem.replace(mut s.library.entries, []),
+        thread_refs: std.mem.replace(mut s.library.thread_refs, ThreadReferences {}),
+        lookup: std.mem.replace(mut s.library.lookup, MailIDs {}), details: std.mem.replace(mut s.library.details, []),
+        signals: std.mem.replace(mut s.library.signals, Campaigns {}) }
+    .Some(RecentIndex { account: s.bound.clone(), bucket: s.sync.bucket.clone(),
+        subject: s.sync.subject.clone(), folder: "", until: s.seconds + RECENT_INDEX_TTL,
+        size, manifest: std.json.encode(s.library.book), rows })
+}
+
+priv fn keep_index(mut a: Accounts, previous: u64, move index: RecentIndex) {
+    let item = a.book.items[previous]
+    if item.login.account != index.account || item.login.bucket != index.bucket || item.subject != index.subject { return }
+    index.folder = item.directory.clone()
+    let entering = a.book.items[a.book.current].login.account
+    // Do not evict the destination just before consuming it. Its rows
+    // become the active index and don't count towards the inactive budget.
+    let used = index.size
+    for v in a.indexes { if v.account != entering { used += v.size } }
+    while used > RECENT_INDEX_BUDGET || a.indexes.len() >= 5 {
+        let k = if a.indexes[0].account == entering { 1u64 } else { 0u64 }
+        let removed = a.indexes.remove(k) ?? return
+        used -= removed.size
+    }
+    a.indexes.push(move index)
+}
+
+priv fn park_index(mut s: App, previous: u64) {
+    if recent_rows(mut s) is .Some(index) { keep_index(mut s.accounts, previous, move index) }
+}
+
+priv fn take_index(mut a: Accounts, account: str, manifest: str, now: i64) -> Option<Library> {
+    if a.indexes.is_empty() || a.book.current >= a.book.items.len() { return .None }
+    let item = a.book.items[a.book.current]
+    if item.login.account != account { return .None }
+    for i in 0..a.indexes.len() {
+        if a.indexes[i].account != account { continue }
+        let saved = a.indexes.remove(i) ?? return .None
+        if saved.folder != item.directory || saved.bucket != item.login.bucket || saved.subject != item.subject ||
+            saved.until <= now || saved.manifest != manifest { return .None }
+        return .Some(move saved.rows)
+    }
+    .None
+}

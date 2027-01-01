@@ -1,0 +1,372 @@
+namespace boltmail
+
+test "a full local index pages old labels and folders beyond the resident header budget" {
+    provide { Platform } {
+        let s = App { sample: false, store: Store { account: "me@example.com" } }
+        s.library.transient = true
+        for n in 0..21 {
+            let block = MailBlock {}
+            for j in 0..35 {
+                let i = n * 35 + j
+                let m = Mail { id: "m$i", subject: "Note $i", sender: "Tea", address: "tea@example.com",
+                    when: 30200000 - i.to_i64(), flags: Flags { inbox: i < 700, sent: i >= 700, unread: true } }
+                if i % 20 == 0 { m.labels.push("Label_green") }
+                assert pack_mail(mut block, m, .Priority, "data $i")
+            }
+            assert publish_block(mut s.library, move block)
+        }
+        s.library.book.complete = true
+        assert commit_library(mut s.library)
+        assert s.library.book.count == 735
+        rebuild_mail(mut s)
+        assert mail_page_count(s.pager) == 20 && s.counts.inbox == 700
+        for i in 0..20 {
+            go_to_mail_page(mut s, i)
+            assert read_local_page(mut s)
+            assert s.rows.len() == 35 && s.store.mail.len() <= HEADER_LIMIT
+            assert s.store.mail[s.rows[0]].id == "m${i * 35}"
+        }
+        go_to_mail_page(mut s, 0)
+        assert read_local_page(mut s)
+        assert s.store.mail[s.rows[34]].subject == "Note 34"
+        set_folder(mut s, .Sent)
+        assert read_local_page(mut s)
+        assert s.rows.len() == 35 && s.store.mail[s.rows[0]].subject == "Note 700"
+        s.store.labels.push(Label { id: "Label_green", name: "Green" })
+        s.sync.colored.push("Label_green")
+        open_label(mut s, 0)
+        request_folder(mut s)
+        assert read_local_page(mut s)
+        assert s.pager.local_rows == 37 && s.rows.len() == 35
+        go_to_mail_page(mut s, 1)
+        assert read_local_page(mut s)
+        assert s.sync.pending.is_empty() && s.sync.background.is_empty()
+        assert s.rows.len() == 2 && s.store.mail[s.rows[1]].subject == "Note 720"
+        let entry = expand_ref(s.library, 720)
+        let data = library_read(s.library, MAIL_BODIES + entry.file.to_i32())
+        assert (cached_payload(data, entry.body) ?? "") == "data 720"
+        assert cached_payload("1\n", 1).is_none() && cached_payload("", 0).is_none()
+    }
+}
+
+test "local snapshots keep flagged changes and deletions when a page leaves memory" {
+    provide { Platform } {
+        let s = App { sample: false, store: Store { account: "me@example.com" } }
+        s.library.transient = true
+        s.library.book.complete = true
+        s.store.mail.push(Mail { id: "m", when: 11, sender: "Ada", address: "a@example.com",
+            subject: "Test", flags: Flags { inbox: true, unread: true } })
+        rebuild_mail(mut s)
+        assert flush_headers(mut s)
+        assert s.rows.len() == 1
+        apply_change(mut s, 0, .Archive, false)
+        assert s.rows.is_empty()
+        s.store.mail.clear()
+        s.insights.clear()
+        set_folder(mut s, .Archive)
+        assert read_local_page(mut s)
+        assert s.rows.len() == 1 && !s.store.mail[0].flags.inbox
+        remove_headers(mut s, ["m"])
+        rebuild_mail(mut s)
+        assert s.rows.is_empty() && s.library.entries[0].removed
+        assert commit_library(mut s.library)
+    }
+}
+
+test "the current index overrides stale labels in an offline MIME block" {
+    provide { Platform } {
+        let s = App { sample: false, store: Store { account: "me@example.com" } }
+        s.library.transient = true
+        let data = server_message("a1", "Test")
+        let m = parse_gmail(std.json.Cursor.new(data), 0, false) ?? return assert_failed()
+        let block = MailBlock {}
+        assert pack_mail(mut block, m.mail, .Priority, data)
+        assert publish_block(mut s.library, move block)
+        s.library.book.complete = true
+        rebuild_mail(mut s)
+        assert read_local_page(mut s) && s.rows.len() == 1
+        apply_change(mut s, s.rows[0], .Read, false)
+        let read = Job { task: .Message, id: "a1", request: message_get("a1", true) }
+        assert read_local_body(mut s, read)
+        assert s.store.mail[s.rows[0]].body == "Hello" && !s.store.mail[s.rows[0]].flags.unread
+    }
+}
+
+test "history only requests bodies for new messages and oversized arrivals fall back once" {
+    let s = App { sample: false, store: Store { account: "me@example.com", history: "120" } }
+    s.library.book.complete = true
+    insert_ref(mut s.library, MailRef { id: "old", file: 1, body: 1, when: 10, flags: Flags {} })
+    s.sync.delta = ["old", "new"]
+    ingest_history(mut s, std.json.Cursor.new(r#"{"historyId":"140"}"#))
+    assert s.sync.background.len() == 2 && s.sync.history_work == 2
+    let received = s.sync.background.remove(0)?
+    assert received.ids[0] == "new" && received.bodies
+    let labels = s.sync.background.remove(0)?
+    assert labels.ids[0] == "old" && !labels.bodies
+    reject_job(mut s, received, -3)
+    let single = s.sync.background.remove(0)?
+    assert single.bodies && single.request.url.contains("format=full") && s.sync.history_work == 2
+    reject_job(mut s, single, -3)
+    let header = s.sync.background.remove(0)?
+    assert !header.bodies && header.request.url.contains("format=metadata") && s.sync.history_work == 2
+    reject_job(mut s, header, 404)
+    assert s.sync.history_work == 1 && s.store.history == "120"
+    ingest_batch(mut s, labels, multipart_message(server_message("old", "Same message")))
+    assert s.sync.history_work == 0 && s.store.history == "140"
+    s.library.transient = true
+    s.sync.delta = ["uncached"]
+    ingest_history(mut s, std.json.Cursor.new(r#"{"historyId":"150"}"#))
+    assert !s.sync.background[0].bodies
+}
+
+test "a batch of older arrivals reaches the complete index even at the hot header limit" {
+    provide { Platform } {
+        let s = App { sample: false, store: Store { account: "me@example.com" } }
+        s.library.transient = true
+        s.library.book.complete = true
+        for i in 0..HEADER_LIMIT {
+            s.store.mail.push(Mail { id: "hot$i", subject: "Letter $i", address: "a@example.com",
+                sender: "A", when: 10000 + i.to_i64(), flags: Flags { inbox: true } })
+        }
+        s.current = 80
+        s.undo_id = "hot0"
+        rebuild_mail(mut s)
+        assert flush_headers(mut s)
+        let current = s.pager.current.ids.clone()
+        let job = Job { task: .Batch, request: pending_batch(), id: "history", background: true,
+            ids: ["earlier", "older", "hot1"] }
+        let first = multipart_message(standalone_message("earlier", "First"))
+        let second = multipart_message(standalone_message("older", "Second"))
+        let third = multipart_message(server_message("hot1", "Updated"))
+        let data = first.replace("--batch--", second.replace("--batch--", third))
+        ingest_batch(mut s, job, data)
+        assert flush_headers(mut s) && commit_library(mut s.library)
+        assert s.library.book.count == HEADER_LIMIT + 2 && s.store.mail.len() == HEADER_LIMIT
+        assert s.store.mail[s.current].id == "hot80" && find_mail(s.store.mail, "hot0").is_some()
+        assert s.insights.len() == s.store.mail.len() && s.pager.current.ids == current
+        for id in job.ids { assert find_mail(s.store.mail, id).is_some() }
+        go_to_mail_page(mut s, mail_page_count(s.pager) - 1)
+        assert read_local_page(mut s)
+        assert s.pager.current.ids.contains("earlier") && s.pager.current.ids.contains("older")
+    }
+}
+
+test "local read flags, opening and tags survive a cold page without leaving stale filtered rows" {
+    provide { Platform } {
+        let s = App { sample: false, store: Store { account: "me@example.com" } }
+        s.library.transient = true
+        s.library.book.complete = true
+        s.store.mail.push(Mail { id: "m", when: 11, sender: "Ada", address: "a@example.com",
+            subject: "Proofs", loaded: true, flags: Flags { inbox: true, unread: true } })
+        rebuild_mail(mut s)
+        assert flush_headers(mut s) && commit_library(mut s.library)
+        apply_change(mut s, 0, .Read, false)
+        assert s.counts.inbox == 0 && s.rows.len() == 1 && s.library.dirty.len() == 1
+        read_message(mut s, 0)
+        assert s.library.entries[0].opened && !s.library.entries[0].flags.unread
+        set_folder(mut s, .Inbox)
+        s.unread = true
+        reset_pages(mut s)
+        filter_mail(mut s)
+        assert s.rows.is_empty()
+        apply_change(mut s, 0, .Unread, false)
+        assert s.rows.len() == 1 && s.counts.inbox == 1
+        apply_change(mut s, 0, .Read, false)
+        assert s.rows.is_empty() && s.counts.inbox == 0
+        s.store.labels.push(Label { id: "Label_x", name: "Library" })
+        open_label(mut s, 0)
+        assert s.rows.is_empty()
+        tag_message(mut s, 0, "Label_x", false)
+        assert s.rows.len() == 1
+        s.store.mail.clear()
+        s.insights.clear()
+        filter_mail(mut s)
+        assert read_local_page(mut s) && s.rows.len() == 1
+        assert s.store.mail[0].opened && !s.store.mail[0].flags.unread && s.store.mail[0].labels.contains("Label_x")
+        tag_message(mut s, 0, "Label_x", true)
+        assert s.rows.is_empty()
+    }
+}
+
+test "small messages on either side of a large MIME payload open from separate encrypted blocks" {
+    provide { Platform } {
+        let lib = Library { transient: true }
+        let block = MailBlock {}
+        let large: Vec<u8> = Vec.filled(MAIL_BLOCK_TARGET + 1, 120)
+        let data = std.Vec.into_str(move large) ?? return assert_failed()
+        for i in 0..4 {
+            let m = Mail { id: "m$i", subject: "Letter $i", sender: "Tea", address: "tea@example.com", when: 10 }
+            if i == 1 { assert pack_received(mut lib, mut block, m, .Priority, data) }
+            else { assert pack_received(mut lib, mut block, m, .Priority, "letter $i") }
+        }
+        assert publish_block(mut lib, move block) && commit_library(mut lib)
+        assert lib.book.files == 3 && lib.book.count == 4
+        for i in 0..4 {
+            let ref = expand_ref(lib, i)
+            let bodies = library_read(lib, MAIL_BODIES + ref.file.to_i32())
+            let text = cached_payload(bodies, ref.body) ?? return assert_failed()
+            if i == 1 { assert text == data }
+            else { assert bodies.len() < 32 && text == "letter $i" }
+            let headers = library_read(lib, MAIL_HEADERS + ref.file.to_i32())
+            let m = cached_header(headers, ref) ?? return assert_failed()
+            assert m.subject == "Letter $i"
+        }
+    }
+}
+
+test "the compact catalog preserves IDs and optional message fields across segment boundaries" {
+    let lib = Library {}
+    for i in 0..1030 {
+        let row = MailRef { id: "m$i", when: i.to_i64(), flags: Flags { inbox: true },
+            file: i / 35 + 1, header: i * 22, body: i * 144 + 1, group: 2, opened: i % 2 == 0 }
+        if i % 512 == 0 { row.labels = ["Label_red"]; row.order = "order$i" }
+        if i == 1025 { row.draft = "draft1" }
+        insert_ref(mut lib, move row)
+    }
+    assert lib.details.len() == 4 && lib.lookup.len() == 1030
+    forget_ref(mut lib, "m10")
+    let entry = expand_ref(lib, 512)
+    entry.order = ""
+    entry.labels.clear()
+    store_ref(mut lib, 512, move entry)
+    assert lib.details.len() == 3 && !lib.entries[512].delivery
+    for i in 0..lib.entries.len() {
+        let ref = expand_ref(lib, i)
+        assert ref.id == "m$i" && ref.removed == (i == 10) && ref.opened == (i % 2 == 0)
+        assert ref.file == i / 35 + 1 && ref.header == i * 22 && ref.body == i * 144 + 1 && ref.group == 2
+        assert indexed_label(lib, i, "Label_red") == (i == 0 || i == 1024)
+        assert ref.order.is_empty() == !lib.entries[i].delivery
+        assert ref.draft == (if i == 1025 { "draft1" } else { "" })
+        assert (lib.lookup.get_str(ref.id) ?? 9999) == i
+    }
+}
+
+test "Version one libraries retain all segment addresses on upgrade" {
+    let legacy = MailBook { version: 1, count: 1031, files: 130 }
+    assert prepare_manifest(mut legacy)
+    assert legacy.version == 2 && legacy.width == 512 && legacy.banks.len() == 3
+    for i in 0..legacy.banks.len() {
+        assert segment_slot(i, legacy.banks[i]) == MAIL_INDEX + i.to_i32()
+    }
+    let lib = Library { book: legacy }
+    dirty_segment(mut lib, 511)
+    dirty_segment(mut lib, 512)
+    dirty_segment(mut lib, 1023)
+    assert lib.dirty.len() == 2 && lib.dirty[0] == 0 && lib.dirty[1] == 1
+}
+
+test "Mailbox recovery rejects invalid index widths and slot maps" {
+    let current = MailBook { count: 129, files: 6, banks: [1, 0] }
+    assert prepare_manifest(mut current)
+    assert segment_slot(0, current.banks[0]) == MAIL_INDEX_COPY
+    assert segment_slot(1, current.banks[1]) == MAIL_INDEX + 1
+    current.width = 0
+    assert !prepare_manifest(mut current)
+    current.width = INDEX_SIZE
+    current.banks[0] = 2
+    assert !prepare_manifest(mut current)
+    current.banks = [1]
+    assert !prepare_manifest(mut current)
+    current.version = 3
+    assert !prepare_manifest(mut current)
+}
+
+test "mail ID blocks preserve long, mixed-case and leading-zero keys across resize and collisions" {
+    let ids = MailIDs {}
+    assert !ids.contains("missing")
+    for id in ["A000a", "A000A", "A", "0", "00"] { ids.append(id) }
+    let longest = ""
+    for _ in 0..512 { longest.push("x") }
+    for i in 5..4100 {
+        if i % ID_BLOCK == 0 { ids.append("next$i") }
+        else if i == 255 { ids.append(longest) }
+        else { ids.append("m$i") }
+    }
+    let unique = 0u64
+    for i in 0..ids.len() {
+        let id = ids.at(i)
+        assert ids.get_str(id)? == i
+        if id.starts_with("m") { unique += 1 }
+    }
+    assert unique > 4000 && ids.blocks.len() == 17
+    assert ids.at(0) == "A000a" && ids.at(1) == "A000A"
+    assert ids.at(3) == "0" && ids.at(4) == "00" && ids.at(255) == longest
+    assert !ids.contains("a000a") && !ids.contains("m4100")
+}
+
+test "dense mailbox rows only allocate additional reply references when required" {
+    let lib = Library {}
+    assert std.mem.size_of<ThreadStamp>() == 16 && std.mem.size_of<ThreadNode>() <= 24
+    for i in 0..2048 {
+        let key = ThreadKey { native: i + 1, ready: true, millis: (i % 1000).to_u16() }
+        insert_ref(mut lib, MailRef { id: "m$i", when: i.to_i64(), flags: Flags {}, links: key })
+    }
+    assert lib.thread_refs.full.is_empty() && lib.thread_refs.ids.is_empty()
+    let direct = ThreadKey { native: 4, message: 43, ready: true }
+    replace_thread_key(mut lib, 3, direct)
+    replace_thread_key(mut lib, 3, direct)
+    assert lib.thread_refs.ids.len() == 1 && lib.thread_refs.full.is_empty()
+    assert expand_ref(lib, 3).links == direct
+    let thread = ThreadKey { native: 5, message: 43, root: 21, parent: 41, topic: 22, millis: 566,
+        ready: true, relay: true, response: true }
+    for _ in 0..4 {
+        let entry = expand_ref(lib, 3)
+        entry.links = thread
+        store_ref(mut lib, 3, move entry)
+    }
+    assert lib.thread_refs.full.len() == 1 && expand_ref(lib, 3).links == thread
+    prepare_threads(mut lib)
+    assert lib.threads.nodes[3].group == lib.threads.nodes[4].group
+    let simple = ThreadKey { native: 4, ready: true }
+    replace_thread_key(mut lib, 3, simple)
+    assert expand_ref(lib, 3).links == simple
+}
+
+test "reply children can precede their original without claiming the Message-ID twice" {
+    let lib = Library {}
+    for i in 0..2 {
+        let reply = ThreadKey { native: i+1, message: 100+i, parent: 42, root: 42, ready: true, response: true }
+        insert_ref(mut lib, MailRef { id: "child$i", when: i.to_i64(), flags: Flags {}, links: reply })
+    }
+    prepare_threads(mut lib)
+    assert lib.threads.nodes[0].group == lib.threads.nodes[1].group
+    let original = ThreadKey { native: 9, message: 42, ready: true }
+    insert_ref(mut lib, MailRef { id: "original", when: 1, flags: Flags {}, links: original })
+    prepare_threads(mut lib)
+    assert lib.threads.nodes[2].group == lib.threads.nodes[1].group
+    assert lib.thread_refs.ids.len() == 1 && lib.thread_refs.full.len() == 2
+    let reused = ThreadKey { native: 10, message: 42, ready: true }
+    insert_ref(mut lib, MailRef { id: "reused", when: 2, flags: Flags {}, links: reused })
+    prepare_threads(mut lib)
+    for i in 0..4 { assert lib.threads.nodes[i].group.to_u64() == i }
+}
+
+test "reply lookup retains late owners, absent parents and duplicate decisions through table growth" {
+    let lib = Library {}
+    for chunk in 0..5 {
+        for j in 0..120 {
+            let i = chunk*120 + j
+            let id = (i+1)*10
+            let reply = ThreadKey { native: id+1, message: id+1, parent: id, root: id, response: true, ready: true }
+            let original = ThreadKey { native: id, message: id, ready: true }
+            insert_ref(mut lib, MailRef { id: "reply$i", when: i.to_i64(), flags: Flags {}, links: reply })
+            insert_ref(mut lib, MailRef { id: "from$i", when: i.to_i64(), flags: Flags {}, links: original })
+        }
+        prepare_threads(mut lib)
+        for i in 0..(chunk+1)*120 {
+            let group = lib.threads.nodes[i*2].group
+            assert group == lib.threads.nodes[i*2+1].group
+            assert lib.threads.nodes[group.to_u64()].count == 2
+        }
+    }
+    let missing = ThreadKey { native: 20002, parent: 20001, ready: true, response: true }
+    insert_ref(mut lib, MailRef { id: "missing", when: 1, flags: Flags {}, links: missing })
+    prepare_threads(mut lib)
+    for i in 0..2 {
+        let duplicate = ThreadKey { native: 30001+i, message: 20001, ready: true }
+        insert_ref(mut lib, MailRef { id: "owner$i", when: 2, flags: Flags {}, links: duplicate })
+    }
+    prepare_threads(mut lib)
+    for i in 1200..1203 { assert lib.threads.nodes[i].group.to_u64() == i }
+    assert std.mem.size_of<ReferenceOwner>() == 8
+}

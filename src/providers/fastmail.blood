@@ -1,0 +1,42 @@
+namespace boltmail
+
+// A Fastmail OAuth grant is only valid for these two services. Ignore
+// custom hosts and secondary SMTP credentials for this provider.
+priv fn mail_host(c: Client, smtp: bool) -> str {
+    if c.provider == "fastmail" { return if smtp { FASTMAIL_SMTP.clone() } else { FASTMAIL_IMAP.clone() } }
+    if smtp { c.outgoing.clone() } else { c.incoming.clone() }
+}
+
+priv fn fastmail_payload(id: str, secret: str) -> str fails { WireError } {
+    if !email_address(id) { fail WireError { code: 400 } }
+    if secret.is_empty() || !safe_header(secret) || !secret.is_ascii() || secret.contains(" ") { fail WireError { code: 401 } }
+    std.enc.base64_str("user=$id\u{1}auth=Bearer $secret\u{1}\u{1}",.Standard)
+}
+
+priv fn fastmail_imap(mut s: WireSocket, payload: str) needs { WireIO } fails { WireError } {
+    command_line(s,"A AUTHENTICATE XOAUTH2")?
+    let sent = false
+    for _ in 0..128 {
+        let reply = wire_line(mut s,65536)?
+        if !sent && (reply == "+" || reply == "+ ") {
+            command_line(s,payload)?
+            sent = true
+        } else if reply.starts_with("+") {
+            command_line(s,"")?
+            fail WireError { code: 401 }
+        } else if reply.starts_with("A ") {
+            let code = reply.split_whitespace().get_cloned(1) ?? ""
+            if code == "OK" && sent { return }
+            fail WireError { code: if code == "NO" { 401 } else { 400 } }
+        } else if !reply.starts_with("* ") { fail WireError { code: -1 } }
+    }
+    fail WireError { code: -1 }
+}
+
+priv fn fastmail_smtp(mut s: WireSocket, payload: str) needs { WireIO } fails { WireError } {
+    command_line(s,"AUTH XOAUTH2 $payload")?
+    let code = smtp_code(mut s)?
+    if code == 235 { return }
+    if code == 334 { command_line(s,"")? }
+    fail WireError { code: if code == 334 || code == 535 { 401 } else { -8 } }
+}

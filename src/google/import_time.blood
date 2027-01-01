@@ -1,0 +1,92 @@
+namespace boltmail
+
+// Keep the cost of each kind of work with the encrypted cursor. Only
+// durations survive a restart, never a wall-clock deadline or boot time.
+@derive(std.Json)
+priv struct IndexPace {
+    message_us: i64 = 0, bulk_us: i64 = 0, page_ms: i64 = 0, listed: u64 = 0
+}
+
+// Smooth batches rather than individual messages. One unusually slow
+// folder or an almost empty response shouldn't move the estimate far.
+priv fn smooth_pace(previous: i64, sample: i64) -> i64 {
+    if sample <= 0 { return previous }
+    if previous <= 0 { return sample }
+    let bounded = std.num.clamp(sample, previous / 3, previous * 3)
+    (previous * 7 + bounded + 4) / 8
+}
+
+priv fn index_sample(mut s: App) -> i64 {
+    let now = s.library.book.index_ms
+    let start = std.mem.replace(mut s.seed.sample_at, now)
+    if start < 0 || start >= now { return 0 }
+    std.num.min(now - start, 120000)
+}
+
+priv fn sample_listing(mut s: App, rows: u64) {
+    let ms = index_sample(mut s)
+    s.library.book.pace.page_ms = smooth_pace(s.library.book.pace.page_ms, ms)
+    s.library.book.pace.listed += rows
+}
+
+// Gmail allows an initial burst before the scheduler settles. For large
+// accounts use the sustained header budget until regular batches arrive.
+priv fn sustained_header_us() -> i64 { (HEADER_GET * 60000000 / SYNC_ALLOWANCE).to_i64() }
+
+priv fn sample_headers(mut s: App, rows: u64, bulk: bool) {
+    let ms = index_sample(mut s)
+    if rows == 0 || ms == 0 { return }
+    let cost = std.num.max(1, ms * 1000 / rows.to_i64())
+    if bulk {
+        s.library.book.pace.bulk_us = smooth_pace(s.library.book.pace.bulk_us, cost)
+    } else {
+        let prior = s.library.book.pace.message_us
+        if s.library.book.total > 90 {
+            if s.seed.inbox_first || s.library.book.budget.warm_until > s.seconds { return }
+            // A short page tail or post-restart burst can be the first
+            // observation. Give those the same bounds as later outliers.
+            let steady = sustained_header_us()
+            if prior == 0 && (cost < steady / 3 || cost > steady * 3) { prior = steady }
+        }
+        s.library.book.pace.message_us = smooth_pace(prior, cost)
+    }
+}
+
+priv fn known_index_size(book: MailBook) -> bool {
+    book.total > 0 && book.total <= 4294967295 && book.count <= book.total
+}
+
+// Zero means there isn't a useful estimate yet. Never show a completed
+// countdown while Gmail is still checking IDs or an import has stalled.
+priv fn index_seconds_left(s: App) -> i64 {
+    let book = s.library.book
+    if !index_running(s) || !known_index_size(book) { return 0 }
+    let checking = book.bulk_folder >= 3
+    let fast = !checking && s.sync.imap && !s.seed.bulk_fallback && book.total > 90
+    let missing = (book.total - book.count).to_i64()
+    let ms = 0i64
+    if fast {
+        // Upgrading an existing library can scan ranges already on disk.
+        // Count the remaining sequence numbers even on a duplicate hit.
+        if book.pace.bulk_us <= 0 { return 0 }
+        let rows = std.num.max(missing, book.bulk_next.to_i64())
+        ms = rows * book.pace.bulk_us / 1000
+    } else if missing > 0 {
+        let cost = book.pace.message_us
+        if cost <= 0 && book.total > 90 && book.count > 0 { cost = sustained_header_us() }
+        if cost <= 0 { return 0 }
+        ms = missing * cost / 1000
+    }
+    // The IMAP pass finishes with a separate API scan. It can take
+    // many requests even when every message is in the index.
+    if fast || checking {
+        let ids = book.total - std.num.min(book.total, book.pace.listed)
+        ms += ((ids + 499) / 500).to_i64() * book.pace.page_ms
+    }
+    if ms <= 0 { return 0 }
+    let seconds = (ms + 999) / 1000
+    let wait = std.num.max(0, s.seed.wake - s.seconds)
+    if s.seed.failures > 0 && wait > 0 { return seconds + wait }
+    let age = if s.seed.sample_at < 0 { 0i64 } else { std.num.max(0, book.index_ms - s.seed.sample_at) / 1000 }
+    std.num.max(wait, seconds - age)
+}

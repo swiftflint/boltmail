@@ -1,0 +1,254 @@
+namespace boltmail
+
+priv fn calendar_list(page: str) -> Request {
+    let url = "$CALENDAR/users/me/calendarList?maxResults=250"
+    if !page.is_empty() { url.push("&pageToken=${encode(page)}") }
+    Request { url }
+}
+
+priv fn popup_reminders(list: std.json.Cursor) -> Vec<i64> {
+    let result: Vec<i64> = []
+    let iter = list
+    while (iter.next_elem() ?? .None) is .Some(item) {
+        if field(item, "method") != "popup" { continue }
+        let minutes = item.i64_or("minutes", -1) ?? continue
+        if minutes >= 0 && minutes <= 40320 && !result.contains(minutes) { result.push(minutes) }
+        if result.len() >= 5 { break }
+    }
+    move result
+}
+
+priv fn calendar_meet(entry: std.json.Cursor) -> bool {
+    let list = sub(sub(entry, "conferenceProperties"), "allowedConferenceSolutionTypes")
+    while (list.next_elem() ?? .None) is .Some(kind) {
+        if (kind.as_str() ?? "") == "hangoutsMeet" { return true }
+    }
+    false
+}
+
+priv fn parse_calendars(root: std.json.Cursor) -> Vec<Calendar> {
+    let items = sub(root, "items")
+    let result: Vec<Calendar> = []
+    while (items.next_elem() ?? .None) is .Some(entry) {
+        let role = field(entry, "accessRole")
+        let name = field(entry, "summaryOverride")
+        if name.is_empty() { name = field(entry, "summary") }
+        let id = field(entry, "id")
+        if id.is_empty() || role == "none" { continue }
+        let primary = entry.bool_or("primary", false) ?? false
+        result.push(Calendar { id, name: clean_line(name), zone: field(entry, "timeZone"),
+            primary, meet_allowed: calendar_meet(entry), reminders: popup_reminders(sub(entry, "defaultReminders")), writable: role == "owner" || role == "writer", color: field(entry, "backgroundColor"),
+            visible: primary || (entry.bool_or("selected", false) ?? false) })
+    }
+    move result
+}
+
+priv fn event_path(calendar: str) -> str { "$CALENDAR/calendars/${encode(calendar)}/events" }
+
+priv fn list_events(calendar: str, day: i64, period: Period, zone: str, page: str) -> Request {
+    let (a, b) = bounds(day, period)
+    calendar_window(calendar, a, b, zone, page)
+}
+
+priv fn calendar_window(calendar: str, a: i64, b: i64, zone: str, page: str) -> Request {
+    // A one-day margin covers every UTC offset. Google handles DST and
+    // expands each recurring exception in the requested display time zone.
+    let lo = encode("${iso(a - 1)}T00:00:00Z")
+    let hi = encode("${iso(b + 1)}T00:00:00Z")
+    let url = "${event_path(calendar)}?singleEvents=true&orderBy=startTime&maxResults=250&timeMin=$lo&timeMax=$hi&timeZone=${encode(zone)}"
+    if !page.is_empty() { url.push("&pageToken=${encode(page)}") }
+    Request { url }
+}
+
+priv fn event_time(c: std.json.Cursor) -> Option<i64> {
+    let dt = field(c, "dateTime")
+    if dt.is_empty() { return .Some(date_key(field(c, "date"))? * DAY) }
+    if dt.len() < 16 || dt.byte(10) != 84 || !dt.is_char_boundary(16) { return .None }
+    local_stamp(dt[0..10], dt[11..16])
+}
+
+// Event files are ordinary external links. Do not fetch a preview, an
+// icon or Drive metadata while synchronizing a calendar.
+priv fn calendar_files(c: std.json.Cursor) -> Vec<EventFile> {
+    let list = sub(c, "attachments")
+    let result: Vec<EventFile> = []
+    let urls: Set<str> = []
+    while (list.next_elem() ?? .None) is .Some(file) {
+        if result.len() >= 25 { break }
+        let url = field(file, "fileUrl")
+        if https_host(url).is_none() || urls.contains(url) { continue }
+        urls.insert(url.clone())
+        let title = clean_line(field(file, "title"))
+        if title.is_empty() { title = "Attachment" }
+        result.push(EventFile { url, title: bounded(title, 256), mime: bounded(field(file, "mimeType"), 100) })
+    }
+    move result
+}
+
+priv fn parse_event(c: std.json.Cursor, cal: Calendar, color: u64) -> Option<Event> {
+    let from = sub(c, "start")
+    event_fields(c, cal, color, event_time(from)?, event_time(sub(c, "end"))?, utc_stamp(field(from, "dateTime")) ?? 0)
+}
+
+// Providers may return a UTC expansion, a named civil time or a floating time.
+// Keep the instant for alerts and convert each endpoint using its own offset.
+priv fn provider_time(c: std.json.Cursor, display_utc: bool) -> Option<(i64, i64)> needs { Platform } {
+    let wall = event_time(c)?
+    let dt = field(c, "dateTime")
+    let zone = field(c, "timeZone")
+    if dt.is_empty() { return .Some((wall, 0)) }
+    let utc = utc_stamp(dt) ?? {
+        if zone.is_empty() { return .Some((wall, 0)) }
+        Platform.zone_time(zone, wall)
+    }
+    if utc < -36816480 || utc > 153720000 { return .None }
+    .Some((if display_utc { utc } else { utc + Platform.offset(utc * 60) }, utc))
+}
+
+priv fn utc_view(s: App) -> bool { s.zone == "Etc/UTC" || s.zone == "UTC" }
+
+priv fn display_event(c: std.json.Cursor, cal: Calendar, color: u64, display_utc: bool) -> Option<Event> needs { Platform } {
+    let (start, utc) = provider_time(sub(c, "start"), display_utc)?
+    let (end, last) = provider_time(sub(c, "end"), display_utc)?
+    // The grid needs a positive span even for an instant or a repeated hour.
+    // A title-only edit leaves the original DTSTART and duration on the server.
+    if end <= start && field(sub(c, "start"), "date").is_empty() && last >= utc {
+        if end == start || (utc != 0 || last != 0) && last > utc { end = start + std.num.max(1, last - utc) }
+    }
+    event_fields(c, cal, color, start, end, utc)
+}
+
+priv fn event_fields(c: std.json.Cursor, cal: Calendar, color: u64, start: i64, end: i64, utc_start: i64) -> Option<Event> {
+    let id = field(c, "id")
+    if id.is_empty() || field(c, "status") == "cancelled" { return .None }
+    let from = sub(c, "start")
+    if end <= start { return .None }
+    let all_day = !field(from, "date").is_empty()
+    let conference = sub(c, "conferenceData")
+    let meet = field(c, "hangoutLink")
+    if meet.is_empty() {
+        let entries = sub(conference, "entryPoints")
+        while (entries.next_elem() ?? .None) is .Some(point) {
+            if field(point, "entryPointType") == "video" {
+                let uri = field(point, "uri")
+                if uri.starts_with("https://") { meet = move uri; break }
+            }
+        }
+    }
+    let organizer = sub(c, "organizer")
+    let attendees = sub(c, "attendees")
+    let guests: Vec<str> = []
+    let response = ""
+    let guest_info: Vec<EventGuest> = []
+    let omitted = c.bool_or("attendeesOmitted", false) ?? false
+    while (attendees.next_elem() ?? .None) is .Some(person) {
+        if person.bool_or("self", false) ?? false { response = field(person, "responseStatus") }
+        else {
+            let address = clean_line(field(person, "email"))
+            if guests.len() >= 100 || address.is_empty() || address.contains(",") { omitted = true; continue }
+            guests.push(address)
+            guest_info.push(EventGuest { name: bounded(clean_line(field(person, "displayName")), 160),
+                status: bounded(field(person, "responseStatus"), 24), resource: person.bool_or("resource", false) ?? false })
+        }
+    }
+    let reminders = sub(c, "reminders")
+    let overrides = popup_reminders(sub(reminders, "overrides"))
+    let defaults = reminders.bool_or("useDefault", overrides.is_empty()) ?? true
+    let reminder: i64 = -1
+    if defaults { overrides.clear() }
+    else { reminder = overrides.remove(0) ?? -2 }
+    let title = clean_line(field(c, "summary"))
+    if title.is_empty() { title = "Busy" }
+    let writable = cal.writable && !(c.bool_or("locked", false) ?? false) &&
+        ((organizer.bool_or("self", false) ?? false) || (c.bool_or("guestsCanModify", false) ?? false) ||
+         field(organizer, "email").is_empty() || field(organizer, "email") == cal.id)
+    let status = field(sub(sub(conference, "createRequest"), "status"), "statusCode")
+    let generated = !meet.is_empty() || (conference.kind() ?? .Null) == .Object && status != "failure"
+    let event = Event { id, calendar: cal.id.clone(), etag: field(c, "etag"),
+        title: bounded(title, 1024), start, end, all_day, location: bounded(clean_line(field(c, "location")), 1024),
+        notes: bounded(field(c, "description"), 65536), guests: std.text.join(guests, ", "),
+        guest_info, guests_omitted: omitted, files: calendar_files(c),
+        restricted: field(c, "visibility") == "private" || field(c, "visibility") == "confidential",
+        free: field(c, "transparency") == "transparent",
+        declined: response == "declined", response, organizer: field(organizer, "email"),
+        url: field(c, "htmlLink"), meet, conference: generated, meet_pending: status == "pending", uid: field(c, "iCalUID"),
+        recurring: field(c, "recurringEventId"), reminder, additional_alerts: overrides, utc_start, color, editable: writable }
+    read_meeting_notes(mut event)
+    .Some(move event)
+}
+
+priv fn endpoint_time(t: i64, all_day: bool, zone: str) -> str {
+    let date = iso(day_of(t))
+    if all_day { return "{\"date\":\"$date\"}" }
+    "{\"dateTime\":\"${date}T${clock_text(t)}:00\",\"timeZone\":${quote(zone)}}"
+}
+
+priv fn save_event(e: Event, previous: Option<Event>, zone: str) -> Option<Request> {
+    save_event_request(e, previous, zone, "")
+}
+
+priv fn save_event_request(e: Event, previous: Option<Event>, zone: str, meet_request: str) -> Option<Request> {
+    if !validate_event(e).is_empty() || !e.editable || zone.is_empty() { return .None }
+    let path = event_path(e.calendar)
+    let method = "POST"
+    let edit_guests = true
+    let edit_reminder = true
+    let edit_time = true
+    if previous is .Some(old) {
+        if !old.editable || old.id != e.id || old.calendar != e.calendar || e.id.is_empty() { return .None }
+        path.push("/${encode(e.id)}")
+        method = "PATCH"
+        if e.calendar == "dav" { edit_time = old.start != e.start || old.end != e.end || old.all_day != e.all_day }
+        edit_guests = old.guests != e.guests
+        edit_reminder = old.reminder != e.reminder
+    }
+    let body = "{\"summary\":${quote(e.title)},\"location\":${quote(e.location)},\"description\":${quote(meeting_notes(e))}"
+    if edit_time { body.push(",\"start\":${endpoint_time(e.start, e.all_day, zone)},\"end\":${endpoint_time(e.end, e.all_day, zone)}") }
+    if edit_guests && (!e.guests.is_empty() || previous.is_some()) {
+        let people: Vec<str> = []
+        if !e.guests.is_empty() {
+            for address in e.guests.split(",") { people.push("{\"email\":${quote(address.trim())}}") }
+        }
+        body.push(",\"attendees\":[${std.text.join(people, ",")}]")
+    }
+    if edit_reminder {
+        if e.reminder == -1 { body.push(",\"reminders\":{\"useDefault\":true}") }
+        else if e.reminder == -2 { body.push(",\"reminders\":{\"useDefault\":false,\"overrides\":[]}") }
+        else { body.push(",\"reminders\":{\"useDefault\":false,\"overrides\":[{\"method\":\"popup\",\"minutes\":${e.reminder}}]}") }
+    }
+    if previous.is_none() && !e.repeat.is_empty() { body.push(",\"recurrence\":[\"RRULE:FREQ=${e.repeat}\"]") }
+    path.push("?sendUpdates=all")
+    if !meet_request.is_empty() {
+        if e.conference || !e.meet.is_empty() || !valid_id(meet_request) { return .None }
+        if previous is .Some(old) && old.conference { return .None }
+        path.push("&conferenceDataVersion=1")
+        body.push(",\"conferenceData\":{\"createRequest\":{\"requestId\":${quote(meet_request)},\"conferenceSolutionKey\":{\"type\":\"hangoutsMeet\"}}}")
+    }
+    body.push("}")
+    .Some(Request { url: path, method, body, etag: e.etag.clone() })
+}
+
+priv fn delete_event(e: Event) -> Option<Request> {
+    if e.id.is_empty() || !e.editable || !e.source_order.is_empty() { return .None }
+    .Some(Request { url: "${event_path(e.calendar)}/${encode(e.id)}?sendUpdates=all",
+        method: "DELETE", etag: e.etag.clone() })
+}
+
+priv fn rsvp_request(e: Event, me: str, status: str) -> Option<Request> {
+    if status != "accepted" && status != "declined" && status != "tentative" { return .None }
+    if !email_address(me) || e.id.is_empty() || e.response.is_empty() { return .None }
+    let body = "{\"attendeesOmitted\":true,\"attendees\":[{\"email\":${quote(me)},\"responseStatus\":\"$status\"}]}"
+    .Some(Request { url: "${event_path(e.calendar)}/${encode(e.id)}?sendUpdates=all",
+        method: "PATCH", body, etag: e.etag.clone() })
+}
+
+priv fn invite_uid(ics: str) -> str {
+    let unfolded = ics.replace("\r\n ", "").replace("\r\n\t", "")
+    let inside = false
+    for line in unfolded.lines() {
+        if line.trim() == "BEGIN:VEVENT" { inside = true }
+        if line.trim() == "END:VEVENT" { inside = false }
+        if inside && line.starts_with("UID:") { return bounded(line[4..line.len()].clone().trim(), 512) }
+    }
+    ""
+}

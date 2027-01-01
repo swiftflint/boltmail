@@ -1,0 +1,231 @@
+namespace boltmail
+
+priv const TOOL_NAMES: [str; 30] = [
+    "propose_empty_trash", "propose_empty_spam", "propose_clear_drafts", "propose_delete_draft", "propose_move",
+    "mail_search", "mail_get", "mail_highlights", "mail_attachments", "mail_thread", "mail_labels", "mail_categories", "calendar_list", "delivery_list", "today", "available_times", "mail_waiting", "mail_promises",
+    "propose_category", "propose_label", "propose_snooze", "propose_mail_change", "propose_draft", "propose_reply", "propose_forward", "mail_send", "mail_send_status", "propose_event", "propose_reschedule", "propose_rsvp"
+]
+
+@derive(std.Json)
+priv struct ToolReply { data: str, failed: bool }
+
+priv fn tool_error(msg: str) -> ToolReply { ToolReply { data: msg.clone(), failed: true } }
+priv fn tool_ok(data: str) -> ToolReply { ToolReply { data: data.clone(), failed: false } }
+
+priv fn tool_fields(name: str) -> (str, Vec<str>, Vec<str>) {
+    match name {
+        "mail_search" => ("Search the encrypted local index by sender, domain or subject. Supports quoted phrases, from:, subject:, in:, after:, before:, has:attachment, is:unread, is:starred and negative terms. Use label or category IDs for filters. Pass nextCursor as cursor for older results. Private and risky mail is excluded.", [], ["query", "label", "category", "cursor", "limit"]),
+        "mail_thread" => ("List visible messages in the cached conversation for a message ID. Use nextCursor for older messages.", ["id"], ["cursor", "limit"]),
+        "mail_highlights" => ("Read existing generated highlights and source excerpts. Requires text access and prior opening. Never contacts a model.", ["id"], []),
+        "mail_attachments" => ("List attachment names, types and sizes on an opened message with text access. Does not read attachment contents.", ["id"], []),
+        "mail_labels" => ("Find Gmail labels or Outlook and IMAP folders by ID and name. Narrow with a query if more than 100 match.", [], ["query"]),
+        "propose_empty_trash" => ("Permanently delete all messages in Trash. Cannot be undone. No message content is returned.", [], []),
+        "propose_empty_spam" => ("Permanently delete all messages in Spam or Junk. Cannot be undone.", [], []),
+        "propose_clear_drafts" => ("Permanently delete saved drafts. Requires draft access. Open and queued drafts stay.", [], []),
+        "propose_delete_draft" => ("Permanently delete one saved draft by its mail_search message ID. Requires draft access.", ["id"], []),
+        "propose_move" => ("Move one received message to a folder. Use a mail_labels ID. On Gmail this applies the label and removes Inbox.", ["id", "label"], []),
+        "mail_categories" => ("List local category IDs and their display names.", [], []),
+        "mail_get" => ("Read one cached message. Text requires a separate grant and prior opening in Boltmail. Never fetches remote content or marks mail read.", ["id"], []),
+        "calendar_list" => ("List visible, nonprivate events in device time. Optional start date and title query. Archive-only matches have an empty handle. Use a current event handle for changes.", [], ["date", "query", "days", "limit"]),
+        "delivery_list" => ("List active shipments and delivery windows without tracking codes or addresses.", [], ["limit"]),
+        "today" => ("Summarize unanswered messages, invitations and upcoming items on this device.", [], ["limit"]),
+        "mail_waiting" => ("List sent mail with no reply after a number of days, most recent first. Defaults to 5. Requires Sent access.", [], ["days", "limit"]),
+        "mail_promises" => ("List open commitments found in recent mail, by you or to you, with due dates. Wording requires text access.", [], ["limit"]),
+        "available_times" => ("Suggest open working-day intervals between 09:00 and 17:00 on a local date. Verify the calendar before booking.", ["date"], ["minutes"]),
+        "propose_category" => ("Set a local category on one message. Use a mail_categories ID or automatic to clear a manual choice. No provider changes.", ["id", "category"], []),
+        "propose_label" => ("Add or remove an existing Gmail label. Use mail_labels for its ID. Keeps the current folder.", ["id", "label", "operation"], []),
+        "propose_snooze" => ("Snooze an inbox message until a future local date and time.", ["id", "date", "time"], []),
+        "propose_mail_change" => ("Apply one change to a received message.", ["id", "action"], []),
+        "mail_send" => ("Send a new email to one address. Use a unique request_id and check mail_send_status until sent. Never resubmit on timeout.", ["request_id", "to", "subject", "body"], []),
+        "mail_send_status" => ("Check a send, reply or forward by request_id in this session. Only sent means the provider accepted it. Optional sentEvidence uses Unix seconds. An image load is never proof of a read. Do not retry unknown or on_hold deliveries.", ["request_id"], []),
+        "propose_forward" => ("Send a text-only forward of an opened message. Requires text access. Excludes attachments. Use a unique request_id and check mail_send_status.", ["id", "to"], ["body", "request_id"]),
+        "propose_reply" => ("Send a plain text reply in the original conversation. Boltmail determines the recipient. Use a unique request_id and check mail_send_status.", ["id", "body"], ["request_id"]),
+        "propose_draft" => ("Save a plain text email to Drafts without sending it. Use mail_send for delivery.", ["to", "subject", "body"], []),
+        "propose_event" => ("Create a timed event on a writable calendar. Guests receive invitations. Optional location, note and Meet link or create.", ["title", "date", "time", "minutes"], ["location", "note", "guests", "meet"]),
+        "propose_reschedule" => ("Move an editable calendar_list event to a new time. Changes only the start and end.", ["event", "date", "time", "minutes"], []),
+        "propose_rsvp" => ("Respond to a calendar invitation and notify the organizer.", ["event", "response"], []),
+        _ => ("", [], [])
+    }
+}
+
+priv fn arg_range(key: str) -> (u64, u64) {
+    match key { "days" => (1, 30), "limit" => (1, 25), "minutes" => (5, 720), _ => (0, 0) }
+}
+
+priv fn arg_limit(key: str) -> u64 {
+    match key { "request_id" => 80, "body" | "note" => 12000, "id" | "title" | "subject" => 512, "date" => 10, "time" => 5, _ => 254 }
+}
+
+priv fn arg_schema(key: str) -> str {
+    let (lo, hi) = arg_range(key)
+    if hi > 0 { return "{\"type\":\"integer\",\"minimum\":$lo,\"maximum\":$hi}" }
+    if key == "response" { return r#"{"type":"string","enum":["accepted","tentative","declined"]}"# }
+    if key == "operation" { return r#"{"type":"string","enum":["add","remove"]}"# }
+    if key == "action" { return r#"{"type":"string","enum":["archive","mark_read","mark_unread","star","unstar","important","unimportant","inbox","move_to_trash","mark_spam"]}"# }
+    let note = match key { "date" => "YYYY-MM-DD", "time" => "HH:MM in device local time", "request_id" => "Unique client-created ID. Use ASCII letters, digits, hyphens or underscores.", "to" => "Single email address", _ => "" }
+    "{\"type\":\"string\",\"maxLength\":${arg_limit(key)},\"description\":${quote(note)}}"
+}
+
+priv fn tool_catalog() -> str {
+    let list: Vec<str> = []
+    for name in TOOL_NAMES {
+        let (detail, required, optional) = tool_fields(name)
+        let props: Vec<str> = []
+        for key in required { props.push("${quote(key)}:${arg_schema(key)}") }
+        for key in optional { props.push("${quote(key)}:${arg_schema(key)}") }
+        let schema = "{\"type\":\"object\",\"properties\":{${std.text.join(props, ",")}},\"required\":${std.json.encode(required)},\"additionalProperties\":false}"
+        let read = !name.starts_with("propose_") && name != "mail_send"
+        if !read {
+            detail.push(" The user approves each request in Boltmail unless they turned review off.")
+        }
+        let destructive = cleanup_folder(name).is_some() || name == "propose_mail_change"
+        let external = !read && name != "propose_category" && name != "propose_snooze"
+        let hints = "{\"readOnlyHint\":$read,\"destructiveHint\":$destructive,\"openWorldHint\":$external}"
+        list.push("{\"name\":${quote(name)},\"description\":${quote(detail)},\"inputSchema\":$schema,\"annotations\":$hints}")
+    }
+    "[${std.text.join(list, ",")}]"
+}
+
+priv fn valid_args(name: str, args: std.json.Cursor) -> bool {
+    if (args.kind() ?? .Null) != .Object { return false }
+    let (note, required, optional) = tool_fields(name)
+    if note.is_empty() { return false }
+    let seen: Vec<str> = []
+    let fields = args
+    while (fields.next_field() ?? .None) is .Some(item) {
+        let key = item.key_str() ?? return false
+        if seen.contains(key) || !required.contains(key) && !optional.contains(key) { return false }
+        let (lo, hi) = arg_range(key)
+        if hi > 0 {
+            let n = item.value.as_u64() ?? return false
+            if n < lo || n > hi { return false }
+        } else {
+            let v = item.value.as_str() ?? return false
+            if v.len() > arg_limit(key) || required.contains(key) && v.trim().is_empty() { return false }
+            if key != "body" && key != "note" && !safe_header(v) { return false }
+            if key == "response" && rsvp_caption(v).is_empty() { return false }
+            if key == "operation" && v != "add" && v != "remove" { return false }
+            if key == "category" && model_category(v).is_none() && !(name == "propose_category" && v == "automatic") { return false }
+            if key == "request_id" && !valid_id(v) { return false }
+            if key == "action" && proposed_change(v).is_none() { return false }
+        }
+        seen.push(key)
+    }
+    for key in required { if !seen.contains(key) { return false } }
+    true
+}
+
+priv fn private_topic(text: str) -> bool {
+    let v = text.ascii_lower_str()
+    for word in ["verification code", "one-time", "one time", "passcode", "login code", "security code",
+        "sign-in code", "sign in code", "2fa", "otp", "password", "magic link", "recovery phrase",
+        "reset link", "recovery code", "confirm your email", "account recovery", "authentication code"] {
+        if v.contains(word) { return true }
+    }
+    false
+}
+
+priv fn agent_time(t: i64) -> str { "${iso(day_of(t))}T${clock_text(t)}" }
+
+priv fn share_event(s: App, e: Event) -> bool {
+    !e.restricted && !e.declined && !s.prefs.hidden.contains(e.calendar) &&
+        calendar_visible(s.store.calendars, e.calendar) && !private_topic(e.title)
+}
+
+priv fn agent_event(e: Event) -> str {
+    "{\"title\":${quote(bounded(e.title, 240))},\"start\":${quote(agent_time(e.start))},\"end\":${quote(agent_time(e.end))},\"allDay\":${e.all_day},\"response\":${quote(e.response)}}"
+}
+
+priv fn agent_order(o: Order) -> str {
+    let estimate = if o.start == 0 || !pending_delivery(o) { "" } else { ",\"start\":${quote(agent_time(o.start))},\"end\":${quote(agent_time(o.end))},\"allDay\":${o.all_day}" }
+    "{\"merchant\":${quote(bounded(o.vendor, 120))},\"stage\":${quote(delivery_badge(o))},\"updated\":${quote(agent_time(o.updated))}$estimate}"
+}
+
+priv fn agent_items(s: App, items: Vec<str>) -> ToolReply {
+    tool_ok("{\"scope\":\"local_cache\",\"timeZone\":${quote(s.zone)},\"asOf\":${quote(agent_time(s.now))},\"items\":[${std.text.join(items, ",")}]}")
+}
+
+priv fn agent_list(s: App, name: str, args: std.json.Cursor) -> ToolReply {
+    let items: Vec<str> = []
+    let limit = args.u64_or("limit", 10) ?? 10
+    if name == "delivery_list" {
+        for o in s.store.orders {
+            if !o.verified || delivery_section(o, s.now) != .Upcoming { continue }
+            items.push(agent_order(o))
+            if items.len() >= limit { break }
+        }
+    } else {
+        for row in review_now(s) {
+            let i = row.index
+            let data = ""
+            match row.kind {
+                .Question => { if agent_visible(s, i) { data = shared_mail(s, s.store.mail[i], s.insights[i].group, false) } },
+                .Meeting | .Invite => {
+                    let e = s.store.events[i]
+                    if share_event(s, e) { data = agent_event(e) }
+                },
+                .Delivery => { if s.store.orders[i].verified { data = agent_order(s.store.orders[i]) } },
+                _ => {}
+            }
+            if !data.is_empty() { items.push("{\"group\":${quote(review_section(row.kind))},\"item\":$data}") }
+            if items.len() >= limit { break }
+        }
+    }
+    agent_items(s, items)
+}
+
+priv fn agent_free(s: App, args: std.json.Cursor) -> ToolReply {
+    let day = date_key(field(args, "date")) ?? return tool_error("Provide a valid local date.")
+    if day < day_of(s.now) || day > day_of(s.now) + 30 { return tool_error("Use today or a date within 30 days.") }
+    if !covered_day(s, day) { return tool_error("Sync this date in Calendar before checking availability.") }
+    let length = args.i64_or("minutes", 30) ?? 30
+    let items: Vec<str> = []
+    for start in open_times(s, day, length, 12) {
+        items.push("{\"start\":${quote(agent_time(start))},\"end\":${quote(agent_time(start + length))}}")
+    }
+    agent_items(s, items)
+}
+
+priv fn invoke_tool(mut s: App, name: str, args: std.json.Cursor) -> ToolReply needs { Platform } {
+    if !s.prefs.mcp { return tool_error("Local agent access is off.") }
+    if !valid_args(name, args) { return tool_error("Unknown tool or invalid arguments.") }
+    record_access(mut s, name)
+    match name {
+        "mail_search" | "mail_thread" => search_for_agent(mut s, name, args),
+        "mail_labels" | "mail_categories" => agent_labels(s, name, args),
+        "propose_empty_trash" | "propose_empty_spam" | "propose_clear_drafts" | "propose_delete_draft" => {
+            let folder = cleanup_folder(name) ?? return tool_error("Unknown folder.")
+            if folder == .Drafts && !s.prefs.share_folders { return tool_error("Draft access is off. The user can turn on Include Sent and Drafts in Boltmail Settings → Agents.") }
+            let id = field(args, "id")
+            let subject = "Review the count in Boltmail"
+            if name == "propose_delete_draft" {
+                let i = find_mail(s.store.mail, id) ?? return tool_error("Draft unavailable.")
+                if !agent_visible(s, i) || !s.store.mail[i].flags.draft { return tool_error("Draft unavailable.") }
+                subject = s.store.mail[i].subject.clone()
+            }
+            submit_agent_action(mut s, Proposal { kind: name.clone(), message: id, target: s.store.account.clone(), subject })
+        },
+        "mail_get" | "mail_highlights" | "mail_attachments" | "propose_mail_change" | "propose_category" | "propose_label" | "propose_move" | "propose_snooze" | "propose_reply" | "propose_forward" => {
+            let id = field(args, "id")
+            let i = find_mail(s.store.mail, id) ?? return tool_error("Message unavailable.")
+            if !agent_visible(s, i) { return tool_error("Message unavailable.") }
+            if name.starts_with("mail_") { return agent_detail(s, s.store.mail[i], s.insights[i], name) }
+            if s.store.mail[i].flags.sent || s.store.mail[i].flags.draft { return tool_error("Only received messages can be changed.") }
+            if name == "propose_forward" { return propose_forward(mut s, i, args) }
+            if name == "propose_reply" { return propose_reply(mut s, i, args) }
+            change_request(mut s, i, name, args)
+        },
+        "mail_send" => request_send(mut s, args),
+        "mail_send_status" => agent_delivery(s, field(args, "request_id")),
+        "propose_draft" => {
+            let target = field(args, "to")
+            if !email_address(target) { return tool_error("Provide one plain email address.") }
+            submit_agent_action(mut s, Proposal { kind: "draft", target, subject: field(args, "subject"), body: field(args, "body") })
+        },
+        "calendar_list" => calendar_for_agent(mut s, args, []),
+        "propose_event" | "propose_reschedule" | "propose_rsvp" => suggest_appointment(mut s, name, args),
+        "available_times" => agent_free(s, args),
+        "mail_waiting" | "mail_promises" => agent_followups(s, name, args),
+        _ => agent_list(s, name, args)
+    }
+}

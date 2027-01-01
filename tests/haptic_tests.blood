@@ -1,0 +1,40 @@
+namespace boltmail
+
+test "Trackpad feedback ignores text, repeats, mouse movement and background events" {
+    assert tactile_input(Input { kind: CLICK })
+    assert tactile_input(Input { kind: KEY, key: 49, mods: CTRL })
+    assert !tactile_input(Input { kind: KEY, key: 49, mods: CTRL, delta: -1 })
+    for kind in [TEXT, MOVE, WAKE, RESIZE, DOUBLE, WHEEL, RELEASE, ACTIVATION] {
+        assert !tactile_input(Input { kind })
+    }
+}
+
+test "Feedback is tied to actual changes and an unsuccessful action is silent" {
+    let s = App { store: sample_account(30000000) }
+    let old = haptic_marker(s, .QuickStar(0))
+    assert haptic_change(old, haptic_marker(s, .QuickStar(0))) == 0
+    s.store.mail[0].flags.starred = !s.store.mail[0].flags.starred
+    assert haptic_change(old, haptic_marker(s, .QuickStar(0))) == HAPTIC_ALIGN
+    assert haptic_marker(s, .QuickStar(100000)) == .Selection(false)
+    let before = haptic_marker(s, .Send)
+    assert haptic_change(before, haptic_marker(s, .Send)) == 0
+    assert haptic_change(before, .Confirm(1)) == HAPTIC_CONFIRM
+    assert haptic_marker(s, .Refresh) == .Quiet
+    let chat = haptic_marker(s, .ToggleChat)
+    s.chat.open = true
+    assert haptic_change(chat, haptic_marker(s, .ToggleChat)) == HAPTIC_LEVEL
+}
+
+test "Docking the composer and hiding the calendar rail each give one level change" {
+    let s = App { page: .Compose }
+    s.sheet.open = true
+    let before = haptic_marker(s, .ExpandComposer)
+    s.sheet.open = false
+    assert haptic_change(before, haptic_marker(s, .ExpandComposer)) == HAPTIC_LEVEL
+    s.page = .Calendar
+    let rail = haptic_marker(s, .Collapse)
+    s.prefs.collapsed = true
+    assert haptic_change(rail, haptic_marker(s, .Collapse)) == 0
+    s.prefs.calendar_collapsed = true
+    assert haptic_change(rail, haptic_marker(s, .Collapse)) == HAPTIC_LEVEL
+}

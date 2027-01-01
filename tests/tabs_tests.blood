@@ -1,0 +1,344 @@
+namespace boltmail
+
+test "switch editors and restore an older draft without losing the selection or undo state" {
+    let s = App { store: sample_account(29001080) }
+    rebuild_mail(mut s)
+    write_message(mut s, .New)
+    focus_field(mut s.form, 4, false)
+    let _ = replace_selection(mut s.form, "First message")
+    s.form.anchor = 6
+    park_compose(mut s)
+    write_message(mut s, .New)
+    s.form.fields[3] = "Other subject"
+    s.form.dirty = true
+    let record = recovery_record(mut s)
+    let saved = std.json.decode<Recovery>(record) ?? return assert_failed()
+    assert saved.draft.subject == "Other subject" && saved.more.len() == 1
+    assert saved.more[0].draft.text == "First message"
+    resume_compose(mut s, 0)
+    assert selected_text(s.form) == "message" && s.form.step == 1
+    assert s.tabs.len() == 2 && s.form.focus == 4 && s.tab == 0
+    let next = App { store: sample_account(29001080) }
+    restore_editors(mut next, move saved)
+    assert next.tabs.len() == 2 && next.form.fields[3] == "Other subject"
+    resume_compose(mut next, 1)
+    assert next.form.fields[4] == "First message" && next.form.dirty
+    assert next.queue.is_empty() && next.sync.pending.is_empty()
+}
+
+test "opening the same saved draft twice resumes its edited copy" {
+    let s = App { store: sample_account(29001080) }
+    set_folder(mut s, .Drafts)
+    s.current = s.rows[0]
+    write_message(mut s, .EditDraft)
+    s.form.fields[4] = "In progress"
+    s.form.dirty = true
+    park_compose(mut s)
+    write_message(mut s, .EditDraft)
+    assert s.tabs.len() == 1 && s.page == .Compose
+    assert s.form.fields[4] == "In progress" && s.form.dirty
+}
+
+test "a saved reply is bound to the original message across mail index changes" {
+    provide { Platform } {
+        let s = App { store: sample_account(29001080) }
+        rebuild_mail(mut s)
+        read_message(mut s, 2)
+        write_message(mut s, .Reply)
+        assert active_context(s) == .Some(2)
+        park_compose(mut s)
+        drop_row(mut s, "m0")
+        read_message(mut s, 3)
+        resume_compose(mut s, 0)
+        assert active_context(s) == .Some(1)
+        finish_compose(mut s)
+        assert s.page == .Reader && s.store.mail[s.current].id == "m2"
+    }
+}
+
+test "recovery skips untouched tabs and rejects data from another mailbox" {
+    let s = App { store: sample_account(29001080) }
+    write_message(mut s, .New)
+    assert recovery_record(mut s).is_empty()
+    let record = Recovery { account: "other@example.org", draft: Draft { text: "Invisible" } }
+    restore_editors(mut s, move record)
+    assert s.tabs.len() == 1 && s.form.fields[4].is_empty()
+}
+
+test "the horizontal mail tab retains search, scroll, selection and pagination across pages" {
+    provide { Window, Platform, Network, std.sys.Host } {
+        let s = App { store: sample_account(29001080) }
+        rebuild_mail(mut s)
+        toggle_search(mut s, true)
+        s.query = "from:example.com"
+        s.search.fields[0] = s.query.clone()
+        filter_mail(mut s)
+        s.selected = 1
+        s.list_scroll = 86
+        s.pager.tokens = ["", "second"]
+        for i in s.rows { s.pager.current.ids.push(s.store.mail[i].id.clone()) }
+        let first = s.rows[0]
+        s.sample = false
+        activate(mut s, .New, Input {})
+        activate(mut s, .Inbox, Input {})
+        assert s.page == .Mail && s.searching && s.query == "from:example.com"
+        assert s.rows[0] == first && s.selected == 1 && s.list_scroll == 86 && s.pager.tokens[1] == "second"
+        assert s.sync.pending.is_empty()
+        activate(mut s, .Folder(.Inbox), Input {})
+        assert !s.searching && s.list_scroll == 0 && s.pager.tokens.is_empty()
+        assert s.sync.pending.len() == 1 && s.sync.pending[0].task == .Folder
+    }
+}
+
+test "closing a parked draft never marks the active draft clean or changes its selection" {
+    provide { Window, Platform, Network, std.sys.Host } {
+        let s = App { store: sample_account(29001080) }
+        write_message(mut s, .New)
+        focus_field(mut s.form, 3, false)
+        let _ = replace_selection(mut s.form, "First")
+        write_message(mut s, .New)
+        focus_field(mut s.form, 4, false)
+        let _ = replace_selection(mut s.form, "Second body")
+        s.form.anchor = 7
+        activate(mut s, .CloseDraft(0), Input {})
+        assert s.popup == .Discard && s.pending_action == .CloseDraft(0)
+        activate(mut s, .Dismiss, Input {})
+        assert s.tabs.len() == 2 && s.tab == 1 && tab_dirty(s, 0)
+        activate(mut s, .CloseDraft(0), Input {})
+        activate(mut s, .ConfirmDiscard, Input {})
+        assert s.page == .Compose && s.tabs.len() == 1 && s.tab == 0
+        assert s.form.dirty && s.form.step == 1 && selected_text(s.form) == "body"
+        let saved = std.json.decode<Recovery>(recovery_record(mut s)) ?? return assert_failed()
+        assert saved.draft.text == "Second body" && saved.more.is_empty()
+        activate(mut s, .CloseDraft(55), Input {})
+        assert s.tabs.len() == 1 && s.form.dirty
+    }
+}
+
+test "closing the active draft picks its neighbor and guards dirty drafts and events" {
+    provide { Window, Platform, Network, std.sys.Host } {
+        let s = App { store: sample_account(29001080) }
+        write_message(mut s, .New)
+        let _ = replace_selection(mut s.form, "sam@example.com")
+        write_message(mut s, .New)
+        let action = typing(mut s, Input { kind: KEY, key: 119, mods: CTRL }, "")
+        assert action == .CloseTab
+        activate(mut s, action, Input {})
+        assert s.running && s.page == .Compose && s.tab == 0 && s.tabs.len() == 1
+        assert s.form.fields[0] == "sam@example.com"
+        activate(mut s, action, Input {})
+        assert s.popup == .Discard && s.form.dirty
+        activate(mut s, action, Input {})
+        assert s.popup == .None && s.form.dirty && s.tabs.len() == 1
+        activate(mut s, action, Input {})
+        activate(mut s, .ConfirmDiscard, Input {})
+        assert s.running && s.page == .Mail && s.tabs.is_empty()
+        activate(mut s, .NewEvent, Input {})
+        let _ = replace_selection(mut s.form, "Unfinished event")
+        activate(mut s, action, Input {})
+        assert s.popup == .Discard && s.form.dirty && s.page == .Edit
+        activate(mut s, .ConfirmDiscard, Input {})
+        assert s.page == .Calendar && s.calendar_tab
+        assert typing(mut s, Input { kind: KEY, key: 119, mods: CTRL | SHIFT }, "") == .Close
+    }
+}
+
+test "tab close dismisses inner views before removing a section and leaves one home" {
+    provide { Window, Platform, Network, std.sys.Host } {
+        let s = App { store: sample_account(29001080) }
+        rebuild_mail(mut s)
+        activate(mut s, .Calendar, Input {})
+        activate(mut s, .CloseMail, Input {})
+        assert !s.mail_tab && s.page == .Calendar
+        activate(mut s, .CloseTab, Input {})
+        assert s.mail_tab && !s.calendar_tab && s.page == .Mail
+        activate(mut s, .CloseTab, Input {})
+        assert s.running && s.page == .Mail
+        s.popup = .View
+        assert menu_entries(s)[0].action == .Calendar
+        activate(mut s, .Calendar, Input {})
+        assert s.calendar_tab && s.page == .Calendar
+        activate(mut s, .Settings, Input {})
+        activate(mut s, .CloseTab, Input {})
+        assert s.page == .Calendar
+        activate(mut s, .Inbox, Input {})
+        activate(mut s, .Search, Input {})
+        activate(mut s, .CloseTab, Input {})
+        assert !s.searching && s.mail_tab && s.calendar_tab
+        read_message(mut s, 2)
+        activate(mut s, .CloseTab, Input {})
+        assert s.page == .Mail && s.mail_tab && s.running
+        activate(mut s, .CloseTab, Input {})
+        assert s.page == .Calendar && !s.mail_tab
+        activate(mut s, .Inbox, Input {})
+        assert s.page == .Mail && s.mail_tab
+    }
+}
+
+test "closing settings returns to the parked editor even when the mailbox is hidden" {
+    provide { Window, Platform, Network, std.sys.Host } {
+        let s = App {}
+        write_message(mut s, .New)
+        let _ = replace_selection(mut s.form, "Work in progress")
+        activate(mut s, .CloseMail, Input {})
+        activate(mut s, .Settings, Input {})
+        assert !s.mail_tab && s.page == .Settings && s.settings_origin == .Compose
+        activate(mut s, .CloseTab, Input {})
+        assert s.page == .Compose && !s.mail_tab
+        assert s.form.fields[0] == "Work in progress" && s.form.dirty
+    }
+}
+
+test "overflow keeps the chosen draft visible without giving up the close target or the menu" {
+    for room in [177i64, 183, 220, 309, 317, 480, 550, 940] {
+        for n in 1..36 {
+            for i in 0..n {
+                let part = draft_range(room, n, i)
+                assert part.first <= i && part.first + part.count > i
+                assert part.first + part.count <= n && part.width >= 52
+                let used = (part.width + 2) * part.count.to_i64() + (if part.count < n { 34 } else { 0 })
+                assert room - used >= 33
+            }
+        }
+    }
+}
+
+test "the sheet keeps Sent and Calendar in place without publishing an empty tab" {
+    provide { Window, Platform, Network, std.sys.Host } {
+        let s = App { store: sample_account(29001080) }
+        set_folder(mut s, .Sent)
+        s.list_scroll = 60
+        activate(mut s, .New, Input {})
+        assert s.sheet.open && s.sheet.page == .Mail && visible_drafts(s) == 0
+        assert s.tabs.len() == 1 && s.page == .Compose
+        activate(mut s, .CloseTab, Input {})
+        assert s.page == .Mail && s.folder == .Sent && s.list_scroll == 60
+        activate(mut s, .Calendar, Input {})
+        let day = s.day
+        s.period = .Agenda
+        s.scroll = 218
+        let compose = typing(mut s, Input { kind: KEY, key: 110, mods: CTRL }, "")
+        assert compose == .New
+        activate(mut s, compose, Input {})
+        assert visible_drafts(s) == 0 && s.sheet.page == .Calendar
+        activate(mut s, .Back, Input {})
+        assert s.page == .Calendar && s.day == day && s.period == .Agenda && s.scroll == 218
+        assert !s.sheet.open && s.tabs.is_empty()
+        assert typing(mut s, Input { kind: KEY, key: 110 }, "") == .NewEvent
+        activate(mut s, .New, Input {})
+        activate(mut s, .ExpandComposer, Input {})
+        activate(mut s, .CloseTab, Input {})
+        assert s.page == .Calendar && s.scroll == 218 && !s.sheet.open && s.tabs.is_empty()
+    }
+}
+
+test "expansion preserves selection, history, Bcc, an attachment and one recovery copy" {
+    provide { Window, Platform, Network, std.sys.Host } {
+        let s = App { store: sample_account(29001080) }
+        activate(mut s, .New, Input {})
+        activate(mut s, .BlindCopy, Input {})
+        assert s.cc_open && s.form.focus == 2
+        let _ = replace_selection(mut s.form, "someone@example.test")
+        focus_field(mut s.form, 4, false)
+        let _ = replace_selection(mut s.form, "Notes for tomorrow")
+        s.form.anchor = 10
+        let step = s.form.step
+        s.draft.attachments.push(Attachment { name: "notes.txt", id: "", size: 2, data: "SGk=" })
+        let expand = typing(mut s, Input { kind: KEY, key: 13, mods: CTRL | SHIFT }, "")
+        assert expand == .ExpandComposer
+        activate(mut s, expand, Input {})
+        assert !s.sheet.open && s.page == .Compose && full_editor(s) && visible_drafts(s) == 1
+        assert s.tabs.len() == 1 && s.form.step == step && selected_text(s.form) == "tomorrow"
+        assert s.cc_open && s.draft.attachments[0].name == "notes.txt" && s.queue.is_empty()
+        let record = std.json.decode<Recovery>(recovery_record(mut s)) ?? return assert_failed()
+        assert record.more.is_empty() && record.draft.bcc == "someone@example.test"
+        assert record.draft.attachments.len() == 1 && record.draft.text == "Notes for tomorrow"
+        activate(mut s, .Calendar, Input {})
+        activate(mut s, .Resume(0), Input {})
+        assert full_editor(s) && selected_text(s.form) == "tomorrow" && s.form.step == step
+    }
+}
+
+test "closing a new email restores the exact reader or falls back if its message went away" {
+    provide { Window, Platform, Network, std.sys.Host } {
+        let s = App { store: sample_account(29001080) }
+        rebuild_mail(mut s)
+        read_message(mut s, 2)
+        s.scroll = 177
+        let id = s.store.mail[2].id.clone()
+        let before = s.form.fields[0].clone()
+        activate(mut s, .New, Input {})
+        assert s.sheet.message == id
+        activate(mut s, .CloseTab, Input {})
+        assert s.page == .Reader && s.scroll == 177 && s.form.fields[0] == before
+        activate(mut s, .New, Input {})
+        drop_row(mut s, id)
+        activate(mut s, .CloseTab, Input {})
+        assert s.page == .Mail && !s.sheet.open && s.form.fields.is_empty()
+    }
+}
+
+test "the smallest floating and expanded drafts fit all recipients, eight files and a validation error" {
+    let s = App { store: sample_account(29001080), w: 560, h: 420 }
+    write_message(mut s, .New)
+    s.cc_open = true
+    s.error = "Missing recipient"
+    for _ in 0..8 { s.draft.attachments.push(Attachment { name: "test.txt", id: "", size: 2, data: "SGk=" }) }
+    for _ in 0..2 {
+        let r = writing_panel(s)
+        let text = compose_bounds(s)
+        assert r.y >= 48 && r.y + r.h <= s.h - 8
+        assert text.h >= LINE_HEIGHT && text.y + text.h + body_footer(s) <= r.y + r.h
+        expand_sheet(mut s)
+        s.error = "Missing recipient"
+    }
+}
+
+test "warm Calendar switches keep Agenda position and only rebuild stale projections" {
+    let s = App { store: sample_account(29001080), day: day_of(29001080), period: .Agenda }
+    open_calendar(mut s)
+    assert s.view_cache.ready && s.alerts.refresh
+    s.alerts.refresh = false
+    s.scroll = 218
+    show_page(mut s, .Mail)
+    assert s.scroll == 0
+    open_calendar(mut s)
+    assert !s.alerts.refresh && s.scroll == 218 && s.page == .Calendar
+    open_calendar(mut s)
+    assert !s.alerts.refresh && s.scroll == 218
+    show_page(mut s, .Mail)
+    s.sync.calendar_changed = true
+    open_calendar(mut s)
+    assert s.alerts.refresh && !s.sync.calendar_changed && s.scroll == 218
+    show_page(mut s, .Mail)
+    s.period = .Week
+    open_calendar(mut s)
+    assert s.calendar_days.len() == 7 && s.scroll == 0
+    s.alerts.refresh = false
+    show_page(mut s, .Mail)
+    s.day += 7
+    open_calendar(mut s)
+    assert s.alerts.refresh && s.view_cache.day == s.day
+}
+
+test "an overlaid draft never inherits the drop token or selection from the editor behind it" {
+    provide { Window, Platform, Network, std.sys.Host } {
+        let s = App { store: sample_account(29001080), w: 1140, h: 708 }
+        write_message(mut s, .New)
+        expand_sheet(mut s)
+        focus_field(mut s.form, 4, false)
+        let _ = replace_selection(mut s.form, "First proposal")
+        s.form.anchor = 6
+        s.aid.scroll = 72
+        s.aid.drop_id = 101
+        s.aid.dropping = true
+        write_message(mut s, .New)
+        assert s.sheet.open && s.sheet.return_draft == .Some(0) && visible_drafts(s) == 1
+        assert s.aid.drop_id == 0 && s.form.fields[4].is_empty() && s.aid.scroll == 0
+        assert s.sheet.prior_aid.drop_id == 0 && !s.sheet.prior_aid.dropping
+        activate(mut s, .CloseTab, Input {})
+        assert full_editor(s) && s.tabs.len() == 1 && s.tab == 0
+        assert s.aid.scroll == 72 && selected_text(s.form) == "proposal" && !s.aid.dropping
+        assert s.aid.drop_id == 0 && s.form.step == 1 && s.queue.is_empty()
+    }
+}

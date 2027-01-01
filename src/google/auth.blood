@@ -1,0 +1,150 @@
+namespace boltmail
+
+// IMAP header reads and the Gmail API share one Google grant.
+priv const IMAP_SCOPE: str = "https://mail.google.com/"
+priv const SCOPES: str = "openid email profile https://mail.google.com/ https://www.googleapis.com/auth/calendar.events https://www.googleapis.com/auth/calendar.calendarlist.readonly"
+
+@derive(std.Json)
+priv struct Client {
+    id: str = "", secret: str = "", personal: bool = false, provider: str = "",
+    incoming: str = "", outgoing: str = "", username: str = "", smtp_user: str = "", smtp_secret: str = "",
+    caldav: str = "", carddav: str = ""
+}
+
+// Empty provider preserves existing encrypted Google credentials.
+priv fn imap_client(client: Client) -> bool { client.provider is "imap" | "fastmail" }
+priv fn external_client(client: Client) -> bool { imap_client(client) || client.provider == "microsoft" }
+
+// Only the simple password preset can reopen without losing custom server settings.
+priv fn fastmail_preset(client: Client) -> bool {
+    client.provider == "fastmail" || client.provider == "imap" &&
+        client.incoming == FASTMAIL_IMAP && client.outgoing == FASTMAIL_SMTP &&
+        client.username.is_empty() && client.smtp_user.is_empty() && client.smtp_secret.is_empty() &&
+        client.caldav.is_empty() && client.carddav.is_empty()
+}
+
+priv fn provider_name(client: Client) -> str {
+    if fastmail_preset(client) { return "Fastmail" }
+    match client.provider { "microsoft" => "Microsoft", "imap" => "Mail server", _ => "Google" }
+}
+priv fn provider_auth(client: Client, access: str, address: str) -> str {
+    "{\"client\":${std.json.encode(client)},\"access\":${quote(access)},\"address\":${quote(address)}}"
+}
+// Fastmail identifies an app by a public file on its own website. Publish
+// ours, set its address here, then turn browser sign-in on. Until then
+// Fastmail accounts connect with an app password.
+priv const FASTMAIL_CLIENT: str = "https://boltmail.invalid/fastmail-client.json"
+priv const FASTMAIL_BROWSER: bool = false
+priv const FASTMAIL_ISSUER: str = "https://api.fastmail.com"
+priv const FASTMAIL_TOKEN: str = "https://api.fastmail.com/oauth/refresh"
+priv const FASTMAIL_REDIRECT_PATH: str = "/fastmail"
+priv const FASTMAIL_MAIL_SCOPE: str = "urn:ietf:params:oauth:scope:mail"
+priv const FASTMAIL_SCOPES: str = "urn:ietf:params:oauth:scope:mail offline_access"
+
+priv const MS_SCOPES: str = "offline_access User.Read Mail.ReadWrite Mail.Send Calendars.ReadWrite Contacts.Read"
+priv const MS_TOKEN: str = "https://login.microsoftonline.com/common/oauth2/v2.0/token"
+
+priv fn ms_client_id(id: str) -> bool {
+    if id.len() != 36 { return false }
+    for i in 0..36 {
+        let c = id.byte(i)
+        if i == 8 || i == 13 || i == 18 || i == 23 { if c != 45 { return false } }
+        else if !(c >= 48 && c <= 57 || c >= 65 && c <= 70 || c >= 97 && c <= 102) { return false }
+    }
+    true
+}
+
+@derive(std.Json)
+priv struct Credential { client: Client, refresh: str, account: str = "", storage: str = "", live_topic: str = "", photo_grants: u64 = 0, imap: bool = false, can_imap: bool = false, bucket: str = "" }
+
+// During account reconnection, keep the old session usable and stage
+// replacement credentials only until Gmail verifies the same account.
+priv struct Reauthorization {
+    token: str, refresh: str, expires: i64, contacts: u64, push: bool
+}
+
+priv struct Login {
+    hint: str = "", choose: bool = false,
+    state: str, verifier: str, challenge: str, redirect: str, live: bool = false, contacts: bool = true
+}
+
+priv fn random_key() -> Option<str> needs { Platform } {
+    let bytes: Vec<u8> = Vec.filled(32, 0)
+    if Platform.random(mut bytes) != 1 { return .None }
+    .Some(std.enc.base64_str(bytes, .UrlNoPad))
+}
+
+priv fn pkce(verifier: str) -> Option<str> needs { Platform } {
+    let digest: Vec<u8> = Vec.filled(32, 0)
+    if Platform.sha256(verifier, mut digest) != 1 { return .None }
+    .Some(std.enc.base64_str(digest, .UrlNoPad))
+}
+
+priv fn start_login(port: i32) -> Option<Login> needs { Platform } {
+    if port < 1 || port > 65535 { return .None }
+    let verifier = random_key()?
+    let challenge = pkce(verifier)?
+    .Some(Login { state: random_key()?, verifier, challenge, redirect: "http://127.0.0.1:$port/" })
+}
+
+priv fn login_scopes(login: Login) -> str { requested_scopes(login.contacts, login.live) }
+
+priv fn requested_scopes(contacts: bool, live: bool) -> str {
+    let scopes = if live { "$SCOPES $PUBSUB_SCOPE" } else { SCOPES }
+    if contacts { scopes.push(" $CONTACTS_SCOPE $OTHERS_SCOPE") }
+    move scopes
+}
+
+priv fn authorize_url(client: Client, login: Login) -> str {
+    if client.provider == "fastmail" {
+        return "$FASTMAIL_ISSUER/oauth/authorize?response_type=code&client_id=${encode(FASTMAIL_CLIENT)}&redirect_uri=${encode(login.redirect)}&scope=${encode(FASTMAIL_SCOPES)}&state=${login.state}&code_challenge=${login.challenge}&code_challenge_method=S256&login_hint=${encode(client.id)}"
+    }
+    if client.provider == "microsoft" {
+        let base = "https://login.microsoftonline.com/common/oauth2/v2.0/authorize?response_type=code&response_mode=query&prompt=select_account"
+        return "$base&client_id=${encode(client.id)}&redirect_uri=${encode(login.redirect)}&scope=${encode(MS_SCOPES)}&state=${login.state}&code_challenge=${login.challenge}&code_challenge_method=S256"
+    }
+    let url = "https://accounts.google.com/o/oauth2/v2/auth?response_type=code&access_type=offline&prompt=consent"
+    if login.choose { url.push("%20select_account") }
+    url.push("&client_id=${encode(client.id)}&redirect_uri=${encode(login.redirect)}")
+    let scopes = login_scopes(login)
+    if !login.hint.is_empty() { url.push("&login_hint=${encode(login.hint)}") }
+    url.push("&scope=${encode(scopes)}&state=${login.state}&code_challenge=${login.challenge}&code_challenge_method=S256")
+    move url
+}
+
+priv fn callback_code(path: str, state: str) -> Option<str> {
+    oauth_callback_code(path, state, false)
+}
+
+priv fn oauth_callback_code(path: str, state: str, fastmail: bool) -> Option<str> {
+    let prefix = if fastmail { "${FASTMAIL_REDIRECT_PATH}?" } else { "/?" }
+    if !path.starts_with(prefix) || path.len() > 8192 || state.is_empty() { return .None }
+    let query = path[prefix.len()..path.len()]
+    if fastmail && (std.url.query_param(query, "iss") ?? "") != FASTMAIL_ISSUER { return .None }
+    let supplied = std.url.query_param(query, "state") ?? return .None
+    if supplied != state { return .None }
+    let rejected: Option<str> = try std.url.query_param(query, "error")
+    if rejected.is_some() { return .None }
+    let code = std.url.query_param(query, "code") ?? return .None
+    if code.is_empty() || !safe_header(code) { return .None }
+    .Some(move code)
+}
+
+priv fn token_request(client: Client, params: str) -> Request {
+    if client.provider == "fastmail" {
+        return Request { url: FASTMAIL_TOKEN.clone(), method: "POST", body: "$params&client_id=${encode(FASTMAIL_CLIENT)}", form: true }
+    }
+    let body = "$params&client_id=${encode(client.id)}"
+    if client.provider == "microsoft" { return Request { url: MS_TOKEN.clone(), method: "POST", body, form: true } }
+    if !client.secret.is_empty() { body.push("&client_secret=${encode(client.secret)}") }
+    Request { url: TOKEN.clone(), method: "POST", body, form: true }
+}
+
+priv fn exchange(client: Client, login: Login, code: str) -> Request {
+    token_request(client, "grant_type=authorization_code&code=${encode(code)}&code_verifier=${encode(login.verifier)}&redirect_uri=${encode(login.redirect)}")
+}
+
+priv fn refresh_access(client: Client, refresh: str) -> Request {
+    if client.provider == "imap" { return Request { url: "mailbox:refresh", form: true, method: "POST", body: refresh.clone() } }
+    token_request(client, "grant_type=refresh_token&refresh_token=${encode(refresh)}")
+}

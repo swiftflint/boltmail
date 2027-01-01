@@ -1,0 +1,117 @@
+namespace boltmail
+
+test "calendar slot editing, invalid times, reminders and all-day exclusive boundaries" {
+    let now = 29001080i64
+    let day = day_of(now)
+    let s = App { store: sample_account(now), now, day, page: .Calendar }
+    rebuild_calendar(mut s)
+    let count = s.store.events.len()
+    calendar_action(mut s, .NewSlot(day * DAY), Input { y: GRID_TOP + HOUR_H * 3 })
+    assert s.editing.start == day * DAY + 600
+    s.form.fields[0] = "Planning"
+    s.form.fields[4] = "09:00"
+    submit_event(mut s, false)
+    assert !s.error.is_empty() && s.page == .Edit
+    calendar_action(mut s, .SetReminder(2), Input {})
+    calendar_action(mut s, .AllDay, Input {})
+    submit_event(mut s, false)
+    assert s.page == .Calendar && s.store.events.len() == count + 1
+    let e = s.store.events[count]
+    assert e.all_day && e.start == day * DAY && e.end == (day + 1) * DAY && e.reminder == 5
+    let i = event_index(s.shown, e.calendar, e.id) ?? return assert_failed()
+    s.event = i
+    calendar_action(mut s, .EditEvent, Input {})
+    assert s.form.fields[3] == iso(day)
+    s.form.fields[0] = "Revised"
+    submit_event(mut s, false)
+    assert s.store.events[count].title == "Revised" && s.store.events.len() == count + 1
+    s.event = event_index(s.shown, "primary", "local1") ?? return assert_failed()
+    calendar_action(mut s, .DeleteEvent, Input {})
+    assert s.popup == .RemoveEvent && s.store.events.len() == count + 1
+    calendar_action(mut s, .ConfirmDelete, Input {})
+    assert s.store.events.len() == count
+}
+
+test "mail invitation locates the actual event and a declined response hides it" {
+    let now = 29001080i64
+    let s = App { store: sample_account(now), now, day: day_of(now) }
+    s.current = 4
+    find_invitation(mut s)
+    assert s.popup == .Appointment && s.shown[s.event].id == "review"
+    respond_event(mut s, 2)
+    assert event_index(s.shown, "primary", "review").is_none()
+    assert s.sync.pending.is_empty()
+    toggle_calendar(mut s, 1)
+    for e in s.shown { assert e.source_order.is_empty() }
+    toggle_calendar(mut s, 0)
+    assert s.shown.is_empty()
+    toggle_calendar(mut s, 1)
+    assert s.shown.len() == 2
+}
+
+test "live calendar guest actions require confirmation and update only after a response" {
+    let s = App { store: Store { account: "me@example.com" }, sample: false }
+    create_event(mut s, 29001080, false, false)
+    s.form.fields[0] = "Studio"
+    s.form.fields[6] = "guest@example.com"
+    submit_event(mut s, false)
+    assert s.sync.pending.is_empty() && s.popup == .ConfirmGuests
+    submit_event(mut s, true)
+    assert s.sync.pending.len() == 1 && s.sync.pending[0].task == .SaveEvent
+    assert s.store.events.is_empty()
+}
+
+test "the event inspector keeps notes, guests, conference and actions in the available height" {
+    let now = 29001080i64
+    let s = App { page: .Calendar, now, day: day_of(now), sample: false }
+    s.store.calendars.push(Calendar { id: "c1", name: "Home", meet_allowed: true, writable: true })
+    create_event(mut s, now, false, false)
+    s.form.fields[6] = "one@example.org, two@example.org, three@example.org, four@example.org"
+    s.error = "Check your location"
+    for _ in 0..12 { s.form.lines.push(TextLine { start: 0, end: 0 }) }
+    for width in [560i64, 900i64, 1140i64, 1440i64] {
+        s.w = width
+        for height in [420i64, 490i64, 500i64, 581i64, 582i64, 600i64, 708i64, 800i64] {
+            s.h = height
+            let l = event_layout(s)
+            let bottom = l.card.y + l.card.h
+            assert l.card.x > sidebar(s) && l.card.x + l.card.w <= width - 18
+            assert l.meeting && l.notes.h >= LINE_HEIGHT && l.notes.y + l.notes.h <= l.guests.y
+            assert l.guests.y + l.guests.h + 3 * l.row == bottom
+            assert bottom + l.row + 23 + 40 <= l.panel.y + l.panel.h
+            assert event_when(l, 1).x > l.card.x && event_when(l, 3).x > event_when(l, 1).x + event_when(l, 1).w
+            if side_editor(s) { assert calendar_width(s) - sidebar(s) >= 540 }
+        }
+    }
+}
+
+test "live event preview follows dates without publishing unconfirmed events" {
+    let s = App { w: 1152, h: 712, page: .Calendar, period: .Week, day: 20700 }
+    let start = (s.day + 8) * DAY + 1305
+    create_event(mut s, start, false, false)
+    prepare_event_preview(mut s)
+    assert s.day == day_of(start) && s.calendar_days.len() == 7
+    assert s.shown.is_empty() && s.store.events.is_empty() && s.sync.pending.is_empty()
+    assert s.cal_scroll > 420 && s.cal_scroll <= time_of(start)
+    let pair = preview_times(s) ?? return assert_failed()
+    assert pair.0 == start && pair.1 == start + 60
+    s.form.fields[4] = "not a time"
+    assert preview_times(s).is_none()
+    s.editing.all_day = true
+    let full = preview_times(s) ?? return assert_failed()
+    assert full.0 == s.day * DAY && full.1 == (s.day + 1) * DAY
+    s.w = 560
+    assert !side_editor(s) && sidebar(s) == 8
+}
+
+test "holiday details use the calendar title and never expose the group address as a person" {
+    let group = "en.local#holiday@group.v.calendar.google.com"
+    let calendars: Vec<Calendar> = [Calendar { id: group.clone(), name: "Public holidays" }]
+    let event = Event { calendar: group.clone(), organizer: group, editable: false, url: "https://calendar.google.com/" }
+    assert appointment_source(calendars, event) == "Public holidays"
+    assert appointment_source([], event).is_empty()
+    event.organizer = "guest@example.org"
+    assert appointment_source(calendars, event) == event.organizer
+    event.editable = true
+    assert appointment_source(calendars, event).is_empty()
+}

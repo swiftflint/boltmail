@@ -1,0 +1,179 @@
+namespace boltmail
+
+priv const GRAPH_ORIGIN: str = "https://graph.microsoft.com/v1.0"
+priv const GRAPH_PREFER: str = "IdType=\"ImmutableId\""
+priv const GRAPH_FIELDS: str = "id,conversationId,receivedDateTime,internetMessageId,subject,from,toRecipients,ccRecipients,bodyPreview,parentFolderId,isRead,isDraft,flag,importance,internetMessageHeaders"
+priv const GRAPH_FOLDERS: [(str,str);6] = [
+    ("inbox","INBOX"),("sentitems","SENT"),("drafts","DRAFT"),("deleteditems","TRASH"),("junkemail","SPAM"),("archive","ARCHIVE")
+]
+
+priv fn graph_id(raw: str) -> str { "g${wire_id(raw)}" }
+
+priv fn graph_key(id: str) -> str fails { WireError } {
+    if !id.starts_with("g") { fail WireError { code: 404 } }
+    let key = wire_decode(id[1..].clone())?
+    if key.is_empty() || key == "." || key == ".." { fail WireError { code: 400 } }
+    encode(key)
+}
+
+priv fn graph_folder(role: str) -> str {
+    for (name,key) in GRAPH_FOLDERS { if role == key { return name.clone() } }
+    ""
+}
+
+// Never follow an opaque continuation to a different authority. Only the
+// expected Graph resource may be requested with this account's bearer.
+priv fn graph_continuation(link: str, prefix: str) -> str fails { WireError } {
+    if !link.starts_with(GRAPH_ORIGIN) || !safe_header(link) || link.contains("\\") || link.contains("#") {
+        fail WireError { code: 400 }
+    }
+    let path = link[GRAPH_ORIGIN.len()..].clone()
+    if path.len() > 3000 || !path.ascii_lower_str().starts_with(prefix.ascii_lower_str()) { fail WireError { code: 400 } }
+    move path
+}
+
+priv fn graph_next(c: std.json.Cursor) -> str { wire_id(field(c,"@odata.nextLink")) }
+
+priv fn graph_resource(mut session: HttpSession, r: ProviderCall, method: str, path: str, body: [u8], mime: str, zone: str)
+    -> HttpReply needs { WireIO,Platform } fails { WireError } {
+    if !path.starts_with("/") { fail WireError { code: 400 } }
+    let headers = WireHeaders { auth:"Bearer ${r.secret}", prefer:GRAPH_PREFER.clone(), mime: mime.clone() }
+    if method == "DELETE" || method == "PATCH" { headers.etag = r.etag.clone() }
+    if !zone.is_empty() {
+        for ch in zone.chars() {
+            if ch > 127 || !std.text.is_ascii_alnum(ch.to_u8()) && !"_/ +-:".contains(std.text.from_scalar(ch)) { fail WireError { code: 400 } }
+        }
+        headers.prefer.push(", outlook.timezone=\"$zone\", outlook.body-content-type=\"text\"")
+    }
+    wire_http(mut session, r.job,method,"$GRAPH_ORIGIN$path",headers,body)?
+}
+
+priv fn graph_json(mut session: HttpSession, r: ProviderCall, method: str, path: str, body: str, zone: str) -> str needs { WireIO,Platform } fails { WireError } {
+    let data = http_text(graph_resource(mut session, r,method,path,body,"application/json",zone)?)?
+    if data.is_empty() { return "{}" }
+    if !valid_document(data) { fail WireError { code: -1 } }
+    move data
+}
+
+priv fn graph_get(mut session: HttpSession, r: ProviderCall, path: str) -> str needs { WireIO,Platform } fails { WireError } {
+    graph_json(mut session, r,"GET",path,"","")?
+}
+
+priv fn graph_values(c: std.json.Cursor) -> std.json.Cursor fails { WireError } {
+    let values = sub(c,"value")
+    if (values.kind() ?? .Null) != .Array { fail WireError { code: -1 } }
+    values
+}
+
+priv fn graph_profile(mut session: HttpSession, r: ProviderCall) -> str needs { WireIO,Platform } fails { WireError } {
+    let raw = graph_get(mut session, r,"/me?$$select=id,displayName,mail,userPrincipalName")?
+    let root = std.json.Cursor.new(raw)
+    let email = field(root,"mail")
+    if email.is_empty() { email = field(root,"userPrincipalName") }
+    let id = field(root,"id")
+    if email.is_empty() || id.is_empty() { fail WireError { code: 401 } }
+    let addr = quote(email)
+    let sub_id = quote("ms:$id")
+    "{\"email\":$addr,\"emailAddress\":$addr,\"name\":${quote(field(root,"displayName"))},\"sub\":$sub_id,\"email_verified\":true,\"historyId\":\"since_${Platform.now()-60}\"}"
+}
+
+priv fn graph_listing(mut session: HttpSession, r: ProviderCall) -> str needs { WireIO,Platform } fails { WireError } {
+    let drafts = r.path == "drafts"
+    let page = parameter(r.url,"pageToken")
+    let search = parameter(r.url,"term")
+    let target = if !search.is_empty() { "" } else if drafts { "drafts" } else { graph_folder(folder_role(r.url)) }
+    let base = if target.is_empty() { "/me/messages" } else { "/me/mailFolders/$target/messages" }
+    let limit = wire_count(r.url)
+    let path = if !page.is_empty() { graph_continuation(wire_decode(page)?,"$base?")? }
+        else if !search.is_empty() {
+            let terms = search.replace("\""," ").replace("\r"," ").replace("\n"," ")
+            if parameter(r.url,"unread") == "1" { terms.push(" AND isread:false") }
+            let query = encode("\"$terms\"")
+            "$base?$$select=id&$$top=$limit&$$search=$query"
+        } else { "$base?$$select=id&$$top=$limit&$$orderby=receivedDateTime%20desc" }
+    let raw = graph_get(mut session, r,path)?
+    let root = std.json.Cursor.new(raw)
+    let values = graph_values(root)?
+    let ids: Vec<str> = []
+    while (values.next_elem() ?? .None) is .Some(m) {
+        let id = field(m,"id")
+        if id.is_empty() { fail WireError { code: -1 } }
+        ids.push(graph_id(id))
+    }
+    list_items(ids,graph_next(root),drafts)
+}
+
+priv fn graph_history(mut session: HttpSession, r: ProviderCall) -> str needs { WireIO,Platform } fails { WireError } {
+    let cursor = parameter(r.url,"pageToken")
+    if cursor.is_empty() { cursor = parameter(r.url,"startHistoryId") }
+    let prefix = "/me/mailFolders/inbox/messages/delta?"
+    let path = if cursor.starts_with("since_") {
+        let seconds = std.num.parse_i64(cursor[6..]) ?? fail WireError { code: 404 }
+        if seconds < 0 || seconds > 253402300799 { fail WireError { code: 404 } }
+        "${prefix}$$select=id,receivedDateTime&$$filter=receivedDateTime%20ge%20${utc_seconds(seconds)}"
+    } else { graph_continuation(wire_decode(cursor)?,prefix)? }
+    let raw = graph_get(mut session, r,path) catch { WireError { code } => fail WireError { code: if code == 410 { 404 } else { code } } }
+    let root = std.json.Cursor.new(raw)
+    let values = graph_values(root)?
+    let updates: Vec<str> = []
+    while (values.next_elem() ?? .None) is .Some(row) {
+        let id = field(row,"id")
+        if id.is_empty() { fail WireError { code: -1 } }
+        updates.push("{\"message\":{\"id\":\"${graph_id(id)}\"}}")
+    }
+    let delta = wire_id(field(root,"@odata.deltaLink"))
+    "{\"historyId\":\"$delta\",\"nextPageToken\":\"${graph_next(root)}\",\"history\":[{\"messagesAdded\":[${std.text.join(updates,",")}]}]}"
+}
+
+priv fn graph_contacts(mut session: HttpSession, r: ProviderCall) -> str needs { WireIO,Platform } fails { WireError } {
+    let page = parameter(r.url,"pageToken")
+    let path = if page.is_empty() { "/me/contacts?$$top=500&$$select=displayName,emailAddresses" }
+        else { graph_continuation(wire_decode(page)?,"/me/contacts?")? }
+    let raw = graph_get(mut session, r,path)?
+    let root = std.json.Cursor.new(raw)
+    let values = graph_values(root)?
+    let rows: Vec<str> = []
+    while (values.next_elem() ?? .None) is .Some(person) {
+        let addresses = sub(person,"emailAddresses")
+        let emails: Vec<str> = []
+        while (addresses.next_elem() ?? .None) is .Some(entry) {
+            emails.push("{\"value\":${quote(field(entry,"address"))}}")
+        }
+        rows.push("{\"names\":[{\"displayName\":${quote(field(person,"displayName"))}],\"emailAddresses\":[${std.text.join(emails,",")}]}")
+    }
+    "{\"connections\":[${std.text.join(rows,",")}],\"nextPageToken\":\"${graph_next(root)}\"}"
+}
+
+priv fn graph_call(mut session: HttpSession, r: ProviderCall) -> str needs { WireIO,Platform } fails { WireError } {
+    if r.path == "token" {
+        let h = WireHeaders { mime:"application/x-www-form-urlencoded" }
+        return http_text(wire_http(mut session, r.job,"POST",MS_TOKEN,h,r.body)?)?
+    }
+    if r.secret.is_empty() { fail WireError { code:401 } }
+    if r.path is "profile" | "identity" { return graph_profile(mut session, r)? }
+    if r.path == "contacts" { return graph_contacts(mut session, r)? }
+    if r.path == "history" { return graph_history(mut session, r)? }
+    if r.path == "labels/INBOX" {
+        let raw = graph_get(mut session, r,"/me/mailFolders/inbox?$$select=unreadItemCount")?
+        let n = std.json.Cursor.new(raw).i64_or("unreadItemCount",-1) ?? -1
+        return "{\"messagesUnread\":$n}"
+    }
+    if r.path == "labels" && r.method == "GET" { return graph_labels(mut session, r)? }
+    if (r.path is "messages" | "drafts") && r.method == "GET" { return graph_listing(mut session, r)? }
+    if r.path == "batch" { return wire_multipart(graph_messages(mut session, r,wire_batch(r.body)?,"")?)? }
+    if r.path == "messages/batchModify" { return graph_change(mut session, r,change_ids(r)?)? }
+    if r.path.starts_with("calendars/") || r.path == "users/me/calendarList" { return graph_calendar(mut session, r)? }
+    if r.method == "DELETE" { return graph_delete(mut session, r)? }
+    if (r.path is "messages/send" | "drafts/send" | "drafts") || r.path.starts_with("drafts/") && r.method == "PUT" {
+        return graph_deliver(mut session, r)?
+    }
+    if r.path.starts_with("messages/") {
+        let parts = r.path.split("/")
+        if r.method != "GET" { return graph_change(mut session, r,[parts[1].clone()])? }
+        let file = parts.get_cloned(3) ?? ""
+        let item = WireItem { id: parts[1].clone(), full: !file.is_empty() || parameter(r.url,"format") == "full" }
+        return wire_single(graph_messages(mut session, r,[item],file)?)?
+    }
+    if r.path.starts_with("threads/") && r.method == "GET" { return graph_thread(mut session, r)? }
+    fail WireError { code:400 }
+}

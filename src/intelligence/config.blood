@@ -1,0 +1,169 @@
+namespace boltmail
+
+priv fn provider_ready(ai: Intelligence, engine: Engine) -> bool {
+    if agent_source(engine) { return engine_id(engine) == ai.settings.provider }
+    if engine == .OpenAI { return valid_provider_key(ai.settings.openai.key) }
+    if engine == .Gemini { return valid_provider_key(ai.settings.gemini.key) }
+    if engine == .Anthropic { return valid_provider_key(ai.settings.anthropic.key) }
+    false
+}
+
+priv fn provider_form(ai: Intelligence) -> ProviderKey {
+    if ai.entry.fields.len() != 2 { return ProviderKey {} }
+    let key = ai.entry.fields[0].trim()
+    ProviderKey { key, model: ai.entry.fields[1].trim() }
+}
+
+priv fn start_trial(s: App, job: AnalysisRequest) -> bool needs { Network } {
+    if agent_source(job.engine) { return agent_start(job, tool_form(s.ai)) }
+    submit_api(job, provider_form(s.ai))
+}
+
+priv fn duplicate_key(p: ProviderKey) -> ProviderKey {
+    ProviderKey { key: p.key.clone(), model: p.model.clone() }
+}
+
+priv fn next_settings(s: App, engine: Engine) -> IntelligenceSettings {
+    IntelligenceSettings { account: s.bound.clone(), provider: engine_id(engine),
+        tool: if engine == .Mcp { InferenceTool { program: s.ai.settings.tool.program.clone(), name: s.ai.settings.tool.name.clone() } } else { InferenceTool {} },
+        openai: duplicate_key(s.ai.settings.openai), gemini: duplicate_key(s.ai.settings.gemini), anthropic: duplicate_key(s.ai.settings.anthropic) }
+}
+
+// Change the active provider only after the new configuration is durable.
+// No secrets in general preferences, clipboard commands or cache snapshots.
+priv fn install_model(mut s: App, move update: IntelligenceSettings) needs { Platform, Network } {
+    let before = s.ai.settings
+    let changed = before.provider != update.provider ||
+        (update.provider == "openai" && before.openai.model != update.openai.model) ||
+        (update.provider == "gemini" && before.gemini.model != update.gemini.model) ||
+        (update.provider == "anthropic" && before.anthropic.model != update.anthropic.model) ||
+        (update.provider == "mcp" && (before.tool.program != update.tool.program || before.tool.name != update.tool.name))
+    update.generation = s.ai.settings.generation + if changed { 1u64 } else { 0u64 }
+    if !can_process(s) || s.sync.session_only || s.sync.storage.is_empty() ||
+       !save_slot(MODEL_CONFIG, std.json.encode(update)) {
+        let problem = "Can’t save model settings. Unlock secure storage first."
+        if s.popup == .Provider { s.error = problem } else { notice(mut s, problem) }
+        return
+    }
+    stop_chat(mut s)
+    cancel_reply(mut s)
+    halt_model(mut s.ai)
+    if changed { clear_chat(mut s.chat) }
+    s.ai.settings = move update
+    s.ai.queue.clear()
+    s.ai.status = ""
+    s.ai.retry = 0
+    dismiss(mut s)
+    if changed {
+        clear_annotations(mut s.ai)
+        prepare_classifier(mut s)
+        let removed = clear_brief_pages()
+        if !save_annotations(mut s) || !removed { notice(mut s, "Couldn’t remove old highlights") }
+        rebuild_mail(mut s)
+    }
+}
+
+priv fn confirm_provider(mut s: App) needs { Platform, Network } {
+    let update = next_settings(s, s.ai.selected)
+    if s.ai.selected == .OpenAI { update.openai = provider_form(s.ai) }
+    else if s.ai.selected == .Gemini { update.gemini = provider_form(s.ai) }
+    else if s.ai.selected == .Anthropic { update.anthropic = provider_form(s.ai) }
+    else if s.ai.selected == .Mcp { update.tool = tool_form(s.ai) }
+    else if !agent_source(s.ai.selected) { return }
+    install_model(mut s, move update)
+}
+
+priv fn reveal_key(mut ai: Intelligence, now: i64) {
+    ai.reveal_until = if ai.reveal_until > now { 0i64 } else { now + 15 }
+}
+
+priv fn model_action(mut s: App, action: Action) needs { Platform, Network, Window } {
+    if s.page != .Settings { return }
+    if !can_process(s) || s.sync.session_only || s.sync.storage.is_empty() {
+        notice(mut s, "Connect Google with secure storage to use models")
+        return
+    }
+    match action {
+        .LabelHistory | .ApproveHistory => history_control(mut s, action),
+        .UseModel(source) => {
+            if source is .Automatic | .Rules {
+                let next = next_settings(s, source)
+                install_model(mut s, move next)
+                return
+            }
+            s.ai.selected = source
+            s.ai.entry = if agent_source(source) { trial_agent_form(s.ai, source) } else { new_key_form(s.ai, source) }
+            s.ai.choosing = false
+            s.ai.reveal_until = 0
+            s.ai.removing = false
+            s.ai.testing = false
+            s.popup = .Provider
+            s.error = ""
+        },
+        .ChooseProgram => {
+            if s.popup != .Provider || s.ai.selected != .Mcp || s.ai.testing { return }
+            let path = choose_file("", false)
+            if path.is_empty() { return }
+            s.ai.entry.fields[0] = path
+            focus_field(mut s.ai.entry, 1, true)
+            s.error = ""
+        },
+        .ChooseModel => {
+            if s.popup == .Provider { toggle_model_list(mut s.ai) }
+        },
+        .SelectModel(i) => {
+            if s.popup != .Provider { return }
+            choose_model(mut s.ai, i)
+            s.error = ""
+        },
+        .GetKey => {
+            if s.popup != .Provider || s.ai.testing || s.ai.removing { return }
+            s.ai.reveal_until = 0
+            let link = if s.ai.selected == .OpenAI { "https://platform.openai.com/api-keys" }
+                else if s.ai.selected == .Gemini { "https://aistudio.google.com/apikey" }
+                else { "https://platform.claude.com/keys/api-keys" }
+            if Window.link(link) != 1 { s.error = "Couldn’t open your browser." }
+        },
+        .RevealKey => {
+            if s.popup == .Provider && !s.ai.testing && !s.ai.removing {
+                if s.ai.entry.focus != 0 { focus_field(mut s.ai.entry, 0, false) }
+                reveal_key(mut s.ai, s.seconds)
+            }
+        },
+        .TestModel => {
+            if s.popup != .Provider || s.ai.testing || s.ai.removing { return }
+            s.ai.reveal_until = 0
+            if agent_source(s.ai.selected) {
+                if s.ai.selected == .Mcp && !valid_tool(tool_form(s.ai)) {
+                    s.error = "Choose a program and enter its mail tool name."
+                    return
+                }
+                s.error = ""
+                s.ai.testing = true
+                return
+            }
+            let form = provider_form(s.ai)
+            if !valid_provider_key(form.key) { s.error = "Enter a valid API key."; return }
+            if model_index(s.ai.selected, form.model) >= MODEL_COUNT { s.error = "Choose an available model."; return }
+            s.error = ""
+            s.ai.testing = true
+        },
+        .ForgetModel => {
+            if s.popup != .Provider || s.ai.testing || !provider_ready(s.ai, s.ai.selected) { return }
+            s.ai.reveal_until = 0
+            s.ai.removing = !s.ai.removing
+            s.error = ""
+        },
+        .ConfirmRemoveKey => {
+            if s.popup != .Provider || s.ai.testing || !s.ai.removing { return }
+            let active = engine_for(s.ai.settings.provider)
+            let update = next_settings(s, if active == s.ai.selected { .Automatic } else { active })
+            if s.ai.selected == .OpenAI { update.openai = ProviderKey {} }
+            else if s.ai.selected == .Gemini { update.gemini = ProviderKey {} }
+            else if s.ai.selected == .Anthropic { update.anthropic = ProviderKey {} }
+            else { return }
+            install_model(mut s, move update)
+        },
+        _ => {}
+    }
+}

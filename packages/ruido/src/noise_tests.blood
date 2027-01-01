@@ -1,0 +1,10 @@
+namespace ruido
+
+test "seeded noise matches upstream including the pink and brown filters" {
+    let white = noise_table(.White, 4)
+    let pink = noise_table(.Pink, 4)
+    let brown = noise_table(.Brown, 4)
+    assert (white[0] - 0.2541479).abs() < 0.000001
+    assert (pink[3] + 0.028196109).abs() < 0.000001
+    assert (brown[3] + 0.09661643).abs() < 0.000001
+}

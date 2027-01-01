@@ -1,0 +1,93 @@
+namespace boltmail
+
+// Calendar geometry uses local civil minutes. All-day events retain their
+// exclusive end date even when a daylight-saving transition changes the day.
+priv const DAY: i64 = 1440
+
+priv fn date_key(text: str) -> Option<i64> {
+    let date = std.time.parse_date(text) ?? return .None
+    .Some(std.time.days_from_civil(date))
+}
+
+priv fn iso(day: i64) -> str {
+    std.time.format_date(std.time.civil_from_days(day))
+}
+
+priv fn two(n: i64) -> str {
+    if n < 10 { "0$n" } else { "$n" }
+}
+
+priv fn day_of(t: i64) -> i64 { std.i64.div_floor(t, DAY) }
+
+priv fn time_of(t: i64) -> i64 { t - day_of(t) * DAY }
+
+priv fn clock_text(t: i64) -> str {
+    let m = time_of(t)
+    "${two(m / 60)}:${two(m % 60)}"
+}
+
+priv fn clock_key(text: str) -> Option<i64> {
+    let p = text.find(":") ?? return .None
+    if p == 0 || p > 2 || text.len() != p + 3 { return .None }
+    let h = std.num.parse_u64(text[0..p]) ?? return .None
+    let m = std.num.parse_u64(text[p + 1..text.len()]) ?? return .None
+    if h > 23 || m > 59 { return .None }
+    .Some((h * 60 + m).to_i64())
+}
+
+priv fn local_stamp(date: str, time: str) -> Option<i64> {
+    let day = date_key(date)?
+    if day < -25567 || day > 106750 { return .None }
+    .Some(day * DAY + clock_key(time)?)
+}
+
+priv fn week_start(day: i64) -> i64 {
+    std.i64.div_floor(day + 4, 7) * 7 - 4
+}
+
+priv fn month_start(day: i64) -> i64 {
+    day + 1 - std.time.civil_from_days(day).day.to_i64()
+}
+
+priv fn shift_month(day: i64, by: i64) -> i64 {
+    std.time.days_from_civil(std.time.add_months(std.time.civil_from_days(day), by))
+}
+
+priv fn weekday(day: i64) -> str {
+    std.time.weekday_short(std.time.weekday(std.time.civil_from_days(day)))
+}
+
+priv fn month_title(day: i64) -> str {
+    let d = std.time.civil_from_days(day)
+    "${std.time.month_long(d.month)} ${d.year}"
+}
+
+priv fn date_short(day: i64) -> str {
+    let d = std.time.civil_from_days(day)
+    "${std.time.month_short(d.month)} ${d.day.to_i64()}"
+}
+
+priv fn day_title(day: i64, today: i64) -> str {
+    if day == today { return "Today" }
+    if day == today - 1 { return "Yesterday" }
+    if day == today + 1 { return "Tomorrow" }
+    "${weekday(day)}, ${date_short(day)}"
+}
+
+priv fn timestamp_text(t: i64, now: i64) -> str {
+    if day_of(t) == day_of(now) { return clock_text(t) }
+    if day_of(t) == day_of(now) - 1 { return "Yesterday" }
+    if day_of(t) >= day_of(now) - 6 && t < now { return weekday(day_of(t)) }
+    date_short(day_of(t))
+}
+
+priv fn utc_stamp(text: str) -> Option<i64> {
+    let t = std.time.parse_rfc3339(text) ?? return .None
+    .Some(std.i64.div_floor(t.ns, 60000000000))
+}
+
+priv fn rfc3339(t: i64, offset: i64) -> str {
+    let sign = if offset < 0 { "-" } else { "+" }
+    let abs = if offset < 0 { -offset } else { offset }
+    "${iso(day_of(t))}T${clock_text(t)}:00$sign${two(abs / 60)}:${two(abs % 60)}"
+}

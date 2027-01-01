@@ -1,0 +1,211 @@
+namespace ruido
+
+@derive(Copy, Eq)
+pub enum Control { Button, Text, Choice, Password, Container }
+
+@derive(Copy, Eq)
+pub enum Trigger { Auto, Click, Press, Change, Key, Hover, Focus, Hold }
+
+/// Text input is classified by the host. Ruido never needs the typed characters.
+@derive(Copy, Eq)
+pub enum Key { Other, Printable, Space, Backspace, Delete, Enter }
+
+@derive(Copy, Eq)
+pub enum Action { Click, Down, Up, Cancel, Leave, KeyDown, KeyUp, Change, Hover, Focus }
+
+@derive(Copy)
+pub struct Event {
+    action: Action
+    pointer: u64 = 0
+    key: Key = .Other
+    repeat: bool = false, shortcut: bool = false, composing: bool = false, at_start: bool = false
+    mouse: bool = true, from_inside: bool = false
+    stopped: bool = false
+}
+
+pub struct Binding {
+    control: Control = .Button
+    cue: str = ""
+    on: Trigger = .Auto
+    release: Option<str> = .None
+    emphasis: Option<Emphasis> = .None
+    theme: str = ""
+    pitch: f64 = 0.0, volume: f64 = 1.0
+    disabled: bool = false
+}
+
+pub struct Sound { cue: str, options: Play = Play {} }
+
+pub fn Sound.play(sound: Sound, mut engine: Engine) -> Handle {
+    engine.play(sound.cue, sound.options)
+}
+
+pub fn Sound.start(sound: Sound, mut engine: Engine) -> Handle {
+    engine.start(sound.cue, sound.options)
+}
+
+@derive(Copy, Eq, Hash)
+priv enum Press { Pointer(u64), Enter, Space }
+
+priv enum Pending { Release(Sound), Held(u64, Handle) }
+
+/// Keep one per native event root. A path runs from the target out to its ancestors.
+pub struct Bindings {
+    priv controls: Map<u64, Binding> = Map.new()
+    priv pressed: Map<Press, Pending> = Map.new()
+}
+
+pub fn bind() -> Bindings { Bindings {} }
+
+/// Attaching again replaces the previous binding for this control.
+pub fn Bindings.attach(mut bindings: Bindings, id: u64, move binding: Binding) {
+    bindings.controls.insert(id, move binding)
+}
+
+pub fn Bindings.detach(mut bindings: Bindings, id: u64, mut engine: Engine) {
+    let _ = bindings.controls.remove(id)
+    let remove: Vec<Press> = []
+    for key in bindings.pressed.keys_view() {
+        if bindings.pressed.get_view(key) is .Some(.Held(owner, handle)) && owner == id {
+            engine.release(handle)
+            remove.push(key)
+        }
+    }
+    for key in remove { let _ = bindings.pressed.remove(key) }
+}
+
+pub fn Bindings.clear(mut bindings: Bindings, mut engine: Engine) {
+    for key in bindings.pressed.keys_view() {
+        if bindings.pressed.get_view(key) is .Some(.Held(_, handle)) { engine.release(handle) }
+    }
+    bindings.controls.clear()
+    bindings.pressed.clear()
+}
+
+pub fn Binding.trigger(b: Binding) -> Trigger {
+    if b.on != .Auto { return b.on }
+    match b.control {
+        .Text | .Password => .Key
+        .Choice => .Change
+        _ => if b.release.is_some() { Trigger.Press } else { Trigger.Click }
+    }
+}
+
+priv fn matches(trigger: Trigger, event: Event) -> bool {
+    if event.stopped { return false }
+    match trigger {
+        .Click => event.action == .Click
+        .Change => event.action == .Change
+        .Focus => event.action == .Focus
+        .Hover => event.action == .Hover && event.mouse && !event.from_inside
+        .Press | .Hold => event.action == .Down ||
+            (event.action == .KeyDown && !event.repeat && (event.key == .Space || event.key == .Enter))
+        .Key => {
+            if event.action != .KeyDown || event.composing { return false }
+            if event.key == .Backspace { return !event.at_start }
+            if event.key == .Delete { return true }
+            event.key != .Other && !event.shortcut && !event.repeat
+        }
+        .Auto => false
+    }
+}
+
+priv fn known(themes: Registry, theme: str, name: str) -> bool {
+    !name.is_empty() && name != "true" && themes.get_theme(theme).cues.contains(name)
+}
+
+priv fn sound_for(themes: Registry, b: Binding, event: Event) -> Sound {
+    let trigger = b.trigger()
+    let fallback = match trigger {
+        .Key => "type", .Click | .Press => "tap", .Hold => "loading", _ => "select"
+    }
+    let p = Play { theme: b.theme.clone(), emphasis: b.emphasis ?? .Normal, pitch: b.pitch, volume: b.volume }
+    if trigger == .Key {
+        match event.key {
+            .Space => { p.pitch -= 1.5 }
+            .Backspace | .Delete => { p.pitch -= 3.0 }
+            .Enter => {
+                if p.emphasis != .Subtle { p.emphasis = .Strong }
+                p.pitch -= 1.0
+            }
+            _ => {}
+        }
+    }
+    let cue = if known(themes, b.theme, b.cue) { b.cue.clone() } else { fallback.clone() }
+    Sound { cue: move cue, options: move p }
+}
+
+priv fn resolve_binding(bindings: Bindings, path: [u64]) -> Option<(u64, Binding)> {
+    let found = false
+    let target: u64 = 0
+    let b = Binding {}
+    for id in path {
+        let .Some(item) = bindings.controls.get_view(id) else { continue }
+        if item.disabled || item.control == .Password { return .None }
+        if !found {
+            if item.control == .Container { continue }
+            target = id
+            b = item.to_owned()
+            found = true
+        } else {
+            if b.theme.is_empty() { b.theme = item.theme.clone() }
+            if b.emphasis.is_none() { b.emphasis = item.emphasis }
+        }
+    }
+    if !found { return .None }
+    .Some((target, move b))
+}
+
+priv fn press_of(event: Event) -> Press {
+    if event.action == .KeyDown || event.action == .KeyUp {
+        if event.key == .Enter { return .Enter }
+        return .Space
+    }
+    .Pointer(event.pointer)
+}
+
+priv fn end_press(mut bindings: Bindings, mut engine: Engine, key: Press, action: Action) -> Handle {
+    if action == .Leave && bindings.pressed.get_view(key) is .Some(.Release(_)) { return Handle {} }
+    let .Some(pending) = bindings.pressed.remove(key) else { return Handle {} }
+    match pending {
+        .Release(up) => {
+            if action == .Up || action == .KeyUp { return up.play(mut engine) }
+        }
+        .Held(_, h) => { engine.release(h) }
+    }
+    Handle {}
+}
+
+/// Dispatch once per accepted native event. Pointer and key endings are scoped to
+/// the root so a release still works outside a button, even after it disappears.
+pub fn Bindings.dispatch(mut bindings: Bindings, mut engine: Engine, path: [u64], event: Event) -> Handle {
+    let key = press_of(event)
+    if event.action == .KeyUp && event.key != .Enter && event.key != .Space { return Handle {} }
+    if event.action is .Up | .Cancel | .KeyUp | .Leave {
+        return end_press(mut bindings, mut engine, key, event.action)
+    }
+    if event.action == .Down || (event.action == .KeyDown && !event.repeat && (event.key == .Space || event.key == .Enter)) {
+        let _ = end_press(mut bindings, mut engine, key, .Cancel)
+    }
+    let .Some((id, binding)) = resolve_binding(bindings, path) else { return Handle {} }
+    let trigger = binding.trigger()
+    if !matches(trigger, event) || !engine.is_enabled() { return Handle {} }
+    let down = sound_for(engine.themes, binding, event)
+    if trigger == .Hold {
+        let h = down.start(mut engine)
+        bindings.pressed.insert(key, .Held(id, h))
+        return h
+    }
+    if trigger == .Press && binding.release is .Some(name) {
+        let up = down.clone()
+        if known(engine.themes, binding.theme, name) {
+            up.cue = name.clone()
+        } else {
+            down.options.pitch -= 2.0
+            up.options.pitch += 3.0
+            up.options.emphasis = .Subtle
+        }
+        bindings.pressed.insert(key, .Release(move up))
+    }
+    down.play(mut engine)
+}

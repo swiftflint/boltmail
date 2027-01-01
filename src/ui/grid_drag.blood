@@ -1,0 +1,58 @@
+namespace boltmail
+
+priv fn event_handles(s: App, mut f: Frame, i: u64, r: Rect, day: i64, slot: Slot) needs { Window } {
+    let e = s.shown[i]
+    if !draggable(e) || r.h < 15 || r.w < 12 { return }
+    let hover = s.grid.mode == .Idle && (f.hover == .Event(i) || f.hover == .ResizeEvent(i, true) || f.hover == .ResizeEvent(i, false))
+    let color = event_tone(s, f, e)
+    let grip = std.num.min(24, r.w - 8)
+    let left = r.x + (r.w - grip) / 2
+    if e.start == day * DAY + slot.first {
+        hit(mut f, rect(r.x, r.y - 1, r.w, 6), .ResizeEvent(i, true))
+        if hover { box(left, r.y + 1, grip, 2, 1, color) }
+    }
+    if e.end == day * DAY + slot.last {
+        hit(mut f, rect(r.x, r.y + r.h - 5, r.w, 6), .ResizeEvent(i, false))
+        if hover { box(left, r.y + r.h - 3, grip, 2, 1, color) }
+    }
+}
+
+priv fn draw_grid_drag(s: App, f: Frame, a: i64, days: i64, first: i64, left: i64, w: i64) needs { Window } {
+    let d = s.grid
+    let color = calendar_ink(s, f, d.color)
+    let text = if day_of(d.start) == day_of(d.end) { "${clock_text(d.start)}–${clock_text(d.end)}" }
+        else { "${date_short(day_of(d.start))}, ${clock_text(d.start)} – ${date_short(day_of(d.end))}, ${clock_text(d.end)}" }
+    let label_width = Window.measure(text, 12, 550) + 22
+    let title = if d.title.is_empty() { "New event" } else { d.title.clone() }
+    let badge: Option<Rect> = .None
+    for j in 0..days.to_u64() {
+        let n = j.to_i64()
+        let base = (a + n) * DAY
+        if d.start >= base + DAY || d.end <= base { continue }
+        let x = left + n * w / days + 3
+        let cw = left + (n + 1) * w / days - x - 3
+        let y = first + std.num.max(0, d.start - base) * HOUR_H / 60
+        let end = first + std.num.min(DAY, d.end - base) * HOUR_H / 60
+        let h = std.num.max(8, end - y)
+        if end <= GRID_TOP || y >= f.h - 12 { continue }
+        let r = rect(x, y, cw, h)
+        tint(r, 6, f.p.paper, 214)
+        tint(r, 6, color, 54)
+        box(x, y + 1, 3, h - 2, 1, color)
+        line(x + 4, y, cw - 8, color)
+        line(x + 4, y + h - 1, cw - 8, color)
+        if badge.is_none() || d.mode == .End || (d.mode == .Draw && d.anchor < d.end) {
+            let tx = std.num.clamp(x, left, f.w - label_width - 17)
+            let ty = std.num.clamp(if y - GRID_TOP >= 30 { y - 28 } else { std.num.max(y, GRID_TOP) + 3 }, GRID_TOP + 2, f.h - 39)
+            badge = .Some(rect(tx, ty, label_width, 24))
+        }
+        if h >= 22 && (y - GRID_TOP >= 30 || h > 49) {
+            let cy = if y - GRID_TOP < 30 { std.num.max(GRID_TOP, y) + 39 } else { y + 12 }
+            if cy + 10 <= end { label(title, x + 10, cy, cw - 16, 12, 550, f.p.ink) }
+        }
+    }
+    if badge is .Some(r) {
+        fill(r, 7, f.p.ink)
+        center(text, r.x, r.y + 12, r.w, 12, 550, f.p.paper)
+    }
+}

@@ -1,0 +1,72 @@
+namespace boltmail
+
+priv fn offline_review_fixture() -> App needs { Platform } {
+    let s = App { sample: false, seconds: 10000 }
+    s.library.book = MailBook { offline: 1, complete: true }
+    s.library.transient = true
+    let headers = MailBlock {}
+    for i in 0..10 {
+        let id = "pr$i"
+        let m = parse_gmail(std.json.Cursor.new(server_message(id, "Review")), 0, false) ?? return s
+        if i >= 8 { m.mail.thread = "other" }
+        if !pack_mail(mut headers, m.mail, .All, "") { return s }
+    }
+    let _ = publish_block(mut s.library, move headers)
+    move s
+}
+
+test "offline bodies group only known pending siblings at the documented thread cost" {
+    provide { Platform } {
+        let s = offline_review_fixture()
+        assert s.library.entries.len() == 10
+        s.library.entries[2].body = 1
+        s.library.entries[4].removed = true
+        let j = offline_selection(s, 0)
+        assert j.ids == ["pr0", "pr1", "pr3", "pr5", "pr6", "pr7"]
+        assert j.task == .Thread && j.request.url == "$GMAIL/threads/a?format=full" && j.generation == 9
+        assert offline_job(j) && gmail_cost(s, j) == 120
+        spend_mail(mut s, j)
+        assert import_due(s, j) > s.seconds && s.library.book.budget.recent[0].units == 120
+        let pair = offline_selection(s, 8)
+        assert pair.task == .Batch && pair.ids == ["pr8", "pr9"]
+        // The ephemeral library above supplies test headers without touching
+        // a real account. Body charging only applies with disk caching on.
+        s.library.transient = false
+        assert gmail_cost(s, pair) == 120
+        s.library.entries[0].file = 0
+        assert offline_selection(s, 0).task == .Batch
+    }
+}
+
+test "offline thread responses are matched by message and thread, never position" {
+    provide { Platform } {
+        let s = offline_review_fixture()
+        let j = offline_selection(s, 0)
+        let one = server_message("pr0", "Review · one")
+        let two = server_message("pr1", "Review two")
+        let wrong = server_message("pr2", "Other").replace("\"threadId\":\"a\"", "\"threadId\":\"b\"")
+        let new = server_message("new", "Unexpected mail")
+        let data = "{\"id\":\"a\", \"messages\": [ $two,\n $new, $wrong, $one, $two, {\"id\":\"pr3\",\"threadId\":\"a\"}]}"
+        let parts = offline_parts(j, data)
+        assert parts.len() == 8
+        assert data[parts[0].start..parts[0].end] == one && parts[0].status == 200
+        assert data[parts[1].start..parts[1].end] == two && parts[1].status == 200
+        for i in 2..parts.len() { assert parts[i].status == 0 }
+        assert offline_parts(j, "{\"id\":\"b\",\"messages\":[$one]}")[0].status == 0
+    }
+}
+
+test "oversized conversations fall back to individual IDs without advancing the checkpoint" {
+    provide { Platform } {
+        let s = offline_review_fixture()
+        let j = offline_selection(s, 0)
+        offline_failure(mut s, j, 429)
+        assert s.sync.offline_at >= s.seconds + 60 && s.sync.offline_plain_until == 0
+        offline_failure(mut s, j, -3)
+        let retry = offline_selection(s, 0)
+        assert retry.task == .Batch && retry.ids[0] == "pr0" && retry.ids.len() == 9
+        assert s.library.book.offline == 1
+        offline_failure(mut s, retry, 413)
+        assert s.sync.offline_size == 4 && offline_selection(s, 0).ids.len() == 4
+    }
+}

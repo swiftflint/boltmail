@@ -1,0 +1,221 @@
+namespace boltmail
+
+priv const MAIL_CAL: str = "boltmail:from-mail"
+priv const INVITE_LIMIT: u64 = 256
+
+priv fn mail_uid(records: Vec<MailEvent>, uid: str, occurrence: i64) -> Option<u64> {
+    for i in 0..records.len() {
+        if records[i].uid == uid && records[i].occurrence == occurrence { return .Some(i) }
+    }
+    .None
+}
+
+priv fn mail_event_for(records: Vec<MailEvent>, source: str) -> Option<u64> {
+    for i in 0..records.len() { if records[i].source == source { return .Some(i) } }
+    .None
+}
+
+priv fn mail_event_allowed(m: Mail, prefs: Preferences) -> bool {
+    if !prefs.auto_events || !m.verified || m.auth_failed || m.flags.spam || m.flags.trash ||
+        m.flags.sent || m.flags.draft || m.flags.scheduled || m.misleading_link { return false }
+    let review = personal_insight(m, prefs)
+    review.group != .Review && review.group != .Quiet && review.risk == 0
+}
+
+priv fn likely_invitation(m: Mail) -> bool {
+    if text_match(m.snippet, "meet.google.com/") || m.calendar_hint || !m.invite.is_empty() || m.address == "calendar-notification@google.com" { return true }
+    let subject = m.subject.ascii_lower_str()
+    if notice_kind(subject) is .Confirmed | .Cancelled | .Moved { return true }
+    for prefix in ["invitation:", "updated invitation:", "canceled event:", "cancelled event:",
+        "canceled:", "cancelled:", "new invitation", "event invitation", "meeting request"] {
+        if subject.starts_with(prefix) { return true }
+    }
+    for cue in ["booking confirmation", "reservation confirmed", "your reservation", "ticket confirmation",
+        "your tickets", "flight confirmation", "your itinerary", "event confirmation", "meeting scheduled",
+        "meeting rescheduled", "meeting canceled", "meeting cancelled", "registration confirmed"] {
+        if subject.contains(cue) { return true }
+    }
+    false
+}
+
+priv fn newer_invitation(old: MailEvent, next: MailEvent) -> bool {
+    if old.source == next.source || old.sender != next.sender || old.organizer != next.organizer ||
+        old.ticket != next.ticket { return false }
+    if old.sequence != next.sequence { return next.sequence > old.sequence }
+    if old.stamp != next.stamp { return next.stamp > old.stamp }
+    if old.cancelled != next.cancelled { return next.cancelled }
+    next.sent > old.sent
+}
+
+priv fn remember_invitation(mut records: Vec<MailEvent>, move next: MailEvent, now: i64) -> Option<u64> {
+    if !next.cancelled && (next.end < now - 60 * DAY || next.start > now + 730 * DAY) { return .None }
+    if next.source.is_empty() || next.uid.is_empty() { return .None }
+    if mail_uid(records, next.uid, next.occurrence) is .Some(i) {
+        let old = records[i]
+        if old.source == next.source && old.meet.is_empty() && !next.meet.is_empty() &&
+            old.sender == next.sender && !old.cancelled && !old.dismissed {
+            records[i].meet = move next.meet
+            return .Some(i)
+        }
+        if !newer_invitation(old, next) { return .None }
+        next.dismissed = old.dismissed
+        next.hidden_by_user = old.hidden_by_user && !next.cancelled
+        next.remote = old.remote.clone()
+        next.owned = old.owned.clone()
+        next.version = old.version.clone()
+        if next.cancelled && next.start == 0 {
+            next.start = old.start
+            next.end = old.end
+            next.all_day = old.all_day
+        }
+        records[i] = move next
+        return .Some(i)
+    }
+    if records.len() >= INVITE_LIMIT {
+        let oldest: Option<u64> = .None
+        let date = now - 14 * DAY
+        for i in 0..records.len() {
+            let item = records[i]
+            let expired = if item.cancelled || item.dismissed { item.sent } else { item.end }
+            if expired < date { date = expired; oldest = .Some(i) }
+        }
+        let expired = oldest?
+        records[expired] = move next
+        return .Some(expired)
+    }
+    records.push(move next)
+    .Some(records.len() - 1)
+}
+
+priv fn mail_placeholder(m: MailEvent) -> Event {
+    Event { id: "mail-${m.source}-${m.uid}", uid: m.uid.clone(), calendar: MAIL_CAL.clone(), title: m.title.clone(),
+        start: m.start, end: m.end, all_day: m.all_day, location: m.place.clone(), meet: m.meet.clone(), organizer: m.organizer.clone(),
+        editable: false, restricted: true, free: !m.ticket, color: if m.ticket { 3 } else { 4 } }
+}
+
+priv fn same_booking(record: MailEvent, e: Event) -> bool {
+    if e.calendar == MAIL_CAL { return false }
+    if record.start == e.start && !record.meet.is_empty() && record.meet == e.meet { return true }
+    if !record.uid.is_empty() && record.uid == e.uid {
+        return record.occurrence == 0 || record.start == e.start || record.occurrence == e.start
+    }
+    record.start == e.start && record.all_day == e.all_day && record.title.eq_ignore_ascii_case(e.title) &&
+        (record.ticket || !e.organizer.is_empty() && record.organizer.eq_ignore_ascii_case(e.organizer))
+}
+
+// Keep only one representation in the views shared by Calendar, Review,
+// Quick Find and availability. A real Google event always wins, even when
+// the user declined it. Never re-create a remote event that was deleted.
+priv fn project_invitations(mut s: App) {
+    if s.store.invitations.is_empty() && !s.has_mail_events { return }
+    s.store.events.retain { e => e.calendar != MAIL_CAL }
+    s.has_mail_events = false
+    if !s.prefs.auto_events || s.prefs.hidden.contains(MAIL_CAL) { return }
+    let count = s.store.events.len()
+    for i in 0..s.store.invitations.len() {
+        let record = s.store.invitations[i]
+        if record.dismissed || record.cancelled || record.suppressed ||
+            sender_mode(s.prefs.rules, record.sender) == "quiet" { continue }
+        let matched = false
+        for j in 0..count {
+            let e = s.store.events[j]
+            if same_booking(record, e) { matched = true; break }
+        }
+        if !matched && !record.meet.is_empty() {
+            for j in count..s.store.events.len() {
+                if s.store.events[j].start == record.start && s.store.events[j].meet == record.meet { matched = true; break }
+            }
+        }
+        if matched || (!record.remote.is_empty() && covered_day(s, day_of(record.start))) { continue }
+        s.store.events.push(mail_placeholder(record))
+        s.has_mail_events = true
+    }
+}
+
+priv fn email_event_index(s: App, event: Event) -> Option<u64> {
+    let candidate: Option<u64> = .None
+    let matches = 0u64
+    for i in 0..s.store.invitations.len() {
+        let m = s.store.invitations[i]
+        if m.cancelled || m.suppressed || m.dismissed { continue }
+        if !m.uid.is_empty() && m.uid == event.uid && (m.occurrence == 0 || m.start == event.start) { return .Some(i) }
+        // Google may have made its own booking, with a different iCalUID.
+        // Link to mail only if there is exactly one matching confirmation.
+        if same_booking(m, event) { matches += 1; candidate = .Some(i) }
+    }
+    if matches == 1 { candidate } else { .None }
+}
+
+priv fn restore_mail_event(mut s: App) {
+    if !s.prefs.auto_events || s.page != .Reader || s.current >= s.store.mail.len() { return }
+    let source = s.store.mail[s.current]
+    if !mail_event_allowed(source, s.prefs) { return }
+    let i = mail_event_for(s.store.invitations, source.id) ?? return
+    let record = s.store.invitations[i]
+    if record.cancelled || record.suppressed || (record.dismissed && !record.hidden_by_user) { return }
+    s.store.invitations[i].hidden_by_user = false
+    s.store.invitations[i].dismissed = false
+    s.prefs.hidden.retain { item => item != MAIL_CAL }
+    rebuild_calendar(mut s)
+    note_change(mut s)
+    find_invitation(mut s)
+}
+
+priv fn mail_event_action(mut s: App, action: Action) {
+    if s.popup != .Appointment || s.event >= s.shown.len() { return }
+    let event = s.shown[s.event]
+    let i = email_event_index(s, event) ?? return
+    if action == .SourceMail {
+        let id = s.store.invitations[i].source.clone()
+        dismiss(mut s)
+        if find_mail(s.store.mail, id) is .Some(row) { read_message(mut s, row) }
+        else if !s.sample && valid_id(id) {
+            enqueue(mut s, Job { task: .Message, request: message_get(id, true), id, intent: .Original })
+        } else { notice(mut s, "The original message is unavailable") }
+        return
+    }
+    if event.calendar != MAIL_CAL { return }
+    dismiss(mut s)
+    if action == .HideMailEvent {
+        s.store.invitations[i].dismissed = true
+        s.store.invitations[i].hidden_by_user = true
+        rebuild_calendar(mut s)
+        note_change(mut s)
+        notice(mut s, "Hidden in Boltmail. Google Calendar is unchanged.")
+    } else if action == .SaveMailEvent { queue_probe(mut s, i, true) }
+}
+
+// Retain suppression when an old header is evicted. Restoring the original
+// email can make it visible again without touching a Google Calendar event.
+priv fn suppress_invitation(s: App, j: u64) -> bool {
+    let m = s.store.mail[j]
+    m.flags.spam || m.flags.trash || m.flags.sent || m.flags.draft || m.auth_failed || !m.verified ||
+        m.misleading_link || (j < s.insights.len() && ((s.insights[j].group is .Review | .Quiet) || s.insights[j].risk > 0))
+}
+
+priv fn sync_invitation_visibility(mut s: App, index: u64) {
+    let hide = suppress_invitation(s, index)
+    for record in mut s.store.invitations {
+        if record.source == s.store.mail[index].id && record.suppressed != hide {
+            record.suppressed = hide
+            s.sync.calendar_changed = true
+        }
+    }
+}
+
+priv fn refresh_invitation_flags(mut s: App) {
+    let headers: Map<str, u64> = []
+    if s.store.invitations.len() > 16 {
+        for j in 0..s.store.mail.len() { headers.put(s.store.mail[j].id.clone(), j) }
+    }
+    for i in 0..s.store.invitations.len() {
+        let source = s.store.invitations[i].source
+        let j = if headers.is_empty() { find_mail(s.store.mail, source) ?? continue }
+            else { headers.get_str(source) ?? continue }
+        let hide = suppress_invitation(s, j)
+        if s.store.invitations[i].suppressed != hide {
+            s.store.invitations[i].suppressed = hide
+            s.sync.calendar_changed = true
+        }
+    }
+}

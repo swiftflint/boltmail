@@ -1,0 +1,67 @@
+namespace boltmail
+
+priv fn invite_sample() -> Mail {
+    Mail { id: "ab12", sender: "Jules", subject: "Invitation: Planning", address: "jules@example.test",
+        when: 29741220, flags: Flags { unread: true, inbox: true }, verified: true, recipient: "alex@example.test" }
+}
+
+priv fn invite_ics() -> str {
+    "BEGIN:VCALENDAR\r\nMETHOD:REQUEST\r\nBEGIN:VEVENT\r\nUID:id-123@example.test\r\nSEQUENCE:2\r\nDTSTAMP:20260903T221820Z\r\nORGANIZER;CN=\"Jules: studio\":mailto:jules@example.test\r\nATTENDEE;ROLE=REQ-PARTICIPANT:MAILTO:Alex@example.test\r\nDTSTART;TZID=America/New_York:20270710T093000\r\nDURATION:PT1H30M\r\nSUMMARY:Plan\r\n ning\\, fall\r\nLOCATION:Studio\\; East\r\nBEGIN:VALARM\r\nSUMMARY:Ignored alarm\r\nEND:VALARM\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+}
+
+test "iCalendar invitation unfolds text, handles zones and duration, and skips alarms" {
+    provide { Platform } {
+        let mail = invite_sample()
+        let event = mail_invitation(invite_ics(), "alex@example.test", mail) ?? return assert_failed()
+        let utc = local_stamp("2027-07-10", "13:30") ?? 0
+        assert event.start == utc + Platform.offset(utc * 60) && event.end == event.start + 90
+        assert event.uid == "id-123@example.test" && event.organizer == mail.address && event.addressed
+        assert event.title == "Planning, fall" && event.place == "Studio; East" && event.sequence == 2
+        assert !event.cancelled && !event.repeating
+    }
+}
+
+test "an invitation cannot impersonate another organizer or add an unrelated meeting" {
+    provide { Platform } {
+        let mail = invite_sample()
+        for bad in ["alex@elsewhere.test", "nobody@example.test"] {
+            assert mail_invitation(invite_ics(), bad, mail).is_none()
+        }
+        let raw = invite_ics()
+        for bad in [raw.replace("METHOD:REQUEST", "METHOD:REPLY"), raw.replace("jules@", "faker@"),
+            raw.replace("America/New_York", "../Europe/London"), raw.replace("PT1H30M", "P180D"),
+            raw.replace("20270710", "20279942"), raw.replace("END:VEVENT", "BEGIN:VEVENT"), "$raw$raw"] {
+            assert mail_invitation(bad, "alex@example.test", mail).is_none()
+        }
+    }
+}
+
+test "local and whole-day invitations keep civil dates, while cancellations can omit the time" {
+    provide { Platform } {
+        let m = invite_sample()
+        let raw = "BEGIN:VCALENDAR\nMETHOD:REQUEST\nBEGIN:VEVENT\nUID:studio-id\nORGANIZER:mailto:jules@example.test\nDTSTART;VALUE=DATE:20270314\nSUMMARY:Launch\nEND:VEVENT\nEND:VCALENDAR"
+        let event = mail_invitation(raw, "alex@example.test", m) ?? return assert_failed()
+        assert event.all_day && event.end - event.start == DAY && time_of(event.start) == 0
+        assert !event.addressed
+        let cancel = raw.replace("METHOD:REQUEST","METHOD:CANCEL").replace("DTSTART;VALUE=DATE:20270314", "SEQUENCE:4")
+        let update = mail_invitation(cancel, "alex@example.test", m) ?? return assert_failed()
+        assert update.cancelled && update.sequence == 4 && update.start == 0
+        assert ics_time("20270110T145500", "") == local_stamp("2027-01-10", "14:55")
+    }
+}
+
+test "confirmed reservations and travel legs become local records, event marketing does not" {
+    provide { Platform } {
+        let mail = invite_sample()
+        let schema = r#"{"@graph":[{"@type":"Event","name":"Sale","startDate":"2027-01-01"},{"@type":"EventReservation","reservationNumber":"ABC","reservationStatus":"https://schema.org/Confirmed","reservationFor":{"name":"Glass gallery","startDate":"2027-06-02T18:00:00-05:00","endDate":"2027-06-02T19:00:00-05:00","location":{"name":"Museum Hall"}}},{"@type":"FlightReservation","reservationNumber":"FL42","reservationStatus":"http://schema.org/ReservationConfirmed","reservationFor":{"departureAirport":{"iataCode":"JFK"},"arrivalAirport":{"iataCode":"AMS"},"departureTime":"2027-06-03T19:00:00-04:00","arrivalTime":"2027-06-04T08:30:00+02:00"}}]}"#
+        let found: Vec<MailEvent> = []
+        mail_reservations(std.json.Cursor.new(schema), mail, mut found, 0)
+        assert found.len() == 2 && found[0].title == "Glass gallery" && found[0].place == "Museum Hall"
+        assert found[0].ticket && !found[0].uid.contains("ABC")
+        assert found[1].title == "Flight · JFK → AMS" && found[1].end - found[1].start == 450
+        let other = schema.replace("Confirmed", "Pending")
+        found.clear()
+        mail_reservations(std.json.Cursor.new(other), mail, mut found, 0)
+        assert found.is_empty()
+    }
+}

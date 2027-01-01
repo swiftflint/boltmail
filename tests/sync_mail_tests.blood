@@ -1,0 +1,250 @@
+namespace boltmail
+
+priv fn server_message(id: str, subject: str) -> str {
+    "{\"id\":\"$id\",\"threadId\":\"a\",\"internalDate\":\"600000\",\"labelIds\":[\"INBOX\",\"UNREAD\"],\"snippet\":\"Hello\",\"payload\":{\"mimeType\":\"text/plain\",\"body\":{\"size\":5,\"data\":\"SGVsbG8\"},\"headers\":[{\"name\":\"From\",\"value\":\"Sam <sam@example.com>\"},{\"name\":\"Subject\",\"value\":${quote(subject)}}]}}"
+}
+
+// Use a distinct provider thread for each independent piece of mail.
+priv fn standalone_message(id: str, subject: str) -> str {
+    server_message(id, subject).replace("\"threadId\":\"a\"", "\"threadId\":\"$id\"")
+}
+
+priv fn multipart_message(json: str) -> str {
+    "--batch\r\nContent-Type: application/http\r\n\r\nHTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n$json\r\n--batch--"
+}
+
+test "Gmail listing, batched headers, server-only query, full body and stale view suppression" {
+    let s = App { sample: false, store: Store { account: "me@example.com" } }
+    request_folder(mut s)
+    let old = s.sync.pending.remove(0)?
+    toggle_search(mut s, true)
+    s.query = "larger:10K"
+    request_folder(mut s)
+    let active = s.sync.pending.remove(0)?
+    let response = std.json.Cursor.new(r#"{"messages":[{"id":"a1"}],"nextPageToken":"a/b"}"#)
+    ingest_listing(mut s, old, response)
+    assert s.pager.tokens.is_empty() && s.sync.pending.is_empty()
+    ingest_listing(mut s, active, response)
+    let batch = s.sync.pending.remove(0)?
+    ingest_batch(mut s, batch, multipart_message(server_message("a1", "Hi")))
+    assert s.store.mail.len() == 1 && s.rows.len() == 1 && s.pager.tokens[1] == "a/b"
+    read_message(mut s, 0)
+    assert s.sync.pending.len() == 3 && s.sync.pending[0].task == .Modify
+    assert s.sync.pending[1].task == .Message && s.sync.pending[2].task == .Thread
+    assert s.sync.pending[2].request.url.contains("format=metadata")
+    let body = s.sync.pending.remove(1)?
+    provide { Platform } { ingest_message(mut s, body, std.json.Cursor.new(server_message("a1", "Hi"))) }
+    assert s.form.fields[0] == "Hello" && !s.store.mail[0].flags.unread
+}
+
+test "incremental Gmail history checkpoints wait for every batch and fallback message" {
+    let s = App { sample: false, store: Store { account: "me@example.com", history: "120" } }
+    request_history(mut s, "")
+    let job = s.sync.background.remove(0)?
+    assert job.request.url.ends_with("startHistoryId=120")
+    let data = r#"{"history":[{"messagesAdded":[{"message":{"id":"a1"}},{"message":{"id":"a2"}}]}],"historyId":"140"}"#
+    ingest_history(mut s, std.json.Cursor.new(data))
+    assert s.store.history == "120" && s.sync.history_work == 1
+    let batch = s.sync.background.remove(0)?
+    ingest_batch(mut s, batch, multipart_message(server_message("a1", "Hi")))
+    assert s.store.history == "120" && s.sync.history_work == 1
+    let retry = s.sync.background.remove(0)?
+    assert retry.aux == "a2" && retry.task == .Metadata
+    provide { Platform } { ingest_message(mut s, retry, std.json.Cursor.new(standalone_message("a2", "Second"))) }
+    assert s.store.history == "140" && s.rows.len() == 2
+    ingest_history(mut s, std.json.Cursor.new(r#"{"history":[{"messagesDeleted":[{"message":{"id":"a1"}}]}],"historyId":"160"}"#))
+    assert s.store.history == "160" && s.rows.len() == 1
+    reset_history(mut s)
+    assert s.store.history.is_empty() && s.sync.pending[0].task == .Profile
+}
+
+test "draft API message id is distinct from the draft update id" {
+    let s = App { sample: false, store: Store { account: "me@example.com" } }
+    set_folder(mut s, .Drafts)
+    request_folder(mut s)
+    let job = s.sync.pending.remove(0)?
+    let listing = r#"{"drafts":[{"id":"d101","message":{"id":"m1","threadId":"t1"}}]}"#
+    ingest_listing(mut s, job, std.json.Cursor.new(listing))
+    let batch = s.sync.pending.remove(0)?
+    let data = server_message("m1", "Draft").replace("INBOX", "DRAFT")
+    ingest_batch(mut s, batch, multipart_message(data))
+    assert s.store.mail[0].draft_id == "d101"
+    assert s.store.mail[0].flags.draft && s.rows.len() == 1
+}
+
+test "a full catch-up holds IDs and constructs one metadata POST at a time" {
+    let s = App { sample: false, store: Store { account: "me@example.com", history: "31" } }
+    for i in 0..512 { s.sync.delta.push("mail$i") }
+    ingest_history(mut s, std.json.Cursor.new(r#"{"historyId":"60"}"#))
+    assert s.sync.delta.is_empty()
+    assert s.sync.background.len() == 15 && s.sync.history_work == 15
+    let at: u64 = 0
+    for job in s.sync.background {
+        assert job.task == .Batch && job.request.url == BATCH && job.request.body.is_empty()
+        assert job.ids.len() > 0 && job.ids.len() <= 35
+        let post = metadata_batch(job.ids)
+        for id in job.ids {
+            assert id == "mail$at"
+            assert post.body.contains("/messages/$id?format=metadata")
+            at += 1
+        }
+    }
+    assert at == 512 && s.store.history == "31"
+}
+
+test "background removals leave the open reader attached to its original message" {
+    let s = App { sample: false, store: Store { account: "me@example.com" } }
+    for id in ["first", "draft", "active", "last"] {
+        s.store.mail.push(Mail { id: id.clone(), subject: id.clone(), address: "a@example.com", sender: "A", when: 60 })
+    }
+    s.page = .Reader
+    s.current = 2
+    remove_headers(mut s, ["first", "draft"])
+    assert s.page == .Reader && s.current == 0 && s.store.mail[0].id == "active"
+    remove_headers(mut s, ["active"])
+    assert s.page == .Mail && s.store.mail.len() == 1
+}
+
+test "batch delimiters in a snippet and HTTP status without a reason phrase" {
+    let part = multipart_message(server_message("a1", "Can we --batch these orders?"))
+    let data = part.replace("HTTP/1.1 200 OK", "HTTP/2 200")
+    let s = App {}
+    let messages = parse_batch(mut s, data, ["a1"], false)
+    assert messages.len() == 1 && messages[0].subject == "Can we --batch these orders?"
+}
+
+test "mail arriving or disappearing above the viewport keeps keyboard focus and the exact row offset" {
+    let s = App { sample: false, store: Store { account: "me@example.com", history: "31" }, w: 1152, h: 700 }
+    for i in 0..40 {
+        s.store.mail.push(Mail { id: "m$i", subject: "Letter $i", address: "a@example.com", sender: "A",
+            when: 9 - i.to_i64(), flags: Flags { inbox: true } })
+    }
+    rebuild_mail(mut s)
+    let h = inbox_row_height(s)
+    s.menu_choice = -2
+    s.selected = 9
+    s.list_scroll = row_position(s, 4, h) + 13
+    let job = Job { task: .Batch, request: pending_batch(), ids: ["a1"], background: true }
+    ingest_batch(mut s, job, multipart_message(server_message("a1", "New letter")))
+    assert s.pager.local_rows == 41 && s.rows.len() == MAIL_PAGE_SIZE && s.store.mail[s.rows[0]].id == "a1"
+    assert s.selected == 10 && s.store.mail[s.rows[s.selected]].id == "m9"
+    assert first_visible(s, h) == 5 && s.list_scroll == row_position(s, 5, h) + 13
+    ingest_history(mut s, std.json.Cursor.new(r#"{"history":[{"messagesDeleted":[{"message":{"id":"a1"}}]}],"historyId":"36"}"#))
+    assert s.selected == 9 && s.store.mail[s.rows[s.selected]].id == "m9"
+    assert first_visible(s, h) == 4 && s.list_scroll == row_position(s, 4, h) + 13
+    s.list_scroll = 0
+    ingest_batch(mut s, job, multipart_message(server_message("a1", "New letter")))
+    assert s.list_scroll == 0
+}
+
+test "incremental triage follows evicted and replaced headers at the cache limit" {
+    let s = App { sample: false, store: Store { account: "me@example.com" } }
+    for i in 0..HEADER_LIMIT {
+        s.store.mail.push(Mail { id: "m$i", subject: if i % 2 == 0 { "Your order shipped" } else { "Hello" },
+            address: "a@example.com", sender: "A", when: i.to_i64(), flags: Flags { inbox: true } })
+    }
+    rebuild_mail(mut s)
+    let job = Job { task: .Batch, request: pending_batch(), ids: ["a1"], background: true }
+    ingest_batch(mut s, job, multipart_message(server_message("a1", "Your order shipped")))
+    assert s.store.mail.len() == HEADER_LIMIT && s.insights.len() == HEADER_LIMIT
+    assert find_mail(s.store.mail, "m1").is_none() && find_mail(s.store.mail, "a1").is_some()
+    ingest_batch(mut s, job, multipart_message(server_message("a1", "Hello")))
+    for i in 0..s.store.mail.len() {
+        let expected = personal_insight(s.store.mail[i], s.prefs)
+        assert s.insights[i].group == expected.group && s.insights[i].reason == expected.reason
+    }
+}
+
+test "ordinary mail leaves Calendar and reminders intact while deleting an invite removes its local event" {
+    provide { Platform } {
+        let s = invitation_state()
+        scan_invitation(mut s, 0, [])
+        rebuild_mail(mut s)
+        assert s.shown.len() == 1
+        find_invitation(mut s)
+        let event = s.shown[0].id.clone()
+        s.alerts.refresh = false
+        let header = server_message("b1", "Illustrations")
+        ingest_batch(mut s, Job { task: .Batch, request: pending_batch(), ids: ["b1"] }, multipart_message(header))
+        assert !s.alerts.refresh && s.popup == .Appointment && s.shown[s.event].id == event
+        ingest_message(mut s, Job { task: .Message, id: "b1", request: message_get("b1", true) }, std.json.Cursor.new(header))
+        assert s.store.mail[1].loaded && !s.alerts.refresh && s.popup == .Appointment && s.shown[s.event].id == event
+        let deleted = r#"{"history":[{"messagesDeleted":[{"message":{"id":"ab12"}}]}],"historyId":"250"}"#
+        ingest_history(mut s, std.json.Cursor.new(deleted))
+        assert s.alerts.refresh && s.popup == .None && s.shown.is_empty() && s.store.invitations[0].suppressed
+        for request in s.sync.background { assert request.request.method == "GET" }
+    }
+}
+
+test "a full reclassification suppresses every booking attached to a trashed message" {
+    let s = invitation_state()
+    for i in 0..40 {
+        s.store.invitations.push(MailEvent { uid: "booking-$i", source: if i == 30 { "gone" } else { "ab12" },
+            start: s.day * DAY, end: s.day * DAY + 30 })
+    }
+    s.store.mail[0].flags.trash = true
+    rebuild_mail(mut s)
+    assert s.shown.len() == 1 && s.shown[0].uid == "booking-30"
+    s.store.mail[0].flags.trash = false
+    rebuild_mail(mut s)
+    assert s.shown.len() == 40
+}
+
+test "a long offline catch-up holds its original cursor across pages and never rebuilds the account" {
+    let s = App { sample: false, store: Store { account: "me@example.com", history: "120" } }
+    for i in 0..525 { s.sync.delta.push("mail$i") }
+    ingest_history(mut s, std.json.Cursor.new(r#"{"historyId":"160","nextPageToken":"continue +/="}"#))
+    assert s.sync.history_work == 15 && s.sync.background.len() == 15 && s.sync.pending.is_empty()
+    assert s.store.history == "120" && s.sync.delta.is_empty()
+    for _ in 0..15 {
+        let job = s.sync.background.remove(0)?
+        assert job.task == .Batch && job.ids.len() == 35 && s.store.history == "120"
+        history_finished(mut s)
+    }
+    let next = s.sync.background.remove(0)?
+    assert next.task == .History && next.request.url.contains("startHistoryId=120&pageToken=continue%20%2B%2F%3D")
+    ingest_history(mut s, std.json.Cursor.new(r#"{"history":[{"messagesAdded":[{"message":{"id":"last"}}]}],"historyId":"164"}"#))
+    assert s.store.history == "120" && s.sync.history_work == 1
+    let final = s.sync.background.remove(0)?
+    ingest_batch(mut s, final, multipart_message(server_message("last", "Welcome home")))
+    assert s.store.history == "164" && s.sync.history_work == 0 && s.sync.background.is_empty()
+}
+
+test "an intermediate history failure blocks continuation even if the remaining requests finish" {
+    let s = App { sample: false, store: Store { history: "11" } }
+    for i in 0..36 { s.sync.delta.push("mail$i") }
+    ingest_history(mut s, std.json.Cursor.new(r#"{"nextPageToken":"more","historyId":"17"}"#))
+    assert s.sync.history_work == 2
+    let failed = s.sync.background.remove(0)?
+    reject_job(mut s, failed, 503)
+    let ok = s.sync.background.remove(0)?
+    ingest_batch(mut s, ok, multipart_message(server_message("mail35", "Later")))
+    assert s.sync.history_work == 0 && s.store.history == "11" && s.sync.history_next.is_empty()
+    assert s.sync.background.is_empty() && s.sync.pending.is_empty()
+}
+
+test "new drafts from Gmail recover their stable ID and edit the existing draft across list pages" {
+    provide { Platform } {
+        let s = App { sample: false, store: Store { account: "me@example.com", history: "120" } }
+        s.library.book.complete = true
+        s.library.transient = true
+        set_folder(mut s, .Drafts)
+        let data = server_message("external", "Proofs").replace("INBOX", "DRAFT")
+        let job = Job { task: .Batch, request: pending_batch(), id: "history", ids: ["external"], background: true }
+        ingest_batch(mut s, job, multipart_message(data))
+        assert s.sync.background.len() == 1 && s.rows.len() == 1
+        let full = Job { task: .Message, id: "external", request: message_get("external", true), intent: .EditDraft }
+        ingest_message(mut s, full, std.json.Cursor.new(data))
+        assert s.sync.draft_intent == "external" && s.sync.background.len() == 1
+        let first = s.sync.background.remove(0)?
+        assert first.request.url.contains("/drafts?maxResults=500")
+        ingest_listing(mut s, first, std.json.Cursor.new(r#"{"nextPageToken":"a+/=","drafts":[{"id":"other","message":{"id":"m2"}}]}"#))
+        let more = s.sync.background.remove(0)?
+        assert more.request.url.ends_with("pageToken=a%2B%2F%3D") && s.page == .Mail
+        ingest_listing(mut s, more, std.json.Cursor.new(r#"{"drafts":[{"id":"draft123","message":{"id":"external"}}]}"#))
+        assert s.page == .Compose && s.draft.text == "Hello" && s.sync.draft_intent.is_empty()
+        assert s.draft.draft_id == "draft123" && expand_ref(s.library, 0).draft == "draft123"
+        let save = compose_request(s.draft, s.store.account, false) ?? return assert_failed()
+        assert save.method == "PUT" && save.url.ends_with("/drafts/draft123")
+    }
+}

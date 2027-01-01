@@ -1,0 +1,97 @@
+namespace boltmail
+
+// The range belongs to the sticky section header. Scrolling and keyboard
+// selection use the same inset and leave the last row fully accessible.
+priv fn inbox_bottom(s: App) -> i64 { s.h - 12 }
+priv fn list_inset(s: App) -> i64 { if mail_page_count(s.pager) > 1 { 43 } else { 0 } }
+
+priv fn inbox_extent(s: App) -> i64 {
+    if s.rows.is_empty() { return 0 }
+    let h = inbox_row_height(s)
+    let end = inbox_top(s) + row_position(s, s.rows.len() - 1, h) + h
+    std.num.max(0, end + 12 - inbox_bottom(s))
+}
+
+priv fn page_range(pager: MailPager, index: u64) -> str {
+    let first = index * MAIL_PAGE_SIZE + 1
+    let last = std.num.min(pager.local_rows, first + MAIL_PAGE_SIZE - 1)
+    if first >= last { return "$first" }
+    "$first–$last"
+}
+
+priv fn page_caption(s: App) -> str {
+    if !s.pager.tokens.is_empty() { return "Page ${s.pager.current.index + 1}" }
+    "${page_range(s.pager, s.pager.current.index)} of ${s.pager.local_rows}"
+}
+
+priv fn page_arrow(mut f: Frame, x: i64, y: i64, back: bool, enabled: bool, action: Action) needs { Window } {
+    let name = if back { "chevron-left" } else { "chevron-right" }
+    if !enabled { glyph(name, x, y, 14, blend(f.p.paper, f.p.ink, 22)); return }
+    hit(mut f, rect(x - 15, y - 16, 30, 32), action)
+    let heat = warmth(f, action)
+    if heat > 0 { tint(rect(x - 13, y - 13, 26, 26), 7, f.p.accent, tween(0, 24, heat)) }
+    if f.hover == action { hint(mut f, if back { "Previous page" } else { "Next page" }, x, y) }
+    glyph(name, x, y, tween(14, 12, pressure(f, action)), hover_color(f.p.action_ink, f.p.ink, heat))
+}
+
+priv fn draw_mail_pager(s: App, mut f: Frame, cy: i64) -> i64 needs { Window } {
+    let count = mail_page_count(s.pager)
+    if count < 2 { return f.w - 33 }
+    let end = f.w - 36
+    let at = s.pager.current.index
+    let caption = page_caption(s)
+    // Keep filters and chevrons stationary as a range gains digits.
+    let digits = "${s.pager.local_rows}".len().to_i64()
+    let width = if s.pager.tokens.is_empty() { std.num.max(86, 27 + 22 * digits) }
+        else { std.num.max(70, 38 + 8 * "$count".len().to_i64()) }
+    let r = rect(end - 54 - width - 18, cy - 13, width + 18, 26)
+    page_arrow(mut f, end - 30, cy, true, at > 0 && !s.pager.load.busy, .PreviousMailPage)
+    page_arrow(mut f, end, cy, false, at + 1 < count && !s.pager.load.busy, .NextMailPage)
+    let heat = if s.popup == .Pages { 1000i64 } else { warmth(f, .Pages) }
+    if heat > 0 { tint(r, 7, f.p.accent, tween(0, 20, heat)) }
+    center(caption, r.x, cy, r.w, 12, 490, hover_color(f.p.secondary, f.p.action_ink, heat))
+    hit(mut f, r, .Pages)
+    if f.hover == .Pages { hint(mut f, "Go to page", r.x + r.w / 2, cy) }
+    tint(rect(r.x - 12, cy - 7, 1, 14), 0, f.p.ink, 29)
+    r.x - 30
+}
+
+priv fn page_shortcut(s: App, mut f: Frame, r: Rect, index: u64, title: str) needs { Window } {
+    let action = Action.MailPage(index)
+    let here = index == s.pager.current.index
+    let heat = warmth(f, action)
+    if heat > 0 || here { tint(r, 7, f.p.accent, if here { 28 } else { tween(0, 18, heat) }) }
+    let cy = r.y + r.h / 2
+    label(title, r.x + 10, cy, 97, 13, 490, if here { f.p.action_ink } else { f.p.ink })
+    if here { glyph("check", r.x + 87, cy, 13, f.p.action_ink) }
+    let range = if s.pager.tokens.is_empty() { page_range(s.pager, index) } else { "${index + 1}" }
+    right(range, r.x + 103, cy, r.w - 113, 12, 440, f.p.secondary)
+    hit(mut f, r, action)
+}
+
+priv fn draw_page_jump(s: App, mut f: Frame) needs { Window } {
+    let count = mail_page_count(s.pager)
+    let frame = rect(f.w - 265, inbox_top(s) + 45 + f.motion.rise, 235, 126)
+    overlay(mut f, frame)
+    let native = floating(mut f, frame, 13, !s.prefs.opaque)
+    let x = frame.x + 16
+    let cy = frame.y + 26
+    label("Page", x, cy, 42, 13, 520, f.p.ink)
+    let field = rect(x + 43, cy - 14, 61, 28)
+    let target = jump_target(s.pager)
+    tint(rect(field.x - 1, field.y - 1, field.w + 2, field.h + 2), 8, if target.is_none() { f.p.red } else { f.p.ink }, 48)
+    fill(field, 7, f.p.paper)
+    entry(mut f, s.pager.jump, 0, rect(field.x + 8, field.y, field.w - 14, field.h), "", 13, 510, true)
+    label("of $count", x + 113, cy, 66, 13, 440, f.p.secondary)
+    if target.is_some() {
+        let action = Action.GoPage
+        let hitbox = rect(frame.x + frame.w - 41, cy - 13, 27, 26)
+        button_face(mut f, hitbox, action)
+        glyph("arrow-right", hitbox.x + 13, cy, 14, f.p.on_button)
+    } else { glyph("arrow-right", frame.x + frame.w - 28, cy, 14, f.p.muted) }
+    tint(rect(frame.x + 10, frame.y + 51, frame.w - 20, 1), 0, f.p.ink, 24)
+    page_shortcut(s, mut f, rect(frame.x + 6, frame.y + 57, frame.w - 12, 31), 0, "First page")
+    page_shortcut(s, mut f, rect(frame.x + 6, frame.y + 88, frame.w - 12, 31), count - 1,
+        if s.pager.tokens.is_empty() { "Last page" } else { "Latest page" })
+    finish_glass(native)
+}

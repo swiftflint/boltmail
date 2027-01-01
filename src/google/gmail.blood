@@ -1,0 +1,315 @@
+namespace boltmail
+
+priv const BATCH: str = "https://gmail.googleapis.com/batch"
+priv const HEADER_BATCH: u64 = 50
+priv const RECENT_BODIES: u64 = 5
+priv const HEADERS: str = "&metadataHeaders=From&metadataHeaders=To&metadataHeaders=Cc&metadataHeaders=Bcc&metadataHeaders=Subject&metadataHeaders=Reply-To&metadataHeaders=Auto-Submitted&metadataHeaders=Message-ID&metadataHeaders=References&metadataHeaders=In-Reply-To&metadataHeaders=List-ID&metadataHeaders=List-Unsubscribe&metadataHeaders=List-Unsubscribe-Post&metadataHeaders=Precedence&metadataHeaders=Authentication-Results&metadataHeaders=DKIM-Signature&metadataHeaders=Content-Type&metadataHeaders=Content-Class&metadataHeaders=X-Microsoft-CDO-MessageClass"
+
+priv fn message_list(folder: Folder, query: str, page: str) -> Request {
+    list_request(folder, query, page, false)
+}
+
+priv fn list_request(folder: Folder, query: str, page: str, unread: bool) -> Request {
+    let path = if folder == .Drafts { "drafts" } else { "messages" }
+    let q = if folder == .Search { query.clone() } else { gmail_query(folder) }
+    if unread { q.push(if q.is_empty() { "is:unread" } else { " is:unread" }) }
+    let url = "$GMAIL/$path?maxResults=$MAIL_PAGE_SIZE"
+    if folder == .Labelled { url.push("&labelIds=${encode(query)}") }
+    if folder != .Drafts && !q.is_empty() { url.push("&q=${encode(q)}") }
+    if folder == .Spam || folder == .Trash || folder == .Search { url.push("&includeSpamTrash=true") }
+    if !page.is_empty() { url.push("&pageToken=${encode(page)}") }
+    Request { url }
+}
+
+priv fn message_get(id: str, full: bool) -> Request {
+    let format = if full { "full" } else { "metadata$HEADERS" }
+    Request { url: "$GMAIL/messages/${encode(id)}?format=$format" }
+}
+
+priv fn metadata_batch(ids: Vec<str>) -> Request { mail_batch(ids, false) }
+
+priv fn mail_batch(ids: Vec<str>, full: bool) -> Request {
+    gmail_batch(ids, full, false)
+}
+
+priv fn gmail_batch(ids: Vec<str>, full: bool, threads: bool) -> Request {
+    gmail_batch_prefix(ids, if full { ids.len() } else { 0 }, threads)
+}
+
+// Keep the first few messages immediately readable while the rest of a
+// large inbox only pays for headers. The response order matches the IDs.
+priv fn gmail_batch_prefix(ids: Vec<str>, bodies: u64, threads: bool) -> Request {
+    let path = if threads { "threads" } else { "messages" }
+    let metadata = "metadata$HEADERS&prettyPrint=false"
+    let data = ""
+    for i in 0..ids.len() {
+        let id = ids[i]
+        if !valid_id(id) { continue }
+        let format = if i < bodies { "full" } else { metadata }
+        data.push("--boltmail_batch\r\nContent-Type: application/http\r\nContent-ID: <$id>\r\n\r\n")
+        data.push("GET /gmail/v1/users/me/$path/$id?format=$format HTTP/1.1\r\n\r\n")
+    }
+    data.push("--boltmail_batch--\r\n")
+    Request { url: BATCH.clone(), method: "POST", body: data }
+}
+
+// Pending work only owns message IDs. The repeated metadata header list
+// can be hundreds of KiB across a catch-up sync and is cheap to regenerate.
+priv fn pending_batch() -> Request { Request { url: BATCH.clone(), method: "POST" } }
+
+priv fn mutation(id: str, op: Change) -> Request {
+    let path = "$GMAIL/messages/${encode(id)}"
+    if op == .Trash { return Request { url: "$path/trash", method: "POST" } }
+    if op == .Restore { return Request { url: "$path/untrash", method: "POST" } }
+    let (add, remove) = match op {
+        .Read => ("", "\"UNREAD\""), .Unread => ("\"UNREAD\"", ""),
+        .Star => ("\"STARRED\"", ""), .Unstar => ("", "\"STARRED\""),
+        .Flag => ("\"IMPORTANT\"", ""), .Unflag => ("", "\"IMPORTANT\""),
+        .Inbox => ("\"INBOX\"", "\"SPAM\""),
+        .Spam => ("\"SPAM\"", "\"INBOX\""),
+        .Archive => ("", "\"INBOX\",\"SPAM\""),
+        _ => ("", "")
+    }
+    Request { url: "$path/modify", method: "POST", body: "{\"addLabelIds\":[$add],\"removeLabelIds\":[$remove]}" }
+}
+
+priv fn label_request(id: str, label: str, remove_inbox: bool) -> Request {
+    let remove = if remove_inbox { "\"INBOX\"" } else { "" }
+    Request { url: "$GMAIL/messages/${encode(id)}/modify", method: "POST",
+        body: "{\"addLabelIds\":[${quote(label)}],\"removeLabelIds\":[$remove]}" }
+}
+
+priv fn gmail_flags(labels: Vec<str>) -> Flags {
+    Flags { inbox: labels.contains("INBOX"), spam: labels.contains("SPAM"), draft: labels.contains("DRAFT"),
+        important: labels.contains("IMPORTANT"), unread: labels.contains("UNREAD"),
+        starred: labels.contains("STARRED"), trash: labels.contains("TRASH"),
+        scheduled: labels.contains("SCHEDULED"), sent: labels.contains("SENT") }
+}
+
+priv fn signing_tag(signature: str, tag: str) -> str {
+    for pair in signature.split(";") {
+        let part = pair.trim()
+        if part.starts_with("$tag=") { return part[tag.len() + 1..part.len()].clone().trim() }
+    }
+    ""
+}
+
+// Use the top Gmail authentication result and the exact signed header list.
+// If verification is ambiguous the only action offered is manual review.
+priv fn signed_list(auth: str, signature: str, domain: str) -> bool {
+    if !auth.starts_with("mx.google.com;") || !auth.contains("dkim=pass") { return false }
+    let signer = signing_tag(signature, "d")
+    let selector = signing_tag(signature, "s")
+    let sig = signing_tag(signature, "b").replace(" ", "")
+    if signer != domain || selector.is_empty() || sig.len() < 8 { return false }
+    let names = signing_tag(signature, "h").replace(" ", "").split(":")
+    if !names.contains("list-unsubscribe") || !names.contains("list-unsubscribe-post") || !names.contains("from") { return false }
+    for result in auth.split(";") {
+        let part = result.trim()
+        if !part.starts_with("dkim=pass ") { continue }
+        let fields = part.split_whitespace()
+        if !fields.contains("header.s=$selector") { continue }
+        if !fields.contains("header.i=@$signer") && !fields.contains("header.d=$signer") { continue }
+        for f in fields {
+            if f.starts_with("header.b=") && f.len() >= 17 && sig.starts_with(f[9..f.len()]) { return true }
+        }
+    }
+    false
+}
+
+priv fn list_link(header: str) -> str {
+    for part in header.split(",") {
+        let url = part.trim().trim_matches("<").trim_matches(">")
+        if https_host(url).is_some() { return url }
+    }
+    ""
+}
+
+// Gmail JSON and IMAP header literals must produce the same sender,
+// invitation hints and one-click unsubscribe checks.
+priv struct HeaderFacts {
+    auth: str = "", signatures: Vec<str> = [], post: str = "",
+    list_count: u64 = 0, post_count: u64 = 0, from_count: u64 = 0
+}
+
+priv fn read_header(mut m: Mail, mut facts: HeaderFacts, name: str, value: str) {
+    match name {
+        "from" => {
+            facts.from_count += 1
+            let (sender, address) = parse_sender(value)
+            m.sender = sender
+            m.address = address
+        },
+        "to" => m.recipient = clean_line(value),
+        "cc" => m.cc = clean_line(value),
+        "bcc" => m.bcc = clean_line(value),
+        "reply-to" => m.reply_to = parse_sender(value).1,
+        "auto-submitted" => m.automated = m.automated || !value.trim().eq_ignore_ascii_case("no"),
+        "content-type" => {
+            let mime = value.ascii_lower_str()
+            m.report = mime.starts_with("multipart/report")
+            if mime.starts_with("text/calendar") || mime.contains("invite.ics") ||
+                mime.contains("type=\"text/calendar\"") || mime.contains("type=text/calendar") { m.calendar_hint = true }
+        },
+        "content-class" | "x-microsoft-cdo-messageclass" => {
+            let kind = value.ascii_lower_str()
+            if kind.contains("calendarmessage") || kind.contains("meeting.request") || kind.contains("meeting.canceled") { m.calendar_hint = true }
+        },
+        "subject" => m.subject = bounded(decoded_header(value), 1024),
+        "message-id" => m.message_id = clean_line(value),
+        "references" => m.references = clean_line(value),
+        "in-reply-to" => m.in_reply_to = clean_line(value),
+        "list-id" => m.list_id = bounded(clean_line(value), 320),
+        "list-unsubscribe" => {
+            facts.list_count += 1
+            m.unsubscribe = list_link(value)
+        },
+        "list-unsubscribe-post" => { facts.post_count += 1; facts.post = value.trim().ascii_lower_str() },
+        "precedence" => m.bulk = value.ascii_lower_str() == "bulk" || value.ascii_lower_str() == "list",
+        "authentication-results" if facts.auth.is_empty() => facts.auth = clean_line(value),
+        "dkim-signature" if facts.signatures.len() < 5 => facts.signatures.push(clean_line(value)),
+        _ => {}
+    }
+}
+
+priv fn finish_headers(mut m: Mail, facts: HeaderFacts) {
+    let auth_lower = facts.auth.ascii_lower_str()
+    if auth_lower.starts_with("mx.google.com;") {
+        m.auth_failed = auth_lower.contains("dmarc=fail") || (auth_lower.contains("dkim=fail") && auth_lower.contains("spf=fail"))
+        m.verified = facts.from_count == 1 && auth_lower.contains("dmarc=pass") && !m.auth_failed
+    }
+    m.bulk = m.bulk || !m.list_id.is_empty() || !m.unsubscribe.is_empty()
+    if !m.verified || facts.from_count != 1 || facts.post_count != 1 || facts.list_count != 1 || facts.post != "list-unsubscribe=one-click" { return }
+    let domain = m.address.rsplit_once("@") ?? return
+    for signature in facts.signatures {
+        if signed_list(facts.auth, signature, domain.after.ascii_lower_str()) { m.one_click = !m.unsubscribe.is_empty(); break }
+    }
+}
+
+priv fn parse_headers(c: std.json.Cursor, mut m: Mail) {
+    let headers = sub(c, "headers")
+    let facts = HeaderFacts {}
+    while (headers.next_elem() ?? .None) is .Some(header) {
+        read_header(mut m, mut facts, field(header, "name").ascii_lower_str(), bounded(field(header, "value"), 8192))
+    }
+    finish_headers(mut m, facts)
+}
+
+priv struct Received { mail: Mail, schema: Vec<str> = [], alternative: str = "" }
+
+priv fn parse_gmail(c: std.json.Cursor, offset: i64, full: bool) -> Option<Received> {
+    let id = field(c, "id")
+    if !valid_id(id) { return .None }
+    let labels = sub(c, "labelIds").decode<Vec<str>>() ?? []
+    let ms = std.num.parse_i64(field(c, "internalDate")) ?? 0
+    let payload = sub(c, "payload")
+    let mail = Mail { id, thread: field(c, "threadId"), sender: "", address: "", subject: "",
+        when: ms / 60000 + offset, millis: (std.num.max(0, ms) % 60000).to_u16(), flags: gmail_flags(labels), labels,
+        snippet: bounded(clean_line(html.decode_entities(field(c, "snippet"))), 768) }
+    parse_headers(payload, mut mail)
+    mail.report = mail.report || field(payload, "mimeType").eq_ignore_ascii_case("multipart/report")
+    if mail.sender.is_empty() { mail.sender = "Unknown sender" }
+    if mail.subject.is_empty() { mail.subject = "(No subject)" }
+    let parts = Content { draft: mail.flags.draft }
+    let alternative = ""
+    if full {
+        read_payload(payload, mut parts, 0)
+        mail.loaded = true
+        // Use the formatted alternative when available. Derive link and image
+        // offsets only from the alternative actually shown in the reader.
+        let rich = !parts.rich.is_empty() || parts.plain.is_empty()
+        bind_pictures(mut parts, if rich { parts.rich.len() } else { parts.plain.len() })
+        if rich {
+            if !parts.plain.is_empty() { alternative = bounded(parts.plain, 24576) }
+            mail.body = move parts.rich
+            mail.spans = move parts.spans
+            mail.paper = move parts.paper
+        } else {
+            mail.body = move parts.plain
+            // Some newsletters put nothing but linked art in HTML. Keep
+            // the poster links and insert plain text as a readable fallback.
+            if parts.pictures.is_empty() { parts.links.clear() }
+            if mail.flags.draft { plain_links(mail.body, mut parts.links, mut mail.spans) }
+            else { plain_markup(mut mail.body, mut parts.links, mut mail.spans) }
+            for picture in mut parts.pictures {
+                if picture.source.is_empty() { picture.at = mail.body.len() } else { picture.at = 0 }
+            }
+        }
+        mail.pictures = move parts.pictures
+        mail.blocked = parts.blocked
+        mail.misleading_link = parts.misleading_link
+        mail.links = move parts.links
+        mail.attachments = move parts.attachments
+        identify_pictures(mut mail)
+        mail.invite = move parts.invite
+    }
+    .Some(Received { mail, schema: move parts.schema, alternative })
+}
+
+// An HTTP 200 on the outer request can still contain a rate limit or a
+// deleted message. Keep offsets into the original response until parsing ends.
+@derive(Copy)
+priv struct BatchPart { status: i32 = 0, start: u64 = 0, end: u64 = 0, retry_after: i64 = 0 }
+
+priv fn batch_delay(headers: str) -> i64 {
+    for line in headers.split("\r\n") {
+        let pair = line.split_once(":") ?? continue
+        if pair.before.eq_ignore_ascii_case("Retry-After") {
+            return std.num.parse_i64(pair.after.trim()) ?? 0
+        }
+    }
+    0
+}
+
+priv fn batch_parts(body: str, count: u64) -> Vec<BatchPart> {
+    let result: Vec<BatchPart> = []
+    // MIME permits a preamble before the first delimiter. A blank line
+    // here used to make every batch look like a failed single message.
+    let opening = if body.starts_with("--") { 0u64 } else { (body.find("\r\n--") ?? return result) + 2 }
+    if opening > 4096 { return result }
+    let split = body.find_from("\r\n", opening) ?? return result
+    if split < opening + 3 || split > opening + 150 { return result }
+    let boundary = "\r\n${body[opening..split]}"
+    let at = split + 2
+    for _ in 0..count {
+        let end = body.find_from(boundary, at) ?? break
+        let part = body[at..end]
+        let origin = at
+        at = end + boundary.len()
+        if at + 2 <= body.len() && body.byte(at) == 13 && body.byte(at + 1) == 10 { at += 2 }
+        result.push(BatchPart {})
+        let first = part.find("\r\n\r\n") ?? continue
+        let response = part[first + 4..part.len()]
+        let prefix: u64 = if response.starts_with("HTTP/1.1 ") { 9 } else if response.starts_with("HTTP/2 ") { 7 } else { continue }
+        if response.len() < prefix + 4 || !response.is_char_boundary(prefix + 3) { continue }
+        if response.byte(prefix + 3) != 32 && response.byte(prefix + 3) != 13 { continue }
+        let status = std.num.parse_i64(response[prefix..prefix + 3]) ?? continue
+        let second = response.find("\r\n\r\n") ?? continue
+        let retry_after = if status == 403 || status == 429 || status >= 500 { batch_delay(response[0..second]) } else { 0i64 }
+        result[result.len() - 1] = BatchPart { status: status.to_i32(), start: origin + first + second + 8, end, retry_after }
+    }
+    move result
+}
+
+priv fn parse_batch(mut s: App, body: str, ids: Vec<str>, full: bool) -> Vec<Mail> {
+    let result: Vec<Mail> = []
+    let parts = batch_parts(body, ids.len())
+    for i in 0..parts.len() {
+        let part = parts[i]
+        if part.status != 200 {
+            if gmail_status(part.status, body[part.start..part.end]) == 429 {
+                delay_import(mut s, std.num.max(15, part.retry_after))
+            }
+            continue
+        }
+        let root = std.json.Cursor.new(body[part.start..part.end])
+        let parsed = parse_gmail(root, s.offset, false) ?? continue
+        if parsed.mail.id != ids[i] { continue }
+        // Reports must reach Sent even if body caching is off, the body
+        // was already stored, or the account is running in memory only.
+        if full && parsed.mail.report { observe_report(mut s, parsed.mail, sub(root, "payload")) }
+        if full { probe_delivery(mut s, parsed.mail, sub(root, "payload")) }
+        result.push(move parsed.mail)
+    }
+    move result
+}

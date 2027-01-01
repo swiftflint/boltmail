@@ -1,0 +1,166 @@
+namespace boltmail
+
+// One title for the entire exchange. The count doubles as a disclosure,
+// with paired chevrons that turn inwards when all messages are open.
+priv fn thread_count_control(s: App, mut f: Frame, end: i64, y: i64, w: i64) -> i64 needs { Window } {
+    let count = s.conversation.parts.len()
+    let open = s.conversation.expanded
+    let heat = warmth(f, .Conversation)
+    let short = w < 436
+    let title = if short { "$count" } else { "$count messages" }
+    let width = Window.measure(title, 12, 490) + 40
+    let r = rect(end - width + 6, y, width, 28)
+    let cy = y + 14
+    let p = f.p
+    hit(mut f, r, .Conversation)
+    if heat > 0 { tint(r, 8, p.ink, tween(0, 14, heat)) }
+    let color = hover_color(p.muted, p.ink, heat)
+    label(title, r.x + 8, cy, width - 37, 12, 490, color)
+    let t = f.motion.replies.value.x
+    let offset = tween(4, 6, t) + tween(0, 1, heat)
+    let (a, b) = std.f64.sin_cos(t.to_f64() * std.f64.TAU / 2000.0)
+    Window.icon("chevron-down", end - 15, cy - offset - 6, 12, color, -b, -a)
+    Window.icon("chevron-down", end - 15, cy + offset - 6, 12, color, b, a)
+    if f.hover == .Conversation {
+        let verb = if open { "Collapse all" } else { "Expand all" }
+        hint(mut f, "$verb  ${shortcut_hint(s, "thread")}", end - width / 2, cy)
+    }
+    let index = index_width(count, w)
+    if index > 0 { marks(s, mut f, r.x - index, y) }
+    width + 12 + index
+}
+
+priv fn conversation_title(s: App, mut f: Frame, x: i64, y: i64, w: i64, m: Mail) -> i64 needs { Window } {
+    let thread = thread_mode(s)
+    let extra = if thread { thread_count_control(s, mut f, x + w, y, w) } else { 0i64 }
+    let subject = if m.subject.is_empty() { "(No subject)" } else if thread { conversation_subject(m.subject) } else { m.subject.clone() }
+    let at_byte = 0u64
+    let below = y
+    let size = if w < 428 { 19i64 } else { 23i64 }
+    for i in 0..3 {
+        let space = if i == 0 { w - extra } else { w }
+        let stop = fit_offset(subject, TextLine { start: at_byte, end: subject.len() }, space - 3, size, 620)
+        if stop < subject.len() && i < 2 {
+            let word = stop
+            while word > at_byte && subject.byte(word - 1) != 32 { word -= 1 }
+            if word > at_byte { stop = word }
+        }
+        if stop <= at_byte || i == 2 { stop = subject.len() }
+        Window.text(subject[at_byte..stop], x, below + 14, space, size, 620, f.p.ink, 0)
+        at_byte = stop
+        if at_byte == subject.len() { break }
+        below += 29
+    }
+    below + 40
+}
+
+// Use the reader's outer margin for the clock. In a split window the
+// clock migrates to the right, leaving the full column available to read.
+priv fn clock_margin(f: Frame, w: i64) -> i64 {
+    if f.w - f.side - w >= 178 { 66 } else { 0 }
+}
+
+priv fn thread_clock(s: App, f: Frame, i: u64, x: i64, y: i64, w: i64, open: bool, heat: i64) -> i64 needs { Window } {
+    let item = s.conversation.parts[i]
+    let day = day_of(item.when)
+    let change = i == 0 || day_of(s.conversation.parts[i - 1].when) != day || s.conversation.flow.rows[i - 1].h == 0
+    let time = clock_text(item.when)
+    let normal = if i == s.conversation.current && open { f.p.secondary } else { f.p.muted }
+    let tone = hover_color(normal, blend(letter_tone(f, item), f.p.ink, 36), heat)
+    if clock_margin(f, w) == 0 {
+        let stamp = if day == day_of(s.now) { time.clone() }
+            else if open || w >= 460 { "${date_short(day)}  $time" } else { date_short(day) }
+        let len = Window.measure(stamp, 12, 450) + 2
+        let reserved = if open { 34i64 } else { 0i64 }
+        right(stamp, x + w - len - reserved, y, len, 12, 450, tone)
+        return len + reserved + 12
+    }
+    let dated = change && (day != day_of(s.now) || i > 0)
+    if dated {
+        let date = if day == day_of(s.now) { "Today" } else { date_short(day) }
+        right(date, x - 65, y - 7, 54, 11, 530, f.p.secondary)
+    }
+    right(time, x - 65, if dated { y + 8 } else { y }, 54, 11, numerals(), tone)
+    if open { 32 } else { 0 }
+}
+
+// A message owns both pieces of the hairline adjacent to its portrait.
+// Folding, rendering a clipped viewport and revealing history all share
+// these coordinates, including when a single row is taller than the window.
+priv fn sender_line(s: App, f: Frame, i: u64, x: i64, y: i64, view: Rect) needs { Window } {
+    let row = s.conversation.flow.rows[i]
+    let cy = if row.open { 27i64 } else { PART_ROW / 2 }
+    let gap = if row.open { 24i64 } else { 10i64 }
+    let ink = blend(f.p.paper, f.p.ink, if f.dark { 15 } else { 13 })
+    if i > 0 { box(x + 17, y, 1, cy - gap, 0, ink) }
+    if i + 1 == s.conversation.parts.len() { return }
+    let start = std.num.max(y + cy + gap, view.y)
+    let end = std.num.min(y + row.h, view.y + view.h)
+    box(x + 17, start, 1, end - start, 0, ink)
+}
+
+priv fn older_messages(mut f: Frame, i: u64, count: u64, x: i64, top: i64, w: i64) needs { Window } {
+    let cy = top + PART_FOLD / 2
+    let heat = warmth(f, .RevealParts(i))
+    if f.hover is .PeekPart(j) && j >= i && j - i < count { heat = f.motion.hover_in }
+    let p = f.p
+    let ink = hover_color(p.secondary, p.ink, heat)
+    let gap = tween(5, 7, heat)
+    hit(mut f, rect(x, top, w, PART_FOLD), .RevealParts(i))
+    for k in -1i64..2i64 { circle(x + 17, cy + k * gap, 3, ink) }
+    let title = "$count earlier messages"
+    let len = Window.measure(title, 13, 480) + 2
+    label(title, x + 48, cy, w - 68, 13, 480, ink)
+    glyph("chevron-down", x + 57 + len, cy + tween(0, 1, heat), 11, ink)
+}
+
+priv fn letter_tone(f: Frame, item: PartHeader) -> u32 {
+    if item.sent {
+        return if f.p.accent == palette(f.dark).accent { if f.dark { 0x94bafa } else { 0x5683c5 } } else { f.p.accent }
+    }
+    let tones: [u32; 6] = [0x6ab79d, 0x9c8ae7, 0xcf7794, 0xe7a962, 0x76b8bb, 0xb9a069]
+    let key = item.tone_key % 6
+    if f.dark { tones[key] } else { blend(tones[key], f.p.ink, 9) }
+}
+
+priv fn sender_outline(f: Frame, x: i64, cy: i64, size: i64, tone: u32) needs { Window } {
+    circle(x, cy, size, blend(f.p.paper, tone, 80))
+    circle(x, cy, size - 2, f.p.paper)
+}
+
+priv fn compact_header(s: App, mut f: Frame, i: u64, x: i64, y: i64, w: i64) needs { Window } {
+    let p = f.p
+    let item = s.conversation.parts[i]
+    let action = Action.FoldPart(i)
+    let margin = clock_margin(f, w)
+    let heat = letter_heat(f, i)
+    let direct = warmth(f, action)
+    let cy = y + PART_ROW / 2
+    let inset = x + 48
+    hit(mut f, rect(x - margin, y, w + margin + 6, PART_ROW), action)
+    if heat > 0 { tint(rect(inset - 10, y + 2, w - 32, PART_ROW - 4), 9, p.ink, tween(0, 12, heat)) }
+    let base = letter_tone(f, item)
+    let size = tween(8, 24, heat)
+    if heat > 0 { circle(x + 17, cy, size + 8, p.paper) }
+    if i == s.conversation.current { sender_outline(f, x + 17, cy, size + 8, base) }
+    if size < 19 {
+        if i != s.conversation.current { circle(x + 17, cy, size + 6, blend(p.paper, base, 13)) }
+        circle(x + 17, cy, size, base)
+    } else { letter_initials(s, f, item, x + 17, cy, size) }
+    if item.unread {
+        circle(x + 25, cy + 7, 10, p.paper)
+        circle(x + 25, cy + 7, 6, p.blue)
+    }
+    let reserve = thread_clock(s, f, i, x, cy, w, false, heat)
+    let space = w - reserve - 48
+    let name = std.num.min(space / 2, Window.measure(item.sender, 14, 550) + 3)
+    let tone = if item.unread { p.ink } else { hover_color(blend(p.ink, p.paper, 18), p.ink, heat) }
+    label(item.sender, inset, cy, name, 14, 550, tone)
+    let pending = s.conversation.pending == item.id
+    let preview = if pending { "Opening…" } else if item.preview.is_empty() { item.file.clone() } else { item.preview.clone() }
+    let ink = if item.unread || pending { p.secondary } else { hover_color(p.muted, p.secondary, heat) }
+    let clip_w = if !pending && !item.file.is_empty() && space - name > 57 { 18i64 } else { 0i64 }
+    if clip_w > 0 { glyph("paperclip", inset + name + 14, cy, 13, ink) }
+    label(preview, inset + name + 8 + clip_w, cy, space - name - 10 - clip_w - tween(0, 18, direct), 14, 410, ink)
+    if direct > 0 { glyph("chevron-down", x + w - reserve - 9, cy, 12, hover_color(p.paper, p.secondary, direct)) }
+}

@@ -1,0 +1,63 @@
+namespace boltmail
+
+priv fn inbox_top(s: App) -> i64 {
+    let y: i64 = if s.searching { 108 } else { 53 }
+    if split_bar(s) { y += SPLIT_HEIGHT }
+    y + (if s.picks.ids.is_empty() { 0 } else { 45 })
+}
+
+priv fn selection_strip(s: App, mut f: Frame, top: i64) needs { Window } {
+    let p = f.p
+    let width = std.num.min(467, f.w - f.side - 32)
+    let area = rect(f.side + (f.w - f.side - 8 - width) / 2, top - 42, width, 38)
+    let cy = area.y + 19
+    let x = area.x
+    let end = x + width
+    let count = s.picks.ids.len()
+    let native = !s.sheet.open && s.popup == .None && s.toast_end <= s.seconds && Window.glass(x, area.y, width, 38, 19) == 1
+    if !native {
+        box(x - 1, area.y - 1, width + 2, 40, 13, blend(p.paper, p.ink, 12))
+        fill(area, 12, p.raised)
+    }
+    tool(mut f, x + 20, cy, "x", "Clear selection", .ChooseMail(.None), p.secondary)
+    let trigger = rect(x + 39, cy - 15, width - 273, 30)
+    if f.hover == .SelectSet { tint(trigger, 8, p.ink, 18) }
+    label("$count selected", trigger.x + 7, cy, trigger.w - 29, 13, 540, p.ink)
+    glyph("chevron-down", trigger.x + trigger.w - 12, cy, 12, p.secondary)
+    hit(mut f, trigger, .SelectSet)
+    tint(rect(end - 222, cy - 9, 1, 18), 0, p.ink, 28)
+    let read = selection_read(s)
+    let star = selection_star(s)
+    tool(mut f, end - 201, cy, if read == .Read { "envelope-open" } else { "envelope" },
+        if read == .Read { "Mark as read" } else { "Mark as unread" }, .Bulk(read), p.secondary)
+    tool(mut f, end - 165, cy, "tag", "Add or remove labels", .SelectTags, p.secondary)
+    tool(mut f, end - 129, cy, "star", if star == .Star { "Add star" } else { "Remove star" }, .Bulk(star), if star == .Star { p.secondary } else { p.yellow })
+    tool(mut f, end - 93, cy, if s.picks.inbox { "archive" } else { "tray" },
+        if s.picks.inbox { "Archive" } else { "Move to Inbox" }, .Bulk(if s.picks.inbox { .Archive } else { .Inbox }), p.secondary)
+    if !s.picks.trash {
+        tool(mut f, end - 57, cy, "shield-alert", "Mark as spam", .Bulk(.Spam), p.secondary)
+        tool(mut f, end - 21, cy, "trash", "Move to trash", .Bulk(.Trash), p.red)
+    } else {
+        tool(mut f, end - 21, cy, "undo", "Restore to Inbox", .Bulk(.Restore), p.secondary)
+    }
+    finish_glass(native)
+}
+
+priv fn select_avatar(s: App, mut f: Frame, id: u64, cx: i64, cy: i64, size: i64) needs { Window } {
+    let m = s.store.mail[id]
+    let p = f.p
+    let checked = s.picks.ids.contains(m.id)
+    if pickable(m) {
+        let r = rect(cx - size / 2 - 3, cy - size / 2 - 3, size + 6, size + 6)
+        hit(mut f, r, .PickMail(id))
+        let over = f.hover == .PickMail(id)
+        if !s.picks.ids.is_empty() || over {
+            let color = if checked || over { p.accent } else { p.icon }
+            let check_size = if over { tween(17, 20, f.motion.hover_in) } else { 20i64 }
+            glyph(if checked { "checkbox-checked" } else { "checkbox" }, cx, cy, check_size, color)
+            if over { hint(mut f, if checked { "Deselect" } else { "Select" }, cx, cy) }
+            return
+        }
+    }
+    mail_avatar(s, mut f, m, cx, cy, size)
+}

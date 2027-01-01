@@ -1,0 +1,54 @@
+namespace boltmail
+
+// Keep the HTML alternative faithful to the plain message. CRLF becomes
+// one break, and quoted markup is always text. Drafts never use this path.
+priv fn append_alternative(mut out: str, plain: str, pixel: str) {
+    let escaped = plain.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\r\n", "<br>")
+    let body = "<!doctype html><html><body><div style=\"white-space:pre-wrap\">$escaped"
+    body.push("<img src=\"$pixel\" width=\"1\" height=\"1\" alt=\"\"></div></body></html>")
+    out.push("\r\n--boltmail_alt_01\r\nContent-Type: text/html; charset=UTF-8\r\nContent-Transfer-Encoding: base64\r\n\r\n")
+    wrap64(mut out, std.enc.base64_str(body, .Standard))
+    out.push("\r\n--boltmail_alt_01--\r\n")
+}
+
+priv fn signed_image_url(url: str) -> bool {
+    let host = https_host(url) ?? return false
+    let managed = url.starts_with("https://$host/o2/")
+    let prefix = if managed { "https://$host/o2/" } else { "https://$host/o/" }
+    if !url.starts_with(prefix) { return false }
+    let tail = url[prefix.len()..url.len()].clone()
+    let parts = tail.split(".")
+    let n: u64 = if managed { 4 } else { 3 }
+    parts.len() == n + 1 && parts[0].len() == 10 && (std.num.parse_i64(parts[0]) ?? 0) > 0 &&
+        opaque_token(parts[1]) && opaque_token(parts[2]) && (!managed || opaque_token(parts[3])) && parts[n] == "gif"
+}
+
+priv fn receipt_image(config: RelayAccess, time: i64, token: str) -> Option<str> needs { Platform } {
+    if !opaque_token(token) || !relay_valid(config) { return .None }
+    let mac = relay_mac(config, "open/$time/$token")?
+    if !config.sender.is_empty() {
+        return .Some("${config.origin}/o2/$time.${config.sender}.$token.$mac.gif")
+    }
+    .Some("${config.origin}/o/$time.$token.$mac.gif")
+}
+
+// Bind a scheduled message to the relay selected when it was queued.
+// Disconnecting or changing the relay suppresses the signal, never mail.
+// A single image applies to the whole message, even with Cc or Bcc.
+priv fn outgoing_request(mut s: App, index: u64) -> Option<Request> needs { Platform } {
+    if index >= s.queue.len() { return .None }
+    let item = s.queue[index]
+    let image = ""
+    if !item.signal.is_empty() && !item.relay.is_empty() && item.relay == s.receipts.tag &&
+        s.receipts.access.account == s.store.account && !s.sample && !s.demo_only {
+        image = receipt_image(s.receipts.access, item.when, item.signal) ?? ""
+    }
+    if !image.is_empty() {
+        if message_request(s.queue[index].draft, s.store.account, true, image) is .Some(request) {
+            return .Some(move request)
+        }
+    }
+    // A large HTML alternative must never stop the underlying message.
+    s.queue[index].signal = ""
+    compose_request(s.queue[index].draft, s.store.account, true)
+}

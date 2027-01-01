@@ -1,0 +1,45 @@
+namespace boltmail
+
+test "interaction sounds are off by default, mute governs all actions and persists across account changes" {
+    provide { Platform } {
+        let s = App { demo_only: true, foreground: true }
+        assert !s.interaction_sounds
+        assert action_cue(s, .Open(1), .Quiet, .Quiet) == 0
+        s.interaction_sounds = true
+        assert action_cue(s, .Open(1), .Quiet, .Quiet) == CUE_OPEN
+        assert action_cue(s, .QuickStar(0), .Selection(false), .Selection(true)) == CUE_STAR
+        assert action_cue(s, .QuickStar(0), .Selection(true), .Selection(true)) == 0
+        assert action_cue(s, .Attach, .Confirm(1), .Confirm(1)) == 0
+        assert action_cue(s, .Change(.Archive), .Quiet, .Quiet) == CUE_ARCHIVE
+        assert action_cue(s, .Change(.Trash), .Quiet, .Quiet) == CUE_DELETE
+        assert action_cue(s, .Send, .Confirm(0), .Confirm(1)) != CUE_SENT
+        assert action_cue(s, .PreviewArrival, .Quiet, .Quiet) == CUE_INBOX
+        assert CUE_EVENT != CUE_INBOX && CUE_SENT != CUE_INBOX
+        s.interaction_sounds = false
+        let fresh = fresh_session(mut s)
+        assert !fresh.interaction_sounds
+        assert action_cue(fresh, .New, .Quiet, .Quiet) == 0
+        assert action_cue(fresh, .Change(.Trash), .Quiet, .Quiet) == 0
+    }
+}
+
+test "typing cues are confined to ordinary message editing and skip credentials and key repeats" {
+    let s = App { page: .Compose, foreground: true, interaction_sounds: true }
+    s.form = Form { fields: ["example"], focus: 0 }
+    let input = Input { kind: TEXT, length: 1 }
+    assert edit_length(s) == .Some(7)
+    assert direct_key_cue(s, .Some(6), 0, input) == CUE_KEY
+    assert direct_key_cue(s, .Some(7), 0, input) == 0
+    input.delta = -1
+    assert direct_key_cue(s, .Some(6), 0, input) == 0
+    input.delta = 0
+    for p in [Popup.GoogleClient, .Provider, .Shortcut, .Connect] {
+        s.popup = p
+        assert edit_length(s).is_none() && direct_key_cue(s, .Some(6), 0, input) == 0
+    }
+    assert action_cue(s, .RevealKey, .Quiet, .Quiet) == 0
+    assert action_cue(s, .ClientReveal, .Quiet, .Quiet) == 0
+    s.popup = .None
+    s.interaction_sounds = false
+    assert edit_length(s).is_none()
+}

@@ -1,0 +1,259 @@
+namespace boltmail
+
+// Only one unfinished instruction exists at a time. It is not a transcript
+// summary and cannot be restored by a model, retry, or older chat bubble.
+@derive(Copy, Eq)
+priv enum Need { Preparing, Recipient, Pick, Wording, Details, Source, Retry }
+
+priv struct Clarification { prompt: str, answer: str }
+
+priv struct WriteSession {
+    account: str, mailbox: u64, engine: Engine, turn: u64, expires: i64,
+    action: str, original: str, step: Need = .Preparing,
+    query: str = "", person: Option<PersonMatch> = .None, options: Vec<PersonMatch> = [],
+    subject: str = "", text: str = "", brief: str = "", answers: Vec<Clarification> = [],
+    referenced: bool = false, reason: str = ""
+}
+
+priv fn current_session(s: App, task: WriteSession, engine: Engine) -> bool {
+    task.account == s.store.account && task.mailbox == s.accounts.serial && task.engine == engine &&
+        task.turn == s.chat.serial && task.expires > s.seconds && !s.accounts.adding.active &&
+        s.accounts.target.is_none() && !s.sync.validating && s.sync.login.is_none() &&
+        (s.sample || s.bound.eq_ignore_ascii_case(task.account))
+}
+
+priv fn write_question(c: Chat) -> str {
+    if c.task is .Some(task) && task.turn == c.serial { return task.original.clone() }
+    c.turns[c.turns.len() - 1].question.clone()
+}
+
+priv fn wait_for(mut c: Chat, step: Need, move text: str) {
+    if std.mem.replace(mut c.task, .None) is .Some(task) {
+        task.step = step
+        c.task = .Some(move task)
+    }
+    end_turn(mut c, move text, "")
+}
+
+priv fn copy_reference(s: App, mut task: WriteSession) {
+    if task.action != "send" || s.chat.turns.is_empty() || !needs_wording(task.original, task.action) { return }
+    let q = command_text(task.original)
+    if !q.starts_with("send it to ") && !q.starts_with("send that to ") && !q.starts_with("send this to ") &&
+        !q.starts_with("send the draft to ") && !q.starts_with("send that draft to ") &&
+        !q.starts_with("email that to ") && !q.starts_with("email it to ") { return }
+    let prior = s.chat.turns[s.chat.turns.len() - 1]
+    if prior.engine != task.engine || !prior.error.is_empty() { return }
+    if prior.request == "draft" && prior.review is .Some(card) && card.mail is .Some(d) &&
+        card.account == task.account && card.mailbox == task.mailbox && card.item.expires > s.seconds {
+        task.subject = d.subject.clone()
+        task.text = d.text.clone()
+        return
+    }
+    if prior.request.is_empty() && prior.outcome == .None && !prior.pending && task.engine != .Rules &&
+        !prior.answer.is_empty() && prior.answer.len() <= 4800 && clean_preview(prior.answer, true) {
+        for source in prior.sources { if !evidence_visible(s, source) { return } }
+        task.text = prior.answer.clone()
+        task.referenced = !prior.sources.is_empty()
+    }
+}
+
+priv fn begin_session(s: App, action: str, question: str, engine: Engine) -> WriteSession {
+    let task = WriteSession { account: s.store.account.clone(), mailbox: s.accounts.serial, turn: s.chat.serial + 1,
+        expires: s.seconds + 600, original: question.clone(), action: action.clone(), engine }
+    if directs_mail(action) {
+        if wants_recipient(action, question) { task.query = recipient_hint(question) }
+        copy_reference(s, mut task)
+    }
+    move task
+}
+
+priv fn clarify_recipient(mut task: WriteSession, answer: str) {
+    let text = answer.trim().trim_matches(".").trim_matches("!")
+    for tail in [", please", " please"] {
+        if text.ascii_lower_str().ends_with(tail) { text = text[0..text.len() - tail.len()].trim(); break }
+    }
+    if task.step == .Pick {
+        let n: Option<u64> = if task.options.len() == 1 && approval_words(text.lower()) { .Some(0u64) }
+            else { named_pick(task.options, text) }
+        if n is .Some(i) {
+            let person = task.options.remove(i) ?? return
+            task.person = .Some(move person)
+            task.options.clear()
+            task.query = ""
+            task.step = .Preparing
+            return
+        }
+        if pick_number(text).is_some() || approval_words(text.lower()) { return }
+    }
+    task.query = ""
+    task.options.clear()
+    task.step = .Preparing
+    let response = text.trim_matches(".")
+    for prefix in ["to ", "it's ", "it’s ", "i mean ", "use ", "his email is ", "her email is ", "their email is "] {
+        if response.ascii_lower_str().starts_with(prefix) { response = response[prefix.len()..].trim(); break }
+    }
+    if response.contains("@") {
+        if email_address(response) { task.person = .Some(PersonMatch { name: "", email: move response, via: .Entered }) }
+    } else if !approval_words(response.lower()) {
+        task.query = recipient_hint("email $response")
+    }
+}
+
+priv fn remember_detail(mut task: WriteSession, prompt: str, text: str) {
+    if text.len() > 600 || task.answers.len() >= 3 || !clean_preview(text, false) {
+        task.reason = "Please restate the request with its details together. Nothing changed."
+        return
+    }
+    task.answers.push(Clarification { prompt: bounded(prompt, 280), answer: text.clone() })
+    task.step = .Preparing
+}
+
+priv fn collect_wording(mut task: WriteSession, text: str) {
+    if !clean_preview(text, true) {
+        task.reason = "I can’t display this text safely. Please start again in the composer."
+        return
+    }
+    // A reply to a question about content cannot change the confirmed
+    // recipient. A quoted address can still be literal message text.
+    if email_address(text) { return }
+    let lower = text.ascii_lower_str()
+    let content = text.clone()
+    let exact = text.contains("\n")
+    for lead in ["say ", "saying ", "the message is ", "body: ", "tell him ", "tell her ", "tell them ",
+        "ask him ", "ask her ", "ask them ", "let him know ", "let her know ", "let them know "] {
+        if !lower.starts_with(lead) { continue }
+        content = text[lead.len()..].trim()
+        exact = lead.starts_with("say") || lead == "the message is " || lead == "body: "
+        break
+    }
+    if quoted_copy(content) is .Some(copy) { task.text = move copy }
+    else if exact || !(task.action is "send" | "draft" | "schedule_send") { task.text = move content }
+    else { task.brief = text.clone() }
+    if !task.text.is_empty() || !task.brief.is_empty() { task.step = .Preparing }
+}
+
+// Store only short clarifying exchanges. Never convert free-form model text
+// into the original action, a sender, a destination or a permission.
+priv fn resume_session(s: App, move task: WriteSession, text: str, engine: Engine) -> Option<WriteSession> {
+    if !current_session(s, task, engine) || task.step == .Preparing || s.chat.turns.is_empty() { return .None }
+    let prior = s.chat.turns[s.chat.turns.len() - 1]
+    if prior.number != task.turn || prior.request != task.action { return .None }
+    let word = text.ascii_lower_str().trim_matches(".").trim_matches("!")
+    if cancel_words(word) || word == "forget it" {
+        task.reason = "Cancelled · Nothing changed"
+    } else if task.step == .Retry { return .None }
+    else if (new_topic(text, task.step) || !requested_write(text).is_empty()) && !approval_words(word) {
+        return .None
+    } else if task.step == .Recipient || task.step == .Pick {
+        clarify_recipient(mut task, text)
+    } else if approval_words(word) && task.step != .Details {
+        // Agreement alone is neither outgoing wording nor permission.
+    } else if task.step == .Wording {
+        collect_wording(mut task, text)
+    } else {
+        remember_detail(mut task, prior.answer, text)
+    }
+    task.turn += 1
+    .Some(move task)
+}
+
+priv fn session_extras(c: Chat, budget: u64) -> Option<str> {
+    let .Some(task) = c.task else { return .Some("") }
+    let parts: Vec<str> = []
+    let extra = ""
+    if task.person.is_some() { extra.push(",\"recipient\":\"selected\"") }
+    for pair in task.answers {
+        parts.push("{\"prompt\":${quote(pair.prompt)},\"answer\":${quote(pair.answer)}}")
+    }
+    if !parts.is_empty() { extra.push(",\"clarifications\":[${std.text.join(parts, ",")}]") }
+    if !task.brief.is_empty() { extra.push(",\"messageBrief\":${quote(task.brief)}") }
+    if !task.text.is_empty() { extra.push(",\"wording\":${quote(task.text)}") }
+    if extra.len() > budget { return .None }
+    .Some(move extra)
+}
+
+priv fn forget_session(mut c: Chat) {
+    if c.task.is_some() { c.task = .None; c.revealed = -1 }
+}
+
+priv fn session_wait(c: Chat) -> Option<i64> {
+    if c.task is .Some(task) && task.step != .Preparing { return .Some(task.expires) }
+    .None
+}
+
+// Keep navigation handles during a clarification, never raw excerpts.
+priv fn remember_items(mut c: Chat, mut lookup: Lookup) {
+    let last = c.turns.len() - 1
+    let matches = std.mem.replace(mut lookup.hits, [])
+    for source in move matches {
+        source.input = ""
+        c.turns[last].sources.push(move source)
+    }
+}
+
+priv fn resolve_person(mut s: App, mut lookup: Lookup) -> bool needs { Platform } {
+    let task = std.mem.replace(mut s.chat.task, .None) ?? return true
+    if !lookup.people.query.is_empty() {
+        let options = std.mem.replace(mut lookup.people.matches, [])
+        // Once the user supplies a full name, a prefix or matching
+        // username alone shouldn't force a second round of disambiguation.
+        if !options.is_empty() && options[0].score >= 400 {
+            let minimum = if options[0].score >= 450 && lookup.people.query.contains(" ") { 450i64 } else { 350i64 }
+            options.retain { p => p.score >= minimum }
+        }
+        task.query = ""
+        if options.len() == 1 && options[0].score >= 350 && !lookup.incomplete {
+            task.person = .Some(options.pop() ?? return false)
+        } else if !options.is_empty() {
+            let text = if options.len() == 1 { "Is this the person you mean?" }
+                else if lookup.people.extra { "Which person? You can also give me a full name or address." }
+                else { "Who did you mean?" }
+            task.options = move options
+            s.chat.task = .Some(move task)
+            remember_items(mut s.chat, mut lookup)
+            wait_for(mut s.chat, .Pick, text)
+            return false
+        }
+    }
+    if task.person is .Some(who) {
+        if !live_contact(s, who) {
+            end_turn(mut s.chat, "That contact changed. Please start again with the correct address.", "")
+            return false
+        }
+    } else if wants_recipient(task.action, task.original) {
+        let prompt = if lookup.people.query.is_empty() { "Who should receive it? Type a name or email address." }
+            else if !s.sample && (!s.prefs.contact_photos || s.photos.scopes & (FACE_CONTACTS | FACE_OTHERS) == 0) {
+                "Google Contacts is off for this account. Enable it in Settings → Privacy, or enter an address here."
+            } else if lookup.incomplete {
+                "I couldn’t check all contacts. Try the name again or enter an address. I’ve kept your message."
+            } else { "No match for “${bounded(lookup.people.query, 64)}”. Try a full name or email address." }
+        s.chat.task = .Some(move task)
+        remember_items(mut s.chat, mut lookup)
+        wait_for(mut s.chat, .Recipient, prompt)
+        return false
+    }
+    if task.text.is_empty() && task.brief.is_empty() && needs_wording(task.original, task.action) && task.answers.is_empty() && lookup.hits.is_empty() {
+        let prompt = if task.person is .Some(who) && !who.name.is_empty() {
+            "What would you like to say to ${who.name} (${who.email})?"
+        } else { "What would you like the message to say?" }
+        s.chat.task = .Some(move task)
+        remember_items(mut s.chat, mut lookup)
+        wait_for(mut s.chat, .Wording, prompt)
+        return false
+    }
+    s.chat.task = .Some(move task)
+    true
+}
+
+priv fn selected_person(c: Chat) -> bool {
+    c.task is .Some(task) && task.turn == c.serial && task.person.is_some()
+}
+
+priv fn exact_wording(c: Chat) -> Option<WritePlan> {
+    let .Some(task) = c.task else { return .None }
+    if task.text.is_empty() || !(task.action is "send" | "draft") { return .None }
+    let to = if task.person.is_some() { "selected" } else { std.text.join(explicit_addresses(destination_clause(task.original)), ", ") }
+    let end = task.original.len()
+    let title = stated_subject("${task.original} saying ", end) ?? task.subject.clone()
+    .Some(WritePlan { action: task.action.clone(), to, subject: title, body: task.text.clone() })
+}

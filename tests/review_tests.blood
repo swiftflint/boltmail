@@ -1,0 +1,71 @@
+namespace boltmail
+
+test "quarantine is local, visible and learns only from independent examples" {
+    let store = Store {}
+    for i in 0..3 {
+        add_sample(mut store.mail, "People", "sender$i@example.com", "Receive exclusive lifetime membership bonuses",
+            "Special member benefits", "", 200 + i.to_i64(), true, false)
+    }
+    let s = App { store, now: 210, seconds: 12600 }
+    s.prefs.separate_spam = true
+    rebuild_mail(mut s)
+    assert s.rows.len() == 3
+    apply_change(mut s, 0, .Spam, true)
+    assert s.insights[2].group != .Review
+    teach(mut s.prefs.lessons, s.store.mail[0], true)
+    assert s.prefs.lessons.len() == 1
+    apply_change(mut s, 1, .Spam, true)
+    assert s.insights[2].group == .Review && s.insights[2].reason.contains("2 other senders")
+    assert s.rows.is_empty() && s.store.mail[2].flags.inbox && !s.store.mail[2].flags.spam
+    s.review_tab = .Junk
+    show_page(mut s, .Review)
+    assert s.review_rows.len() == 1 && s.review_rows[0].index == 2
+    undo_change(mut s)
+    assert s.rows.len() == 2 && s.review_rows.is_empty() && s.prefs.lessons.len() == 1
+    assert s.sync.pending.is_empty()
+}
+
+test "risk warnings survive keep and authentication failures cannot teach sender trust" {
+    let s = App { store: sample_account(29001080), now: 29001080 }
+    s.prefs.separate_spam = true
+    rebuild_mail(mut s)
+    assert s.insights[21].risk >= 4
+    assert !s.rows.contains(21)
+    teach(mut s.prefs.lessons, s.store.mail[21], false)
+    rebuild_mail(mut s)
+    assert s.rows.contains(21) && s.insights[21].group == .Review
+    let content = Content {}
+    read_html("<a href=\"https://other.example/site\">https://bank.example/login</a>", mut content)
+    assert content.misleading_link
+    assert !misleading_link("https://bank.example/path", "https://bank.example/")
+    let mail = sample_message("notice", "Google", "mail@other.example", "Notice", "", "", 10, true, false)
+    mail.verified = false
+    assert personal_insight(mail, s.prefs).group == .Review
+}
+
+test "review merges today, invitations, replies, follow-ups and packages without changing mail" {
+    let now = 20000 * DAY + 600
+    let s = App { store: sample_account(now), now, seconds: now * 60 }
+    rebuild_mail(mut s)
+    show_page(mut s, .Review)
+    let invites = false
+    let questions = false
+    let orders = false
+    for item in s.review_rows {
+        if item.kind == .Invite { invites = true }
+        if item.kind == .Question { questions = true }
+        if item.kind == .Delivery { orders = true }
+    }
+    assert invites && questions && orders && s.store.mail[2].flags.unread
+    s.current = 2
+    let until = later_time(s, 0)
+    snooze_message(mut s, until)
+    assert !s.rows.contains(2) && s.store.mail[2].flags.inbox
+    s.review_tab = .Later
+    prepare_review(mut s)
+    assert s.review_rows.len() == 1
+    s.seconds += 3600
+    expire_snoozes(mut s)
+    assert s.prefs.later.is_empty() && s.rows.contains(2) && s.review_rows.is_empty()
+    assert s.sync.pending.is_empty()
+}

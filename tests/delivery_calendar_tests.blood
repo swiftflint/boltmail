@@ -1,0 +1,138 @@
+namespace boltmail
+
+test "a delivery date in HTML reaches every calendar view and opens the same order without a calendar write" {
+    let date = date_key("2026-12-30") ?? return assert_failed()
+    let content = Content {}
+    read_html(r#"<table><tr><td>Order placed on</td><td>Dec 25, 2026</td></tr><tr><td>Order ID</td><td><strong>OD123456789012345678</strong></td></tr><tr><td>Delivery by</td><td>by Wednesday,&nbsp;<b>Dec 30, 2026</b></td></tr></table>"#, mut content)
+    let m = flipkart_notice()
+    m.body = move content.rich
+    let s = App { day: date, sample: false, page: .Calendar, now: (date - 3) * DAY }
+    ingest_parcel(mut s, move m)
+    assert s.store.orders.len() == 1
+    assert category_title(s.store.mail[0], mail_insight(s, s.store.mail[0]).group) == "Delivery"
+    assert category_title(example_mail(), .Orders) == "Receipt"
+    assert s.store.orders[0].number == "OD123456789012345678"
+    for period in PERIODS {
+        s.period = period
+        rebuild_calendar(mut s)
+        assert s.shown.len() == 1 && s.shown[0].all_day && s.shown[0].start == date * DAY
+        assert s.shown[0].title.ends_with(" · Raymond Cotton Blend S...")
+        assert !s.shown[0].editable && s.shown[0].free && event_action(s, 0) == .Order(0)
+        if period != .Agenda {
+            let at = (date - bounds(s.day, period).0).to_u64()
+            assert s.calendar_days[at].cards == [0u64] && s.calendar_days[at].count == 1
+        }
+    }
+    assert s.store.events.is_empty() && s.sync.pending.is_empty() && s.sync.background.is_empty()
+    s.prefs.hidden = ["local_deliveries"]
+    rebuild_calendar(mut s)
+    assert s.shown.is_empty()
+    s.prefs.hidden.clear()
+    s.day = date - 3
+    s.page = .Deliveries
+    s.popup = .Order
+    order_action(mut s, .DeliveryDay)
+    assert s.page == .Calendar && s.period == .Day && s.day == date
+    assert s.shown.len() == 1 && event_action(s, 0) == .Order(0) && s.popup == .None
+}
+
+test "a reschedule moves a single date, a subsequent confirmation removes the prediction in every arrival order" {
+    let date = date_key("2026-12-30") ?? return assert_failed()
+    let later = parcel_mail("later", "rmt.flipkart.com", "2026-12-28", "Order #OD123456789012345678 rescheduled",
+        "Delivery by Thursday, Dec 31, 2026. Delivery between 2:30 PM and 4:30 PM")
+    let delivered = parcel_mail("done", "rmt.flipkart.com", "2026-12-29", "Your order #OD123456789012345678 was delivered", "")
+    for order in [[0u64, 1u64, 2u64], [1u64, 0u64, 2u64], [2u64, 1u64, 0u64], [0u64, 2u64, 1u64],
+        [2u64, 0u64, 1u64], [1u64, 2u64, 0u64]] {
+        let messages = [flipkart_notice(), later.clone(), delivered.clone()]
+        let s = App { day: date, sample: false, page: .Calendar, period: .Week, now: (date - 3) * DAY }
+        for i in order {
+            ingest_parcel(mut s, messages[i].clone())
+            refresh_rows(mut s, false)
+            assert s.store.orders.len() == 1
+            if s.store.orders[0].stage == DELIVERED {
+                assert s.shown.is_empty()
+            } else if s.store.orders[0].source == "later" {
+                assert s.shown.len() == 1 && s.shown[0].start == (date + 1) * DAY + 870
+                assert s.shown[0].end == (date + 1) * DAY + 990 && !s.shown[0].all_day
+            } else { assert s.shown.len() == 1 && s.shown[0].start == date * DAY }
+        }
+        assert s.store.orders[0].stage == DELIVERED && s.shown.is_empty()
+        assert !delivery_line(s.store.orders[0], date).contains("Delivered  ·  Delivered")
+        assert !agent_order(s.store.orders[0]).contains("start")
+    }
+}
+
+test "marking a shipment received is local, persistent and reversible after newer mail and restart" {
+    let date = date_key("2026-12-30") ?? return assert_failed()
+    let s = App { day: date, sample: false, page: .Deliveries, now: (date - 1) * DAY, popup: .Order }
+    ingest_parcel(mut s, flipkart_notice())
+    rebuild_calendar(mut s)
+    assert s.shown.len() == 1
+    order_action(mut s, .MarkDelivered)
+    assert delivery_step(s.store.orders[0]) == DELIVERED && s.store.orders[0].marked_at == s.now && s.shown.is_empty()
+    assert s.store.order_mail[0].stage == SHIPPED && s.sync.dirty
+    s.store = std.json.decode<Store>(cache_mailbox(s))?
+    ingest_parcel(mut s, parcel_mail("extra", "flipkart.com", "2026-12-28",
+        "Order #OD123456789012345678 out for delivery", ""))
+    assert s.store.orders.len() == 1 && s.store.orders[0].marked_at == s.now
+    order_action(mut s, .MarkDelivered)
+    assert s.store.orders[0].stage == SHIPPED && s.store.orders[0].marked_at == 0
+    assert s.shown.len() == 1 && s.store.orders[0].note == "Out for delivery"
+    assert s.sync.pending.is_empty() && s.sync.background.is_empty()
+}
+
+test "cancellation and failed attempts clear stale delivery slots, and a fresh ETA restores them" {
+    let date = date_key("2026-12-30") ?? return assert_failed()
+    let s = App { day: date, sample: false, now: date * DAY }
+    ingest_parcel(mut s, flipkart_notice())
+    ingest_parcel(mut s, parcel_mail("missed", "flipkart.com", "2026-12-30",
+        "Order #OD123456789012345678 undelivered", "We'll try again"))
+    assert s.store.orders[0].start == 0
+    assert delivery_line(s.store.orders[0], date) == "Delivery attempted  ·  Awaiting a new date"
+    assert agent_order(s.store.orders[0]).contains("Delivery attempted")
+    ingest_parcel(mut s, parcel_mail("retry", "flipkart.com", "2026-12-31",
+        "Order #OD123456789012345678 shipped", "Arrives tomorrow"))
+    assert s.store.orders[0].start == (date + 2) * DAY
+    ingest_parcel(mut s, parcel_mail("cancel", "flipkart.com", "2027-01-01",
+        "Order #OD123456789012345678 cancelled", ""))
+    rebuild_calendar(mut s)
+    assert s.shown.is_empty() && !pending_delivery(s.store.orders[0])
+}
+
+test "mark and undo preserve the real carrier scan, consent, live refresh and calendar through restart" {
+    let date = date_key("2026-12-30") ?? return assert_failed()
+    let s = App { day: date, sample: false, page: .Deliveries, now: (date - 1) * DAY, popup: .Order }
+    let m = flipkart_notice()
+    m.body.push("\nFedEx tracking number: EXAMPLE100004")
+    ingest_parcel(mut s, move m)
+    s.sync.shippo = "test"
+    s.store.orders[0].live = true
+    let scan = r#"{"tracking_number":"EXAMPLE100004","tracking_status":{"status":"TRANSIT","status_details":"Departed hub"},"eta":"2026-12-30"}"#
+    assert update_carrier(mut s.store.orders[0], scan, 0, s.now - 200)
+    order_action(mut s, .MarkDelivered)
+    s.store = std.json.decode<Store>(cache_mailbox(s))?
+    rebuild_orders(mut s)
+    assert delivery_badge(s.store.orders[0]) == "Delivered" && !pending_delivery(s.store.orders[0])
+    assert parcel_terms(s.store.orders[0], ["delivered"]) && !parcel_terms(s.store.orders[0], ["departed"])
+    assert s.shown.is_empty() && s.sync.background.is_empty()
+    order_action(mut s, .MarkDelivered)
+    let o = s.store.orders[0]
+    assert pending_delivery(o) && o.note == "Departed hub" && o.stage == SHIPPED && o.marked_at == 0
+    assert o.updated == s.now - 200 && o.live && o.start == date * DAY && s.shown.len() == 1
+    assert s.sync.background.len() == 1 && s.sync.background[0].task == .Carrier
+}
+
+test "a late dispatch notice cannot reactivate a shipment delivered by the opted-in carrier" {
+    let date = date_key("2026-12-30") ?? return assert_failed()
+    let s = App { day: date, sample: false, now: date * DAY }
+    let m = flipkart_notice()
+    m.body.push("\nFedEx tracking number: EXAMPLE100004")
+    ingest_parcel(mut s, move m)
+    let scan = r#"{"tracking_number":"EXAMPLE100004","tracking_status":{"status":"DELIVERED"}}"#
+    assert update_carrier(mut s.store.orders[0], scan, 0, s.now - 1300)
+    ingest_parcel(mut s, parcel_mail("late", "flipkart.com", "2026-12-30",
+        "Order #OD123456789012345678 shipped", "Delivery by tomorrow"))
+    rebuild_calendar(mut s)
+    assert s.store.orders.len() == 1 && delivery_badge(s.store.orders[0]) == "Delivered"
+    assert s.store.orders[0].updated == s.now - 1300 && s.shown.is_empty()
+}

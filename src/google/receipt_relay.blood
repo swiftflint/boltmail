@@ -1,0 +1,388 @@
+namespace boltmail
+
+// Open tracking stays unavailable until Boltmail runs its own relay. The
+// reserved .invalid domain never resolves. Keep native/network.c in step.
+priv const TRACKING_ORIGIN: str = "https://receipts.boltmail.invalid"
+
+// The setting and the composer switch appear once a real address is set.
+priv fn tracking_available() -> bool { !TRACKING_ORIGIN.ends_with(".invalid") }
+
+@derive(std.Json)
+priv struct RelayAccess { account: str = "", origin: str = "", key: str = "", sender: str = "" }
+
+priv struct OpenCheck {
+    query: str, tokens: Vec<str>, account: str = "", watch_started: i64 = 0
+}
+
+priv fn opaque_token(text: str) -> bool { text.len() == 43 && valid_id(text) }
+
+priv fn canonical_token(value: str) -> bool {
+    if !opaque_token(value) { return false }
+    let raw = std.enc.base64_decode_vec(value, .UrlNoPad) ?? return false
+    raw.len() == 32 && std.enc.base64_str(raw, .UrlNoPad) == value
+}
+
+priv fn relay_valid(access: RelayAccess) -> bool {
+    if !email_address(access.account) || !canonical_token(access.key) { return false }
+    if !access.sender.is_empty() { return access.origin == TRACKING_ORIGIN && canonical_token(access.sender) }
+    // A saved single-owner configuration from a previous build.
+    let host = https_host(access.origin) ?? return false
+    if access.origin != "https://$host" || host.contains("..") || host.ends_with(".local") ||
+        host.ends_with(".localhost") || host.ends_with(".internal") { return false }
+    let domain = host.rsplit_once(".") ?? return false
+    if (std.num.parse_u64(domain.after) ?? 0) > 0 || domain.after == "0" { return false }
+    true
+}
+
+priv fn relay_mac(access: RelayAccess, data: str) -> Option<str> needs { Platform } {
+    let secret = std.enc.base64_decode_vec(access.key, .UrlNoPad) ?? return .None
+    let digest: Vec<u8> = Vec.filled(32, 0)
+    if Platform.receipt_mac(secret, data, mut digest) != 1 { return .None }
+    .Some(std.enc.base64_str(digest, .UrlNoPad))
+}
+
+priv fn relay_tag(access: RelayAccess) -> Option<str> needs { Platform } {
+    if access.sender.is_empty() { return relay_mac(access, "relay/${access.origin}") }
+    relay_mac(access, "relay/${access.origin}/${access.sender}")
+}
+
+priv fn tracking_connecting(state: Receipts) -> bool {
+    if state.check is .Some(job) { return job.tokens.is_empty() }
+    false
+}
+
+priv fn tracking_selected(state: Receipts) -> bool {
+    !state.tag.is_empty() || tracking_connecting(state)
+}
+
+// A fresh nonce binds a setup response to this click. Only that nonce
+// crosses the network. The account field stays on this device.
+priv fn submit_connection(mut s: App) needs { Network } {
+    if s.receipts.check is .Some(job) {
+        if s.sync.verified && !s.sample && !s.demo_only && job.account == s.store.account &&
+            Network.submit(10, "POST", "$TRACKING_ORIGIN/v2/connect", "{\"nonce\":\"${job.query}\"}", "", "") == 1 { return }
+    }
+    s.receipts.check = .None
+    s.receipts.setup_error = "Tracking is unavailable. Try again."
+}
+
+priv fn toggle_tracking(mut s: App) needs { Network, Platform } {
+    if s.sample || s.demo_only { return }
+    s.receipts.setup_error = ""
+    if tracking_selected(s.receipts) {
+        if !s.receipts.tag.is_empty() && !install_relay(mut s, RelayAccess {}) {
+            s.receipts.setup_error = "Couldn’t turn tracking off. Unlock your keyring and try again."
+            return
+        }
+        if s.receipts.check.is_some() {
+            if !s.receipts.cancelled { Network.receipt_cancel() }
+            s.receipts.cancelled = true
+            s.receipts.check = .None
+        }
+        return
+    }
+    if !s.sync.verified || !email_address(s.store.account) {
+        s.receipts.setup_error = "Reconnect your Google account to turn on tracking."
+        return
+    }
+    let nonce = random_key() ?? ""
+    if nonce.is_empty() { s.receipts.setup_error = "Couldn’t turn tracking on. Try again."; return }
+    s.receipts.check = .Some(OpenCheck { query: nonce, tokens: [], account: s.store.account.clone() })
+    // An immediate off/on reversal waits for the canceled job to drain.
+    if !s.receipts.cancelled { submit_connection(mut s) }
+}
+
+// A managed relay can offer a short, signed wait after a verified empty
+// result. The ticket stays in memory. Only the server can renew its expiry.
+priv fn relay_ticket(text: str) -> bool {
+    if text.len() != 54 { return false }
+    let parts = text.split_once(".") ?? return false
+    if parts.before.len() != 10 || !opaque_token(parts.after) { return false }
+    for i in 0..10 { if !std.text.is_ascii_digit(text.byte(i)) { return false } }
+    true
+}
+
+priv fn relay_check(mut s: App, access: RelayAccess, move tokens: Vec<str>) -> bool needs { Platform, Network } {
+    if s.sample || s.demo_only || !s.sync.verified || s.receipts.check.is_some() || s.receipts.cancelled ||
+        access.account != s.store.account || !relay_valid(access) || tokens.is_empty() || tokens.len() > 32 { return false }
+    for id in tokens { if !opaque_token(id) { return false } }
+    let nonce = random_key() ?? return false
+    let managed = !access.sender.is_empty()
+    let watch = managed && relay_ticket(s.receipts.ticket)
+    let list = std.text.join(tokens, ",")
+    let query = if watch { "watch/${s.seconds}/$nonce/$list/${s.receipts.ticket}" }
+        else { "check/${s.seconds}/$nonce/$list" }
+    let mac = relay_mac(access, query) ?? return false
+    let path = if managed { "v2/check" } else { "v1/check" }
+    let sender = if managed { ",\"sender\":\"${access.sender}\"" } else { "" }
+    let json = "{\"query\":\"$query\",\"mac\":\"$mac\"$sender}"
+    if Network.submit(10, "POST", "${access.origin}/$path", json, "", "") != 1 { return false }
+    s.receipts.check = .Some(OpenCheck { query, tokens, watch_started: if watch { s.seconds } else { 0 } })
+    true
+}
+
+priv fn check_proof(access: RelayAccess, job: OpenCheck, data: str) -> Option<str> needs { Platform } {
+    let root = std.json.Cursor.new(data)
+    let times = sub(root, "times").as_str() ?? return .None
+    if times.len() > 352 { return .None }
+    let proof = relay_mac(access, "result/${job.query}/$times")?
+    if field(root, "proof") != proof { return .None }
+    .Some(move times)
+}
+
+// None means an invalid response. A verified result with no new opens
+// advances the schedule without repainting the window or writing to disk.
+priv fn accept_opens(mut s: App, job: OpenCheck, data: str) -> Option<bool> needs { Platform } {
+    let times = check_proof(s.receipts.access, job, data)?
+    let list = times.split(",")
+    if list.len() != job.tokens.len() || list.len() > 32 { return .None }
+    let stamps: Vec<i64> = []
+    for value in list {
+        let stamp = std.num.parse_i64(value) ?? return .None
+        if stamp < 0 || stamp > s.seconds + 300 { return .None }
+        stamps.push(stamp)
+    }
+    let offered = field(std.json.Cursor.new(data), "ticket")
+    let live = !s.receipts.access.sender.is_empty() && relay_ticket(offered) && !stamps.any { value => value > 0 }
+    s.receipts.ticket = if live { move offered } else { "" }
+    // Count time spent waiting toward the next interval. A full batch
+    // yields to the rest of the queue, even on a slow connection.
+    let checked = if live && job.watch_started > 0 && job.tokens.len() < 32 {
+        std.num.clamp(job.watch_started, s.seconds - 6, s.seconds)
+    } else { s.seconds }
+    let changed = false
+    for item in mut s.receipts.book.items {
+        if !pending_signal(item, s.seconds) { continue }
+        for i in 0..job.tokens.len() {
+            if item.signal != job.tokens[i] { continue }
+            if stamps[i] == 0 || stamps[i] + 300 < item.accepted || stamps[i] > item.accepted + 2592000 {
+                s.receipts.checked.put(item.id.clone(), checked)
+                break
+            }
+            item.opened = std.num.max(stamps[i], item.accepted)
+            item.signal = ""
+            let _ = s.receipts.checked.remove(item.id)
+            changed = true
+            break
+        }
+    }
+    if changed { s.receipts.changed = true; note_change(mut s) }
+    .Some(changed)
+}
+
+// A different host or key never gets to inspect identifiers from an
+// earlier pairing, including after a crash between encrypted file writes.
+priv fn bind_receipts(mut state: Receipts) {
+    if state.book.relay == state.tag { return }
+    for item in mut state.book.items { item.signal = "" }
+    state.checked.clear()
+    state.ticket = ""
+    state.view = ""
+    state.book.relay = state.tag.clone()
+    state.changed = true
+}
+
+priv fn install_relay(mut s: App, move access: RelayAccess) -> bool needs { Platform } {
+    let remove = access.origin.is_empty()
+    if !remove && (access.account != s.store.account || !relay_valid(access)) { return false }
+    let tag = if remove { "" } else { relay_tag(access) ?? return false }
+    let data = if remove { "" } else { std.json.encode(access) }
+    if !s.sync.session_only && (s.sync.storage.is_empty() || !save_slot(RECEIPT_CONFIG, data)) { return false }
+    s.receipts.access = move access
+    s.receipts.tag = tag
+    bind_receipts(mut s.receipts)
+    s.receipts.next = 0
+    s.receipts.retry = 0
+    s.receipts.failures = 0
+    s.receipts.offline = false
+    note_change(mut s)
+    true
+}
+
+priv fn connection_result(job: OpenCheck, data: str) -> Option<RelayAccess> needs { Platform } {
+    let root = std.json.Cursor.new(data)
+    let access = RelayAccess { account: job.account.clone(), origin: TRACKING_ORIGIN.clone(),
+        sender: field(root, "sender"), key: field(root, "key") }
+    if access.sender.is_empty() || !relay_valid(access) { return .None }
+    let proof = relay_mac(access, "connect/${job.query}/${access.sender}")?
+    if field(root, "proof") != proof { return .None }
+    .Some(move access)
+}
+
+priv fn finish_connection(mut s: App, job: OpenCheck, code: i32, data: str) needs { Platform } {
+    if s.sample || s.demo_only || s.store.account != job.account || !s.receipts.tag.is_empty() { return }
+    if code != 200 || !s.sync.verified {
+        s.receipts.setup_error = if code == 429 { "Tracking is busy. Try again in a minute." }
+            else { "Check your internet connection and try again." }
+        return
+    }
+    if connection_result(job, data) is .Some(access) {
+        if !install_relay(mut s, move access) {
+            s.receipts.setup_error = "Couldn’t save tracking. Unlock your keyring and try again."
+            return
+        }
+        s.receipts.setup_error = ""
+        // A send queued during setup may use this one connection only.
+        let updated = false
+        for item in mut s.queue {
+            if item.relay == job.query && !item.signal.is_empty() {
+                item.relay = s.receipts.tag.clone()
+                updated = true
+            }
+        }
+        if updated { let _ = store_queue(s) }
+    } else { s.receipts.setup_error = "Couldn’t verify tracking. Try again." }
+}
+
+priv fn retry_relay(mut s: App, code: i32) {
+    s.receipts.ticket = ""
+    let delays = [3i64, 10i64, 30i64, 60i64, 180i64]
+    s.receipts.failures = std.num.min(s.receipts.failures + 1, delays.len())
+    let wait = delays[s.receipts.failures - 1]
+    if code == 403 || code == 429 { wait = std.num.max(60, wait) }
+    s.receipts.offline = true
+    s.receipts.retry = s.seconds + wait
+    s.receipts.next = s.receipts.retry
+}
+
+priv fn finish_relay(mut s: App, job: OpenCheck, code: i32, data: str) -> bool needs { Platform } {
+    if job.tokens.is_empty() {
+        finish_connection(mut s, job, code, data)
+        return true
+    }
+    let offline = s.receipts.offline
+    if code == 200 {
+        if accept_opens(mut s, job, data) is .Some(changed) {
+            s.receipts.offline = false
+            s.receipts.retry = 0
+            s.receipts.failures = 0
+            // A send, navigation or focus change can happen in flight.
+            s.receipts.next = 0
+            return changed || offline
+        }
+    }
+    retry_relay(mut s, code)
+    !offline
+}
+
+priv fn relay_available(s: App) -> bool {
+    !s.receipts.tag.is_empty() && !s.sample && !s.demo_only && s.sync.verified && !s.sync.paused &&
+        s.receipts.access.account == s.store.account && !s.receipts.book.items.is_empty()
+}
+
+priv fn pending_signal(r: SentEvidence, now: i64) -> bool {
+    !r.signal.is_empty() && r.opened == 0 && (r.failed == 0 || r.failed < r.delivered) &&
+        r.displayed == 0 && r.replied == 0 && r.accepted + 2592000 > now
+}
+
+// Recent sends remain live across tabs and while another app has focus.
+// Relax the cadence as the message ages. Old, offscreen mail costs no
+// network or timer activity until it comes back into view.
+priv fn open_interval(age: i64, foreground: bool, visible: bool, reader: bool) -> i64 {
+    if age < 60 { return if foreground { 3 } else { 5 } }
+    if visible && reader { return if age < 300 { 5 } else { 10 } }
+    if age < 300 { return if foreground { 10 } else { 20 } }
+    if visible { return if age < 3600 { 20 } else { 45 } }
+    if age < 900 { return if foreground { 30 } else { 60 } }
+    if age < 3600 { return 180 }
+    0
+}
+
+// Choose a single batch for the current reader, a window of Sent rows
+// and newly accepted sends. The per-message clock survives navigation.
+// Wake from the native event loop only when the earliest item is due.
+priv fn pending_opens(mut s: App) -> Vec<str> {
+    let now = s.seconds
+    if s.receipts.retry > now { s.receipts.next = s.receipts.retry; return [] }
+    let reader = s.foreground && s.page == .Reader && s.current < s.store.mail.len() && s.store.mail[s.current].flags.sent
+    let list = s.foreground && s.page == .Mail && active_folder(s) == .Sent && !s.rows.is_empty()
+    let first = 0u64
+    let end = s.rows.len()
+    let current = if s.foreground { "recent" } else { "inactive" }
+    if reader {
+        current = "read/${s.store.mail[s.current].id}/${s.reader.receipts}"
+    } else if list {
+        if s.headings.len() == s.rows.len() {
+            // KV charges for each ID. Round the viewport out to groups
+            // of four so a small scroll doesn't start a new lookup.
+            let h = inbox_row_height(s)
+            let at = row_after(s, h, s.list_scroll + list_inset(s) - h)
+            let stop = row_after(s, h, s.list_scroll + inbox_bottom(s) - inbox_top(s) - 1)
+            first = at - at % 4
+            end = std.num.min(end, (stop + 3) / 4 * 4)
+        }
+        if first < s.rows.len() && s.rows[first] < s.store.mail.len() {
+            current = "list/${s.store.mail[s.rows[first]].id}/$end"
+        }
+    }
+    let refresh = current != s.receipts.view
+    let entered = refresh && (reader || !s.receipts.view.starts_with("list/"))
+    if !refresh && (s.receipts.next < 0 || s.receipts.next > now) { return [] }
+    if refresh { s.receipts.focused_at = if reader { now } else { 0 } }
+    s.receipts.view = move current
+    let visible: Vec<u64> = []
+    if reader {
+        if sent_index(s.receipts.book, s.store.mail[s.current].id) is .Some(i) { visible.push(i) }
+    } else if list {
+        for pos in first..end {
+            let row = s.rows[pos]
+            if row >= s.store.mail.len() { continue }
+            if sent_index(s.receipts.book, s.store.mail[row].id) is .Some(i) { visible.push(i) }
+        }
+    }
+    let ids: Vec<str> = []
+    let next = -1i64
+    let n = s.receipts.book.items.len()
+    // Visit visible rows first. A full batch automatically lets the next
+    // batch through after completion, with no duplicate checks.
+    for pos in 0..(visible.len() + n) {
+        let on_screen = pos < visible.len()
+        let i = if on_screen { visible[pos] } else { n - 1 - (pos - visible.len()) }
+        let item = s.receipts.book.items[i]
+        if !pending_signal(item, now) || (!on_screen && visible.contains(i)) { continue }
+        let age = now - item.accepted
+        let interval = open_interval(age, s.foreground, on_screen, reader)
+        if interval == 0 { continue }
+        let last = s.receipts.checked.get_str(item.id) ?? 0i64
+        let due = if last <= 0 && age >= 0 { item.accepted + 2 }
+            else if last <= 0 || last > now { now }
+            else if on_screen && last <= s.receipts.focused_at { last + 2 }
+            else if on_screen && entered && now - last >= 2 { now }
+            else { last + interval }
+        if due <= now {
+            ids.push(item.signal.clone())
+            if ids.len() == 32 { break }
+        } else if next < 0 || due < next { next = due }
+    }
+    s.receipts.next = next
+    move ids
+}
+
+priv fn request_opens(mut s: App) -> bool needs { Platform, Network } {
+    if !relay_available(s) || s.receipts.check.is_some() || s.receipts.cancelled { return false }
+    let ids = pending_opens(mut s)
+    if ids.is_empty() { return false }
+    let access = s.receipts.access.clone()
+    if relay_check(mut s, access, move ids) { return false }
+    let changed = !s.receipts.offline
+    retry_relay(mut s, -1)
+    changed
+}
+
+priv fn receipt_step(mut s: App) -> bool needs { Platform, Network } {
+    if s.receipts.check.is_none() && !s.receipts.cancelled { return request_opens(mut s) }
+    let code = Network.receipt_status()
+    if code == 0 { return false }
+    let bytes: Vec<u8> = Vec.filled(2048, 0)
+    let count = Network.receipt_collect(mut bytes)
+    bytes.truncate(count)
+    if s.receipts.cancelled {
+        s.receipts.cancelled = false
+        if tracking_connecting(s.receipts) { submit_connection(mut s); return true }
+        return false
+    }
+    let job = std.mem.replace(mut s.receipts.check, .None) ?? return false
+    let changed = finish_relay(mut s, job, code, std.Vec.into_str(move bytes) ?? "")
+    // A verified empty result still needs to arm the next deadline.
+    request_opens(mut s) || changed
+}

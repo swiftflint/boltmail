@@ -1,0 +1,133 @@
+namespace boltmail
+
+priv fn mail_brand(client: Client) -> str {
+    if fastmail_preset(client) { return "brand-fastmail" }
+    match client.provider { "microsoft" => "brand-microsoft", "imap" => "envelope", _ => "brand-gmail" }
+}
+
+priv fn mailbox_options(s: App, mut f: Frame, r: Rect, welcome: bool) needs { Window } {
+    let step = r.h / 4
+    let p = f.p
+    tint(r, 18, p.ink, if f.dark { 14 } else { 9 })
+    for i in 0..4 {
+        let act = if i == 0 && welcome { welcome_login(s) } else { Action.ChooseMailbox(i) }
+        let row = rect(r.x + 5, r.y + i.to_i64() * step + 3, r.w - 10, step - 6)
+        let heat = warmth(f, act)
+        let cy = row.y + row.h / 2 + tween(0, 1, pressure(f, act))
+        let name = if i == 0 { "Google" } else if i == 1 { "Microsoft" } else if i == 2 { "Fastmail" } else { "Other mailbox" }
+        let detail = if i == 0 { "Gmail and Google Workspace" }
+            else if i == 1 { "Outlook and Microsoft 365" } else if i == 2 { if FASTMAIL_BROWSER { "Sign in with Fastmail" } else { "Connect with an app password" } } else { "Custom servers · IMAP and SMTP" }
+        let logo = if i == 0 { "brand-google" } else if i == 1 { "brand-microsoft" } else if i == 2 { "brand-fastmail" } else { "envelope" }
+        let active = f.control == act || welcome && s.welcome_focus == act
+        if active || heat > 0 { tint(row, 13, p.ink, if active { 28i64 } else { tween(0, 17, heat) }) }
+        if i > 0 { tint(rect(r.x + 65, row.y - 3, r.w - 86, 1), 0, p.ink, 17) }
+        let size = std.num.min(34, step - 13)
+        let x = r.x + 35
+        fill(rect(x - size / 2, cy - size / 2, size, size), 10, if i == 3 { 0x287aecu32 } else { 0xffffffu32 })
+        glyph(logo, x, cy, std.num.min(size, if i == 3 { 18 } else { 20 }), 0xffffff)
+        label(name, r.x + 66, cy - (if step < 52 { 0 } else { 9 }), r.w - 109, 15, 560, p.ink)
+        if step >= 52 { label(detail, r.x + 66, cy + 10, r.w - 109, 12, 420, p.secondary) }
+        glyph("chevron-right", r.x + r.w - 26 + tween(0, 2, heat), cy, 13, hover_color(p.muted, p.ink, heat))
+        hit(mut f, row, act)
+    }
+}
+
+priv fn server_field_view(s: App, mut f: Frame, i: u64, r: Rect, title: str, hint_text: str) needs { Window } {
+    let form = s.oauth.entry
+    label(title, r.x + 2, r.y - 15, r.w - 3, 13, 540, f.p.ink)
+    if i == 0 {
+        secret_field(mut f, r, form, hint_text, .ClientReveal, s.oauth.reveal_until > s.seconds && s.foreground, false)
+    } else {
+        model_input_frame(f, r, form.focus == i && f.control == .None)
+        hit(mut f, r, .Field(i))
+        entry(mut f, form, i, rect(r.x + 11, r.y, r.w - 22, r.h), hint_text, 13, 430, f.control == .None)
+    }
+}
+
+priv fn provider_sheet(s: App, mut f: Frame) needs { Window } {
+    let page = s.oauth.page
+    let choose = page == .Accounts
+    let ms = page == .Microsoft
+    let fastmail = page == .Fastmail
+    let advanced = page == .Services
+    let h = std.num.min(f.h - 20, if choose { 383i64 } else if ms || fastmail { 342 } else { 472 })
+    let w = std.num.min(f.w - 24, if choose { 410i64 } else { 488 })
+    let r = rect((f.w - w) / 2, (f.h - h) / 2 + f.motion.rise, w, h)
+    overlay(mut f, r)
+    tint(rect(0, 0, f.w, f.h), 14, 0x000000, if f.dark { 132 } else { 58 })
+    let native = floating(mut f, r, 23, true)
+    let x = r.x + 26
+    let inner = w - 52
+    let y = r.y
+    tool(mut f, r.x + w - 29, y + 29, "x", "Cancel", .ClientCancel, f.p.icon)
+    if choose {
+        label("Add account", x, y + 36, inner - 32, 21, 600, f.p.ink)
+        label("Choose the service that hosts your mail.", x, y + 65, inner, 13, 420, f.p.secondary)
+        mailbox_options(s, mut f, rect(x, y + 93, inner, h - 119), false)
+        finish_glass(native)
+        return
+    }
+    let brand = if ms { "brand-microsoft" } else if fastmail { "brand-fastmail" } else { "envelope" }
+    fill(rect(x, y + 26, 38, 38), 11, if ms || fastmail { 0xffffffu32 } else { 0x2479e7u32 })
+    glyph(brand, x + 19, y + 45, 22, 0xffffff)
+    let title = if ms { "Microsoft" } else if fastmail { "Fastmail" } else if advanced { "Advanced settings" } else { "Other mailbox" }
+    let note = if ms { "Outlook and Microsoft 365" } else if fastmail { if FASTMAIL_BROWSER { "Sign in with your Fastmail email address." } else { "Connect with an app password." } } else if advanced { "Optional · Mailbox login is used by default" } else { "Encrypted IMAP and SMTP" }
+    label(title, x + 52, y + 34, inner - 86, 19, 600, f.p.ink)
+    label(note, x + 52, y + 56, inner - 69, 13, 430, f.p.secondary)
+    let half = (inner - 12) / 2
+    let top = y + 104
+    if fastmail {
+        server_field_view(s, mut f, 1, rect(x, top, inner, 40), "Email address", "you@fastmail.com")
+        server_field_view(s, mut f, 0, rect(x, top + 70, inner, 40), if FASTMAIL_BROWSER { "App password (optional)" } else { "App password" },
+            if FASTMAIL_BROWSER { "Leave blank to use your browser" } else { "Create one in Fastmail’s settings" })
+    } else if ms {
+        server_field_view(s, mut f, 1, rect(x, top, inner, 40), "Application (client) ID", "Paste the ID from Microsoft Entra")
+        label("Sign in through Microsoft in your browser.", x, top + 67, inner, 14, 500, f.p.ink)
+        label("Boltmail will request mail, contacts and calendar access.", x, top + 91, inner, 13, 430, f.p.secondary)
+    } else {
+        let step = (h - 256) / 3
+        let box = std.num.min(39, step - 25)
+        let email = s.oauth.entry.fields[1]
+        if advanced {
+            server_field_view(s, mut f, 4, rect(x, top, half, box), "Incoming username", "Email address")
+            server_field_view(s, mut f, 5, rect(x + half + 12, top, half, box), "Outgoing username", "Email address")
+            let outgoing_host = if s.oauth.entry.fields[3].is_empty() { server_default(email, true) } else { s.oauth.entry.fields[3].trim() }
+            let smtp_hint = if !s.oauth.saved_smtp_secret.is_empty() && outgoing_host == s.oauth.saved_smtp_host && s.oauth.entry.fields[5].trim() == s.oauth.saved_smtp_user {
+                "Leave empty to keep saved SMTP password"
+            } else { "Use the incoming app password" }
+            server_field_view(s, mut f, 0, rect(x, top + step, inner, box), "Outgoing password", smtp_hint)
+            server_field_view(s, mut f, 6, rect(x, top + step * 2, inner, box), "Calendar · CalDAV", "https://example.com/calendars/personal/")
+            server_field_view(s, mut f, 7, rect(x, top + step * 3, inner, box), "Contacts · CardDAV", "https://example.com/contacts/")
+        } else {
+            server_field_view(s, mut f, 1, rect(x, top, inner, box), "Email address", "you@example.com")
+            server_field_view(s, mut f, 0, rect(x, top + step, inner, box), "App password", "Enter your mail password")
+            let checking = if s.sync.active is .Some(job) { job.task == .Discover } else { false }
+            sheet_link(mut f, x + inner - 1, top - 15, if checking { "Checking…" } else { "Find servers" }, .FindServers)
+            let incoming = if email_address(email) { server_default(email, false) } else { "imap.example.com:993" }
+            let outgoing = if email_address(email) { server_default(email, true) } else { "smtp.example.com:465" }
+            server_field_view(s, mut f, 2, rect(x, top + step * 2, half, box), "Incoming · IMAP", incoming)
+            server_field_view(s, mut f, 3, rect(x + half + 12, top + step * 2, half, box), "Outgoing · SMTP", outgoing)
+            let row = rect(x, top + step * 3 - 10, inner, 44)
+            let heat = warmth(f, .ClientDetails)
+            tint(row, 11, f.p.ink, tween(9, 20, heat))
+            glyph("sliders-horizontal", x + 20, row.y + 22, 15, f.p.icon)
+            label("Advanced settings", x + 40, row.y + 22, half, 13, 510, f.p.ink)
+            right("Usernames, calendars, contacts", x + half, row.y + 22, half - 18, 12, 420, f.p.secondary)
+            glyph("chevron-right", x + inner - 15, row.y + 22, 11, f.p.icon)
+            hit(mut f, row, .ClientDetails)
+        }
+    }
+    let use_password = fastmail && (!FASTMAIL_BROWSER || !s.oauth.entry.fields[0].is_empty())
+    let help = if !s.error.is_empty() { s.error.clone() }
+        else if use_password { "Use a Fastmail app password with Mail access." }
+        else if fastmail { "Your browser will open to sign in to Fastmail." }
+        else if ms { "Use the client ID from your desktop app registration." }
+        else if advanced { "Use only services you trust with your incoming login." }
+        else { "Check both hosts before connecting. Use :587 for STARTTLS." }
+    center(help, x - 6, y + h - 88, inner + 12, 12, 440, if s.error.is_empty() { f.p.secondary } else { f.p.red })
+    let foot = y + h - 63
+    google_button(mut f, rect(x, foot, 130, 39), if fastmail { "App passwords" } else { "Setup guide" }, "question-circle", .ClientHelp, false)
+    if advanced { google_button(mut f, rect(x + inner - 123, foot, 123, 39), "Done", "", .ClientDetails, true) }
+    else { google_button(mut f, rect(x + inner - 178, foot, 178, 39), if fastmail && !use_password { "Continue in browser" } else if ms { "Continue" } else { "Connect account" }, "", .ClientSubmit, true) }
+    finish_glass(native)
+}

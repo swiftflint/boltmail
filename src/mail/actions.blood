@@ -1,0 +1,251 @@
+namespace boltmail
+
+priv fn change_notice(op: Change) -> str {
+    match op {
+        .Read => "Marked as read", .Unread => "Marked as unread", .Star => "Starred",
+        .Unstar => "Star removed", .Flag => "Marked important", .Unflag => "Importance removed",
+        .Archive => "Archived", .Inbox => "Moved to Inbox", .Spam => "Moved to spam",
+        .Trash => "Moved to trash", .Restore => "Restored from trash"
+    }
+}
+
+priv fn reverse_change(op: Change, flags: Flags) -> Change {
+    match op {
+        .Read => .Unread, .Unread => .Read, .Star => .Unstar, .Unstar => .Star,
+        .Flag => .Unflag, .Unflag => .Flag, .Trash => .Restore, .Restore => .Trash,
+        .Archive | .Inbox | .Spam => if flags.spam { .Spam } else if flags.inbox { .Inbox } else { .Archive }
+    }
+}
+
+priv fn apply_change(mut s: App, index: u64, op: Change, announce: bool) {
+    if index >= s.store.mail.len() { return }
+    dismiss(mut s)
+    change_message(mut s, index, op, announce, true)
+}
+
+// Agent writes can arrive while a different message or dialog is open.
+priv fn change_message(mut s: App, index: u64, op: Change, announce: bool, navigate: bool) {
+    let before = s.store.mail[index].flags
+    let after = changed(before, op)
+    let id = s.store.mail[index].id.clone()
+    if after == before || before.scheduled || before.draft { return }
+    s.store.mail[index].flags = after
+    if announce && (op == .Spam || op == .Inbox && before.spam) {
+        reset_categories(mut s)
+        teach(mut s.prefs.lessons, s.store.mail[index], op == .Spam)
+    }
+    if !s.sample {
+        let job = Job { task: .Modify, id: id.clone(), request: mutation(id, op), before, after }
+        enqueue(mut s, move job)
+    }
+    if announce {
+        notice(mut s, change_notice(op))
+        s.undo_id = id
+        s.undo_flags = before
+        s.undo_change = op
+        if navigate && s.page == .Reader && s.current == index && (op is .Archive | .Inbox | .Spam | .Trash | .Restore | .Unread) {
+            let page = s.reader_return
+            show_page(mut s, page)
+        }
+    }
+    if (op is .Read | .Unread) && s.insights.len() == s.store.mail.len() { count_and_filter(mut s) }
+    else { rebuild_mail(mut s) }
+    note_change(mut s)
+}
+
+priv fn undo_change(mut s: App) {
+    if !s.picks.undo.is_empty() { undo_many(mut s); return }
+    if s.undo_id.is_empty() || s.seconds >= s.toast_end { return }
+    let i = find_mail(s.store.mail, s.undo_id) ?? return
+    let op = reverse_change(s.undo_change, s.undo_flags)
+    let flags = s.undo_flags
+    if !s.undo_label.is_empty() {
+        let label = s.undo_label.clone()
+        let remove = !s.undo_add_label
+        tag_message(mut s, i, label, remove)
+    }
+    if s.undo_change == .Spam || s.undo_change == .Inbox && flags.spam {
+        let id = s.undo_id.clone()
+        s.prefs.lessons.retain { v => v.id != id }
+        if s.undo_filter { teach(mut s.prefs.lessons, s.store.mail[i], false) }
+        reset_categories(mut s)
+    }
+    apply_change(mut s, i, op, false)
+    // Google untrash restores the item first. Restore a previous non-inbox
+    // location separately so archiving an old thread stays reversible.
+    if op == .Restore && !flags.inbox {
+        apply_change(mut s, i, if flags.spam { .Spam } else { .Archive }, false)
+    }
+    notice(mut s, "Undone")
+}
+
+priv fn apply_label(mut s: App, label: u64) {
+    let index = s.current
+    let _ = move_to_label(mut s, index, label)
+}
+
+priv fn move_to_label(mut s: App, index: u64, label: u64) -> str {
+    move_message_to_label(mut s, index, label, true)
+}
+
+priv fn move_message_to_label(mut s: App, index: u64, label: u64, navigate: bool) -> str {
+    if index >= s.store.mail.len() || label >= s.store.labels.len() { return "" }
+    let m = s.store.mail[index]
+    let item = s.store.labels[label]
+    let text = "Moved to ${item.name}"
+    let id = item.id.clone()
+    let before = m.flags
+    let mail_id = m.id.clone()
+    if m.flags.draft || m.flags.scheduled || m.flags.spam || m.flags.trash { return "" }
+    let already = m.labels.contains(id)
+    if already && !m.flags.inbox {
+        if navigate { dismiss(mut s) }
+        return "Already in ${item.name}"
+    }
+    let external = external_client(s.sync.client)
+    if external && fetching(s.sync, .Label, m.id) {
+        notice(mut s, "Waiting for the previous move to finish.")
+        return ""
+    }
+    let undo = if already { "" } else { id.clone() }
+    let prior_labels = if external { m.labels.clone() } else { [] }
+    let job = Job { task: .Label, id: m.id.clone(), aux: undo.clone(), ids: move prior_labels, before: m.flags,
+        after: changed(m.flags, .Archive), request: label_request(m.id, id, true) }
+    if external {
+        s.store.mail[index].labels = [id]
+    } else if !s.store.mail[index].labels.contains(id) {
+        s.store.mail[index].labels.push(id)
+    }
+    s.store.mail[index].flags.inbox = false
+    enqueue(mut s, move job)
+    if navigate {
+        dismiss(mut s)
+        if s.page == .Reader { show_page(mut s, .Mail) }
+    }
+    rebuild_mail(mut s)
+    note_change(mut s)
+    notice(mut s, text)
+    if !external || before.inbox {
+        s.undo_change = .Archive
+        s.undo_id = mail_id
+        s.undo_flags = before
+        s.undo_label = if external { "" } else { undo }
+    }
+    move text
+}
+
+priv fn message_form(m: Mail) -> Form {
+    let body = if m.loaded { m.body.clone() } else { m.snippet.clone() }
+    Form { fields: [body], multiline: 0, paragraph_weight: mail_weight(400) }
+}
+
+// A notification or a scanned plan can outlive the visible page. Resolve
+// the exact Gmail ID, promoting a cached header before opening its body.
+priv fn local_message(mut s: App, id: str, plan: bool) -> Option<u64> needs { Platform } {
+    if find_mail(s.store.mail, id) is .Some(i) {
+        if !can_read_part(s.store.mail[i]) { return .None }
+        return .Some(i)
+    }
+    if !local_mail(s) { return .None }
+    let i = s.library.lookup.get_str(id) ?? return .None
+    let row = s.library.entries[i]
+    if row.removed || (plan && !row.billing) || row.file == 0 || row.flags.spam || row.flags.trash { return .None }
+    let block = library_read(s.library, MAIL_HEADERS + row.file.to_i32())
+    let m = cached_header(block, expand_ref(s.library, i))?
+    reserve_headers(mut s, 1)
+    reserve_mail_slots(mut s, 1, [])
+    let at = s.store.mail.len()
+    s.store.mail.push(move m)
+    if s.insights.len() == at {
+        update_insight(mut s, at)
+        // The header was already counted in the complete local index.
+        filter_mail(mut s)
+    } else { rebuild_mail(mut s) }
+    .Some(at)
+}
+
+priv fn read_message(mut s: App, index: u64) {
+    if index >= s.store.mail.len() { return }
+    for i in 0..s.rows.len() { if s.rows[i] == index { s.selected = i; break } }
+    let navigating = s.page == .Reader
+    s.current = index
+    if s.page != .Reader { s.reader_return = s.page }
+    show_page(mut s, .Reader)
+    if !s.store.mail[index].opened {
+        // Gmail's UNREAD flag can change in other clients or via an agent.
+        // Only opening the reader here grants eligibility for local text sharing.
+        s.store.mail[index].opened = true
+        if local_mail(s) && !s.store.mail[index].flags.unread && index < s.insights.len() {
+            sync_ref(mut s.library, s.store.mail[index], s.insights[index].group, s.unread)
+        }
+        note_change(mut s)
+    }
+    s.form = message_form(s.store.mail[index])
+    reset_reader(mut s, index)
+    if s.store.mail[index].flags.unread { apply_change(mut s, index, .Read, false) }
+    if !s.store.mail[index].loaded { load_full(mut s, index, .None) }
+    start_conversation(mut s, navigating)
+    if navigating { focus_part(mut s) }
+    message_tones(mut s, index)
+}
+
+priv fn file_size(n: u64) -> str {
+    if n < 1024 { return "$n B" }
+    if n < 1048576 { return "${(n + 1023) / 1024} KB" }
+    "${n / 1048576}.${(n % 1048576) * 10 / 1048576} MB"
+}
+
+priv fn safe_filename(raw: str) -> str {
+    let parts = raw.replace("\\", "/").split("/")
+    let name = clean_line(parts[parts.len() - 1]).replace(":", "-")
+    if name.is_empty() || name.starts_with(".") { return "Attachment" }
+    bounded(name, 180)
+}
+
+priv fn attach_file(mut s: App) needs { Window, Platform } {
+    if !can_attach_files(s) { return }
+    if s.draft.attachments.len() >= 8 { s.error = ATTACHMENT_LIMIT; return }
+    let path = choose_file("", false)
+    if !path.is_empty() { attach_paths(mut s, [move path]) }
+}
+
+priv fn save_download(mut s: App, path: str, data: str) needs { std.sys.Fs } {
+    let bytes = unbase64(data) ?? return notice(mut s, "Couldn’t decode the attachment")
+    std.sys.Fs.write_atomic(path, bytes) ?? return notice(mut s, "Couldn’t save the attachment")
+    notice(mut s, "Saved attachment")
+}
+
+priv fn download_file(mut s: App, index: u64) needs { Window, std.sys.Fs } {
+    if s.current >= s.store.mail.len() { return }
+    let m = s.store.mail[s.current]
+    if index >= m.attachments.len() { return }
+    let a = m.attachments[index]
+    if a.size > MAIL_FILE_BYTES { notice(mut s, "Open this large attachment in Gmail"); return }
+    let path = choose_file(safe_filename(a.name), true)
+    if path.is_empty() { return }
+    if !a.data.is_empty() {
+        let data = a.data.clone()
+        save_download(mut s, path, data)
+    } else if !s.sample && !a.id.is_empty() {
+        let url = "$GMAIL/messages/${encode(m.id)}/attachments/${encode(a.id)}?fields=size%2Cdata"
+        let job = Job { task: .Attachment, request: Request { url }, aux: path }
+        enqueue(mut s, move job)
+    } else { notice(mut s, "No attachment data available") }
+}
+
+priv fn set_link(mut s: App, url: str) {
+    if https_host(url).is_none() {
+        notice(mut s, "This link can’t be opened safely")
+        return
+    }
+    s.url = url.clone()
+    s.popup = .ConfirmLink
+    s.menu_choice = -1
+}
+
+priv fn open_external(mut s: App) needs { Window } {
+    dismiss(mut s)
+    if s.sample { notice(mut s, "External links stay offline in the sample account"); return }
+    if https_host(s.url).is_none() || Window.link(s.url) == 0 { notice(mut s, "Couldn’t open this link") }
+    s.url = ""
+}

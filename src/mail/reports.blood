@@ -1,0 +1,149 @@
+namespace boltmail
+
+// RFC 3464 / 8098. Only machine-readable parts of an authenticated
+// multipart/report can change status. Fail closed on ambiguous fields.
+priv fn report_field(block: str, key: str) -> str {
+    let value = ""
+    let seen = false
+    for line in block.split("\n") {
+        let p = line.split_once(":") ?? continue
+        if !p.before.eq_ignore_ascii_case(key) { continue }
+        if seen { return "" }
+        seen = true
+        value = p.after.trim()
+    }
+    value
+}
+
+priv fn report_text(part: std.json.Cursor) -> str {
+    let body = sub(part, "body")
+    let data = sub(body, "data").as_str_raw() ?? return ""
+    if data.len() > 65536 { return "" }
+    let text = text_part(body) ?? return ""
+    text.replace("\r\n", "\n").replace("\n\t", " ").replace("\n ", " ")
+}
+
+// Gmail may represent a machine-readable MIME part as raw data or
+// already parsed headers. Only take fields belonging to the report.
+priv fn report_headers(part: std.json.Cursor) -> str {
+    let rows = sub(part, "headers")
+    let result = ""
+    while (rows.next_elem() ?? .None) is .Some(h) {
+        let name = field(h, "name").ascii_lower_str()
+        if name != "original-message-id" && name != "message-id" && name != "action" &&
+            name != "status" && name != "final-recipient" && name != "disposition" { continue }
+        let value = field(h, "value").trim()
+        if value.contains("\n") || value.contains("\r") || value.len() > 1024 || result.len() > 8192 { return "" }
+        result.push("$name: $value\n")
+    }
+    move result
+}
+
+priv fn report_body(part: std.json.Cursor) -> str {
+    let raw = report_text(part)
+    if !raw.is_empty() { return raw }
+    let nested = sub(part, "parts")
+    let block = report_headers(part)
+    // A message block and a single recipient block. More would be
+    // ambiguous for a single-recipient send.
+    for i in 0..3 {
+        let section = (nested.next_elem() ?? .None) ?? break
+        if i == 2 { return "" }
+        block.push(report_headers(section))
+    }
+    move block
+}
+
+priv fn report_original(part: std.json.Cursor) -> str {
+    let nested = sub(part, "parts")
+    if (nested.next_elem() ?? .None) is .Some(message) {
+        let mid = report_field(report_headers(message), "message-id")
+        if (nested.next_elem() ?? .None).is_some() { return "" }
+        return mid
+    }
+    let raw = report_text(part)
+    let end = raw.find("\n\n") ?? raw.len()
+    report_field(raw[0..end], "message-id")
+}
+
+priv fn reporting_server(address: str, target: str) -> bool {
+    let addr = address.ascii_lower_str()
+    if addr == "mailer-daemon@googlemail.com" || addr == "mailer-daemon@gmail.com" ||
+        addr == "mailer-daemon@google.com" { return true }
+    let domain = (target.rsplit_once("@") ?? return false).after.ascii_lower_str()
+    addr == "postmaster@$domain" || addr == "mailer-daemon@$domain"
+}
+
+priv fn disposition_displayed(raw: str) -> bool {
+    let parts = raw.ascii_lower_str().split_once(";") ?? return false
+    let mode = parts.before.trim()
+    if mode != "manual-action/mdn-sent-manually" && mode != "manual-action/mdn-sent-automatically" &&
+        mode != "automatic-action/mdn-sent-automatically" && mode != "automatic-action/mdn-sent-manually" { return false }
+    parts.after.trim() == "displayed"
+}
+
+priv fn observe_report(mut s: App, m: Mail, payload: std.json.Cursor) {
+    if !m.report || s.receipts.book.items.is_empty() || !receipt_source(m) ||
+        !field(payload, "mimeType").eq_ignore_ascii_case("multipart/report") { return }
+    let stamp = report_time(s, m)
+    if stamp <= 0 { return }
+    let parts = sub(payload, "parts")
+    let block = ""
+    let original = ""
+    let disposition = false
+    let global = false
+    let seen_original = false
+    for i in 0..8 {
+        let part = (parts.next_elem() ?? .None) ?? break
+        let kind = field(part, "mimeType").ascii_lower_str()
+        if kind == "message/delivery-status" || kind == "message/disposition-notification" ||
+            kind == "message/global-delivery-status" || kind == "message/global-disposition-notification" {
+            if !block.is_empty() { return }
+            global = kind.starts_with("message/global-")
+            disposition = kind.ends_with("disposition-notification")
+            block = report_body(part)
+            if block.is_empty() { return }
+        } else if kind == "message/rfc822" || kind == "text/rfc822-headers" ||
+            kind == "message/global" || kind == "message/global-headers" {
+            if seen_original { return }
+            seen_original = true
+            original = report_original(part)
+        }
+    }
+    if block.is_empty() { return }
+    let mid = report_field(block, "original-message-id")
+    if mid.is_empty() && !disposition { mid = original.clone() }
+    if !valid_mid(mid) || (!original.is_empty() && original != mid) { return }
+    let final_address = report_field(block, "final-recipient").split_once(";") ?? return
+    let kind = final_address.before.trim()
+    if !kind.eq_ignore_ascii_case("rfc822") && !(global && kind.eq_ignore_ascii_case("utf-8")) { return }
+    let recipient = final_address.after.trim()
+    let changed = false
+    for r in mut s.receipts.book.items {
+        if r.recipient.is_empty() || stamp + 300 < r.accepted || r.mid != mid || !recipient.eq_ignore_ascii_case(r.recipient) { continue }
+        let at = std.num.max(stamp, r.accepted)
+        if disposition {
+            if !r.asked || !m.address.eq_ignore_ascii_case(r.recipient) ||
+                !disposition_displayed(report_field(block, "disposition")) ||
+                (r.displayed > 0 && r.displayed <= at) { return }
+            r.displayed = at
+        } else {
+            if !reporting_server(m.address, r.recipient) { return }
+            let action = report_field(block, "action").ascii_lower_str()
+            let status = report_field(block, "status")
+            let code = status.split(".")
+            if code.len() != 3 { return }
+            for n in code {
+                if n.is_empty() || n.len() > 3 { return }
+                for c in n.chars() { if c < 48 || c > 57 { return } }
+            }
+            if action == "delivered" && status.starts_with("2.") && r.delivered < at { r.delivered = at }
+            else if action == "failed" && status.starts_with("5.") && r.failed < at { r.failed = at }
+            else if action == "delayed" && status.starts_with("4.") && r.delayed < at { r.delayed = at }
+            else { return }
+        }
+        changed = true
+        break
+    }
+    if changed { s.receipts.changed = true; note_change(mut s) }
+}

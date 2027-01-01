@@ -1,0 +1,209 @@
+namespace boltmail
+
+priv extern service Replay {
+    fn wait(ms: i32) = "bm_replay_wait"
+    fn resident_peak() -> i64 = "bm_replay_peak"
+}
+
+// A local, reproducible import benchmark. Exercise the normal mixed inbox,
+// IMAP parser, authenticated disk cache, folder counts and final REST list.
+// --wire uses a loopback TLS fixture and synthetic REST latency. Neither
+// benchmark connects to Google or loads any user credentials.
+priv fn bulk_fixture(mut data: str, folder: u64, seq: u64) {
+    let count = [99000u64, 600, 400]
+    let base = [0u64, 99000, 99600]
+    let n = base[folder] + count[folder] - seq
+    let gid = 1800000000000000000u64 + n
+    let labels = if folder == 0 { "\\Inbox" } else if folder == 1 { "\\Spam" } else { "\\Trash" }
+    let stamp = 50000000i64 - n.to_i64()
+    let day = std.time.civil_from_days(day_of(stamp))
+    let date = "${two(day.day.to_i64())}-${std.time.month_short(day.month)}-${day.year} ${clock_text(stamp)}:00 +0000"
+    let raw = "From: Sam <sam@example.test>\r\nTo: Reader <reader@example.test>\r\nSubject: Message $n\r\n"
+    raw.push("Message-ID: <$gid@example.test>\r\nAuthentication-Results: mx.google.com; dkim=pass header.i=@example.test; dmarc=pass\r\n")
+    raw.push("Content-Type: multipart/alternative; boundary=example\r\n\r\n")
+    data.push("* $seq FETCH (X-GM-THRID $gid X-GM-MSGID $gid X-GM-LABELS ($labels) FLAGS (\\Seen) INTERNALDATE \"$date\" ")
+    data.push("BODY[HEADER.FIELDS (FROM TO SUBJECT MESSAGE-ID AUTHENTICATION-RESULTS CONTENT-TYPE)] {${raw.len()}}\r\n$raw)\r\n")
+}
+
+priv fn bulk_key(n: u64) -> str {
+    let gid = 1800000000000000000u64 + n
+    gmail_hex("$gid") ?? ""
+}
+
+// Replace the desktop's interruptible wait only inside this replay. Use
+// the same CPU clock, deadline and page boundaries as a real backfill.
+priv fn replay_index_turn(mut budget: IndexBudget) needs { Platform, Replay } {
+    loop {
+        begin_index_turn(mut budget)
+        if index_ready(mut budget) { return }
+        Replay.wait(std.num.max(1, budget.resume - Platform.millis()).to_i32())
+    }
+}
+
+priv fn measure_bulk(wire: bool, paced: bool) -> u8 needs { std.sys.Stdio, Platform, Network, Replay } {
+    let key = random_key() ?? return import_failed("bulk cache key")
+    if !open_storage(key) { return import_failed("bulk encrypted cache") }
+    let account = "reader@example.test"
+    let s = import_account(account, key, 100000)
+    s.sync.imap = true
+    s.sync.verified = true
+    let total = 100000u64
+    let ranges = 0u64
+    let verified = 0u64
+    let bytes = 0u64
+    let worst = 0i64
+    let work = 0i64
+    let restored = false
+    let restart_ms = 0i64
+    let resumed_at = 0i64
+    let predicted = 0i64
+    let started = Platform.millis()
+    let cpu = Platform.cpu_micros()
+    start_import(mut s, "100", total, true)
+    while !s.library.book.complete {
+        if !s.seed.issue.is_empty() { return import_failed(s.seed.issue) }
+        s.sync.background.retain { j => seed_job(j) }
+        s.sync.pending.retain { j => seed_job(j) }
+        let phase = s.seed.bulk.phase
+        if phase != .Idle {
+            let folder = s.library.book.bulk_folder
+            let data = ""
+            if wire {
+                s.sync.email = account.clone()
+                s.sync.token = "replay"
+                if !submit_bulk(s) { return import_failed("submitting to loopback") }
+                while Network.imap_status() == 0 { Replay.wait(2) }
+                let status = Network.imap_status()
+                if status != 200 { return import_failed("loopback returned $status") }
+                data = bulk_collect(status) ?? return import_failed("empty loopback response")
+                if phase == .Fetch { ranges += 1 }
+            } else if phase == .List {
+                data.push("* LIST (\\All) \"/\" \"All Mail\"\r\n* LIST (\\Junk) \"/\" \"Spam\"\r\n* LIST (\\Trash) \"/\" \"Trash\"\r\n")
+            } else if phase == .Examine {
+                let count = [99000u64, 600, 400]
+                data.push("* ${count[folder]} EXISTS\r\n* OK [UIDVALIDITY 9] ready\r\n")
+            } else {
+                if s.seed.bulk.low == 0 || s.seed.bulk.high < s.seed.bulk.low || ranges > 500 {
+                    return import_failed("invalid bulk range")
+                }
+                for seq in s.seed.bulk.low..s.seed.bulk.high + 1 { bulk_fixture(mut data, folder, seq) }
+                ranges += 1
+            }
+            bytes += data.len()
+            if paced && s.seed.background && phase == .Fetch { replay_index_turn(mut s.index_budget) }
+            let begin = Platform.millis()
+            let _ = advance_index_time(mut s, begin)
+            bulk_result(mut s, 200, move data)
+            let elapsed = Platform.millis() - begin
+            worst = std.num.max(worst, elapsed)
+            work += elapsed
+            while s.seed.bulk.window.left > 0 {
+                if paced && s.seed.background { replay_index_turn(mut s.index_budget) }
+                begin = Platform.millis()
+                let _ = advance_index_time(mut s, begin)
+                bulk_slice(mut s)
+                elapsed = Platform.millis() - begin
+                worst = std.num.max(worst, elapsed)
+                work += elapsed
+            }
+            if !restored && s.library.book.count >= 25000 {
+                let count = s.library.book.count
+                let before = s.library.book.bulk_next
+                let before_ms = s.library.book.index_ms
+                let closed = Platform.millis()
+                s = import_account(account, key, s.seconds)
+                s.sync.verified = true
+                s.sync.imap = true
+                if !restore_library(mut s) || !open_imported_mail(mut s) ||
+                    s.library.book.count != count || s.library.book.bulk_next != before || before + count != 99000 {
+                    return import_failed("resuming the exact encrypted bulk checkpoint")
+                }
+                if before_ms <= 0 || s.library.book.index_ms != before_ms { return import_failed("restoring elapsed time") }
+                restart_ms = Platform.millis() - closed
+                start_import(mut s, "100", total, false)
+                restored = true
+                resumed_at = Platform.millis()
+                predicted = index_seconds_left(s)
+                if wire && predicted <= 0 { return import_failed("restoring the remaining time forecast") }
+                std.sys.Stdio.eprintln("Restored $count indexed messages at sequence $before with $predicted seconds remaining.")
+            }
+            continue
+        }
+        let job = next_request(mut s) ?? {
+            if s.seed.wake > s.seconds { s.seconds = s.seed.wake; wake_import(mut s); continue }
+            return import_failed("bulk import stalled")
+        }
+        if wire { Replay.wait(250) }
+        let _ = advance_index_time(mut s, Platform.millis())
+        spend_mail(mut s, job)
+        if job.task == .Labels { import_response(mut s, job, r#"{"labels":[]}"#); continue }
+        if job.task == .Folder && job.folder == .Drafts { import_response(mut s, job, "{}"); continue }
+        if job.task == .Folder {
+            let first = s.seed.inbox_first
+            let start = std.num.parse_u64(s.library.book.page) ?? 0
+            let end = if first { 35u64 } else { std.num.min(start + 500, total) }
+            let data = "{\"messages\":["
+            for n in start..end {
+                if n != start { data.push(",") }
+                let id = bulk_key(n)
+                data.push("{\"id\":\"$id\",\"threadId\":\"$id\"}")
+            }
+            data.push("]")
+            if !first && end < total { data.push(",\"nextPageToken\":\"$end\"") }
+            data.push("}")
+            if !first { verified += 1 }
+            import_response(mut s, job, data)
+            if wire && verified == 100 {
+                let left = index_seconds_left(s)
+                if left <= 0 { return import_failed("missing forecast during final verification") }
+                std.sys.Stdio.eprintln("Halfway through verification with $left seconds remaining.")
+            }
+            continue
+        }
+        if job.task != .Batch || !s.seed.inbox_first || job.ids.len() != 35 {
+            return import_failed("unexpected metadata GET at ${s.library.book.count}")
+        }
+        let data = ""
+        for n in 0..35 {
+            data.push("--batch\r\nContent-Type: application/http\r\n\r\nHTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n")
+            data.push(import_message(job.ids[n], n))
+            data.push("\r\n")
+        }
+        data.push("--batch--")
+        import_response(mut s, job, data)
+        if s.rows.len() != 35 || !s.seed.background { return import_failed("bulk first inbox") }
+    }
+    let ready = Platform.millis()
+    if !restored || s.library.book.count != total || verified != 200 || s.library.order.len() != 99000 || s.counts.inbox != 35 ||
+        s.counts.spam != 600 || s.library.book.offline == 0 { return import_failed("verified folder totals ${s.library.book.count} inbox ${s.counts.inbox}, spam ${s.counts.spam}, offline ${s.library.book.offline}, $verified API pages") }
+    std.sys.Stdio.eprintln("Indexed $total headers in $ranges ranges ($bytes bytes) and verified $verified API pages.")
+    let measured = s.library.book.index_ms
+    let used = Platform.cpu_micros() - cpu
+    if cpu >= 0 && used > 0 { std.sys.Stdio.eprintln("Process CPU ${used/1000}ms including the fixture and restart. Paced $paced.") }
+    if wire { std.sys.Stdio.eprintln("After restart: forecast ${predicted}s, observed ${ready - resumed_at}ms.") }
+    if measured > ready - started || ready - started - restart_ms > measured + 1000 {
+        return import_failed("elapsed time disagrees with the independent stopwatch")
+    }
+    std.sys.Stdio.eprintln("Active indexing ${measured}ms. Restart ${restart_ms}ms.")
+    let mode = if wire { "Loopback TLS" } else { "Local" }
+    std.sys.Stdio.eprintln("$mode wall time ${ready-started}ms including fixture generation, checkpoint restart and verification. Bulk processing ${work}ms, slowest desktop slice ${worst}ms.")
+    s = import_account(account, key, s.seconds)
+    if !restore_library(mut s) || !s.library.book.complete || s.library.book.index_ms != measured {
+        return import_failed("restoring completed bulk library and elapsed time")
+    }
+    rebuild_mail(mut s)
+    for n in 0..total {
+        let i = s.library.lookup.get_str(bulk_key(n)) ?? return import_failed("missing $n")
+        let row = s.library.entries[i]
+        if (row.body > 0) != (n < RECENT_BODIES) || row.flags.spam != (n >= 99000 && n < 99600) ||
+            row.flags.trash != (n >= 99600) { return import_failed("wrong metadata at $n") }
+    }
+    for p in [0u64, 80, 999, 2019, 2828] {
+        go_to_mail_page(mut s, p)
+        if !read_local_page(mut s) || s.rows.is_empty() || s.store.mail[s.rows[0]].id != bulk_key(p * 35) {
+            return import_failed("reading indexed page $p")
+        }
+    }
+    std.sys.Stdio.eprintln("Reopened and checked all $total IDs, body pointers and folder flags in ${Platform.millis()-ready}ms.")
+    0
+}

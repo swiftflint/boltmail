@@ -1,0 +1,155 @@
+namespace boltmail
+
+priv const PICKER_SLOTS: i64 = 8
+priv const PICKER_STEP: i64 = 15
+
+priv struct WhenPicker {
+    field: u64 = 0, time: bool = false, initial: i64 = 0, cursor: i64 = 0, top: i64 = 0
+}
+
+// Include a typed or provider-supplied minute as an extra row. Opening the
+// chooser and pressing Return must never round an existing time.
+priv fn picker_slot_count(p: WhenPicker) -> i64 {
+    DAY / PICKER_STEP + (if p.initial % PICKER_STEP == 0 { 0 } else { 1 })
+}
+
+priv fn picker_slot(p: WhenPicker, minute: i64) -> i64 {
+    minute / PICKER_STEP + (if p.initial % PICKER_STEP != 0 && minute >= p.initial { 1 } else { 0 })
+}
+
+priv fn picker_minute(p: WhenPicker, slot: i64) -> i64 {
+    let extra = p.initial / PICKER_STEP + 1
+    if p.initial % PICKER_STEP == 0 || slot < extra { return slot * PICKER_STEP }
+    if slot == extra { return p.initial }
+    (slot - 1) * PICKER_STEP
+}
+
+priv fn open_when_picker(mut s: App, field: u64) {
+    let pick = WhenPicker { field }
+    if s.page == .Calendar {
+        pick.cursor = s.day
+    } else if s.page == .Edit && field >= 1 && field <= 4 && s.form.fields.len() == 8 {
+        pick.time = field == 2 || field == 4
+        if pick.time && s.editing.all_day { return }
+        let text = s.form.fields[field]
+        pick.cursor = if pick.time { clock_key(text) ?? 540 } else { date_key(text) ?? s.day }
+    } else if s.popup == .Schedule && field <= 1 && s.schedule.fields.len() == 2 {
+        pick.time = field == 1
+        let text = s.schedule.fields[field]
+        pick.cursor = if pick.time { clock_key(text) ?? 540 } else { date_key(text) ?? day_of(s.now) + 1 }
+    } else { return }
+    pick.initial = pick.cursor
+    if pick.time {
+        pick.top = std.num.clamp(picker_slot(pick, pick.cursor) - 3, 0, picker_slot_count(pick) - PICKER_SLOTS)
+    } else { pick.cursor = std.num.clamp(pick.cursor, -25567, 106750) }
+    s.picker = move pick
+    s.popup = .Picker
+}
+
+priv fn close_when_picker(mut s: App) {
+    s.popup = if s.page == .Compose { .Schedule } else { .None }
+    s.picker = WhenPicker {}
+}
+
+priv fn move_picker_month(mut picker: WhenPicker, by: i64) {
+    picker.cursor = std.num.clamp(shift_month(picker.cursor, by), -25567, 106750)
+}
+
+priv fn scroll_picker(mut picker: WhenPicker, by: i64) {
+    picker.top = std.num.clamp(picker.top + by, 0, picker_slot_count(picker) - PICKER_SLOTS)
+    let slot = std.num.clamp(picker_slot(picker, picker.cursor), picker.top, picker.top + PICKER_SLOTS - 1)
+    picker.cursor = picker_minute(picker, slot)
+}
+
+priv fn when_key(mut s: App, key: i64) -> Action {
+    let current = s.picker.cursor
+    if key == 13 || key == 32 { return .ChooseWhen(current) }
+    if s.picker.time {
+        let first = picker_slot(s.picker, current)
+        let last = picker_slot_count(s.picker) - 1
+        let next = match key {
+            UP => first - 1, DOWN => first + 1,
+            LEFT | PAGE_UP => first - 4, RIGHT | PAGE_DOWN => first + 4,
+            HOME => 0, END => last, _ => return .None
+        }
+        let slot = std.num.clamp(next, 0, last)
+        s.picker.cursor = picker_minute(s.picker, slot)
+        s.picker.top = std.num.clamp(s.picker.top, slot + 1 - PICKER_SLOTS, slot)
+    } else {
+        let next = match key {
+            UP => current - 7, DOWN => current + 7, LEFT => current - 1, RIGHT => current + 1,
+            PAGE_UP => shift_month(current, -1), PAGE_DOWN => shift_month(current, 1),
+            HOME => month_start(current), END => shift_month(month_start(current), 1) - 1,
+            116 => day_of(s.now), _ => return .None
+        }
+        s.picker.cursor = std.num.clamp(next, -25567, 106750)
+    }
+    .None
+}
+
+priv fn set_when_field(mut form: Form, i: u64, value: str, step: u64) {
+    if form.fields[i] == value { return }
+    focus_field(mut form, i, true)
+    replace_selection(mut form, value)
+    if form.step > step + 1 { form.edits[form.step - 1].chained = true }
+}
+
+priv fn field_minute(form: Form, i: u64, all_day: bool) -> Option<i64> {
+    local_stamp(form.fields[i], if all_day { "00:00" } else { form.fields[i + 1].clone() })
+}
+
+// Preserve the duration for start edits. End edits remain independent, including
+// the last inclusive date in all-day mode. Invalid typed fields stay editable.
+priv fn set_event_when(mut form: Form, all_day: bool, field: u64, value: i64) {
+    let old_start = field_minute(form, 1, all_day)
+    let old_end = field_minute(form, 3, all_day)
+    let step = form.step
+    if field == 1 || field == 3 {
+        set_when_field(mut form, field, iso(value), step)
+    } else {
+        set_when_field(mut form, field, clock_text(value), step)
+        if day_of(value) != 0 && date_key(form.fields[field - 1]) is .Some(day) {
+            set_when_field(mut form, field - 1, iso(day + day_of(value)), step)
+        }
+    }
+    if field <= 2 && old_start is .Some(start) && old_end is .Some(end) &&
+        end >= start && field_minute(form, 1, all_day) is .Some(next) {
+        let until = next + end - start
+        set_when_field(mut form, 3, iso(day_of(until)), step)
+        if !all_day { set_when_field(mut form, 4, clock_text(until), step) }
+    }
+    focus_field(mut form, field, true)
+}
+
+priv fn adjust_date(mut s: App, step: i64) -> bool {
+    let i = s.form.focus
+    if i < 1 || i > 4 || s.form.fields.len() != 8 { return false }
+    let next = if i == 1 || i == 3 {
+        let day = date_key(s.form.fields[i]) ?? return false
+        day + step
+    } else {
+        let time = clock_key(s.form.fields[i]) ?? return false
+        time + PICKER_STEP * step
+    }
+    set_event_when(mut s.form, s.editing.all_day, i, next)
+    true
+}
+
+priv fn apply_when_picker(mut s: App, value: i64) {
+    if s.popup != .Picker { return }
+    let field = s.picker.field
+    let time = s.picker.time
+    close_when_picker(mut s)
+    s.error = ""
+    if s.page == .Calendar {
+        s.day = value
+        navigate_calendar(mut s)
+    } else if s.page == .Edit && s.form.fields.len() == 8 && field >= 1 && field <= 4 {
+        set_event_when(mut s.form, s.editing.all_day, field, value)
+    } else if s.page == .Compose && s.schedule.fields.len() == 2 && field <= 1 {
+        let text = if time { clock_text(value) } else { iso(value) }
+        let step = s.schedule.step
+        set_when_field(mut s.schedule, field, text, step)
+        focus_field(mut s.schedule, field, true)
+    }
+}

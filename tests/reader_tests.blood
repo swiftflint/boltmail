@@ -1,0 +1,232 @@
+namespace boltmail
+
+test "HTML becomes inert text with useful links and no tracking pixels" {
+    let content = Content {}
+    read_html(r#"<html><style>body{display:none}</style><p>Tom &amp; Zoë</p><script>doSomething()</script><a href='https://shop.example/order'>Track</a><img src="https://beacon.example/"><a href='javascript:x'>Bad</a><script type="application/ld+json">{"@type":"Order"}</script></html>"#, mut content)
+    assert content.rich.contains("Tom & Zoë")
+    assert !content.rich.contains("display") && !content.rich.contains("doSomething")
+    assert content.links.len() == 1 && content.links[0] == "https://shop.example/order"
+    assert content.blocked == 1
+    assert content.schema.len() == 1
+}
+
+test "both MIME alternatives yield text, order metadata and attachment references" {
+    let content = Content {}
+    let c = std.json.Cursor.new(r#"{"parts":[{"mimeType":"text/plain","body":{"data":"SGVsbG8"}},{"mimeType":"text/html","body":{"data":"PHA-SGk8L3A-"}},{"mimeType":"application/pdf","filename":"a.pdf","body":{"attachmentId":"att","size":459}}]}"#)
+    read_payload(c, mut content, 0)
+    assert content.plain == "Hello" && content.rich == "Hi"
+    assert content.attachments.len() == 1 && content.attachments[0].size == 459
+}
+
+test "decode RFC 2047 headers without breaking non-ASCII names" {
+    let (name, address) = parse_sender("=?UTF-8?Q?Zo=C3=AB_Lea?= <z@example.com>")
+    assert name == "Zoë Lea" && address == "z@example.com"
+    let s = "Fête de Noël Fête de Noël Fête de Noël Fête de Noël"
+    assert decoded_header(encoded_subject(s)) == s
+}
+
+test "HTML reader skips large mixed-case non-text blocks without following attribute lookalikes" {
+    let c = Content {}
+    read_html(r#"<sTyLe media="all">body { color: red } </styles> still hidden </STYLE><ScRIpt
+type = 'APPLICATION/LD+JSON'>{"@type":"ParcelDelivery"}</sCRipt><iMg src="https://pixel.test/foo?q=2>1"><A title=" href='https://wrong.test/'" HREF = "https://shop.test/track?a=1&amp;b=2">Status</A>"#, mut c)
+    assert c.rich == "Status"
+    assert c.links == ["https://shop.test/track?a=1&b=2"]
+    assert c.blocked == 1
+    assert c.schema == [r#"{"@type":"ParcelDelivery"}"#]
+}
+
+test "text body decoding accepts padded, unpadded and JSON-escaped base64url and rejects malformed data" {
+    assert text_part(std.json.Cursor.new(r#"{"data":"SGk="}"#)) == .Some("Hi")
+    assert text_part(std.json.Cursor.new(r#"{"data":"SGk"}"#)) == .Some("Hi")
+    assert text_part(std.json.Cursor.new(r#"{"data":"SGk\u003d"}"#)) == .Some("Hi")
+    assert text_part(std.json.Cursor.new(r#"{"data":"____"}"#)).is_none()
+    assert text_part(std.json.Cursor.new(r#"{"data":"oops!"}"#)).is_none()
+    assert text_part(std.json.Cursor.new(r#"{"data":false}"#)).is_none()
+}
+
+test "formatted message preserves nested native link ranges, paragraphs, headings and privacy" {
+    let c = Content {}
+    read_html(r#"<div style="display: none">Preview only</div> <h2>Café 👋</h2><p>Please <a href="https://studio.example/review?a=1&amp;b=2"><b>review it</b> today</a>!</p><p>Thank you.</p><img width="1" height="1" src="https://log.example/pixel"><img src="https://i.example/image" alt="The proof" width="520">"#, mut c)
+    assert c.rich == "Café 👋\n\nPlease review it today!\n\nThank you."
+    assert c.spans.len() == 3 && c.spans[0].style == TITLE_TEXT
+    let strong = c.spans[1]
+    assert c.rich[strong.start..strong.end] == "review it" && strong.style == BOLD_TEXT
+    assert strong.link == 1 && c.spans[2].link == 1 && c.links[0] == "https://studio.example/review?a=1&b=2"
+    assert c.blocked == 2 && c.pictures.len() == 1 && c.pictures[0].at == c.rich.len()
+    assert c.pictures[0].alt == "The proof" && c.pictures[0].width == 520
+    let bait = Content {}
+    read_html(r#"<a href="https://scam.example/"><span><strong>https://bank.example/</strong></span></a>"#, mut bait)
+    assert bait.misleading_link
+}
+
+test "formatted message uses the matching MIME alternative and embedded photo without duplicating text" {
+    let markup = r#"<p>Hi</p><img src="cid:picture"><p><a href="https://mail.example/">Meet here</a></p>"#
+    let encoded = std.enc.base64_str(markup, .UrlNoPad)
+    let json = r#"{"id":"a","payload":{"parts":[{"mimeType":"text/plain","body":{"data":"SGVsbG8"}},{"mimeType":"image/png","headers":[{"name":"Content-ID","value":"<picture>"}],"body":{"attachmentId":"photo","size":524000}},{"mimeType":"text/html","body":{"data":"#
+    json.push(quote(encoded))
+    json.push("}}]}}")
+    let received = parse_gmail(std.json.Cursor.new(json), 0, true) ?? return assert_failed()
+    let m = received.mail
+    assert m.body == "Hi\n\nMeet here" && m.links == ["https://mail.example/"]
+    assert m.spans.len() == 1 && m.body[m.spans[0].start..m.spans[0].end] == "Meet here"
+    assert m.pictures.len() == 1 && m.pictures[0].part == 1 && m.pictures[0].at == 2
+    assert m.attachments[0].id == "photo"
+}
+
+test "plain native links ignore prose punctuation while preserving balanced URL parentheses" {
+    let urls: Vec<str> = []
+    let spans: Vec<MailSpan> = []
+    let text = "Zoë (https://mail.example/path_(test)), again https://mail.example/path_(test)."
+    plain_links(text, mut urls, mut spans)
+    assert urls == ["https://mail.example/path_(test)"]
+    assert spans.len() == 2 && spans[0].link == spans[1].link
+    for span in spans { assert text[span.start..span.end] == urls[0] }
+}
+
+test "a Gmail image response cannot be adopted by a different reader or converted into a remote link" {
+    let s = App { store: sample_account(29001080), page: .Reader }
+    s.store.mail[0].pictures.push(MailPicture { at: 0, part: 1 })
+    s.store.mail[0].attachments.push(Attachment { name: "test.jpg", mime: "image/jpeg", id: "img", size: 2521 })
+    s.reader.images.push(ImageSize { requested: true })
+    s.media = ReaderMedia { generation: 7, owner: "m0", awaiting: true }
+    s.reader.media_id = 7
+    let job = image_request(s.store.mail[0], 0, 7) ?? return assert_failed()
+    assert job.request.url == "$GMAIL/messages/m0/attachments/img?fields=size%2Cdata"
+    assert current_image(s, job)
+    s.reader.media_id = 8
+    missing_image(mut s, job)
+    assert !current_image(s, job) && s.reader.images[0].width == 0
+    s.reader.media_id = 7
+    s.current = 1
+    assert !current_image(s, job)
+    s.current = 0
+    s.store.mail[0].attachments[0].size = 2097153
+    assert image_request(s.store.mail[0], 0, 7).is_none()
+}
+
+test "image placement moves paragraphs without reflowing or losing selection anchors" {
+    let m = sample_message("demo", "T", "t@example.com", "", "", "Hi\nThere", 0, false, false)
+    m.pictures.push(MailPicture { at: 2 })
+    let lines: Vec<TextLine> = [TextLine { start: 0, end: 2 }, TextLine { start: 3, end: 8 }]
+    let r = Reader {}
+    r.layout.rows.push(ReadingRow { y: 0, natural: 0, height: 26, first: 0, end: 1, quote: false })
+    r.layout.rows.push(ReadingRow { y: 26, natural: 26, height: 26, first: 1, end: 2, quote: false })
+    r.images.push(ImageSize { width: 800, height: 500 })
+    place_images(mut r, lines, m, 400)
+    assert r.layout.images[0].w == 400 && r.layout.images[0].h == 250
+    assert r.layout.rows[1].y == 300 && r.layout.height == 326
+    r.layout.reflow = true
+    place_images(mut r, lines, m, 400)
+    assert r.layout.rows[1].y == 300 && r.layout.height == 326
+}
+
+test "authenticated LinkedIn navigation and portraits share a stable layout with no tracking requests" {
+    let c = Content {}
+    read_html(r#"<a href="https://www.linkedin.com/messaging/"><img src="https://media.licdn.com/m" alt="Messaging icon"></a><a href="https://www.linkedin.com/mynetwork/"><img src="https://media.licdn.com/n" alt="Mynetwork icon"></a><a href="https://www.linkedin.com/in/sam/"><img src="https://media.licdn.com/s" alt="Sam Porter’s Profile Picture"></a><div>Sam Porter</div><div>Designer</div><img src="https://tracker.test/open" width="1" height="1">"#, mut c)
+    let m = Mail { id: "in1", sender: "Sam Porter", address: "invitations@linkedin.com", subject: "I want to connect",
+        when: 1, verified: true, pictures: move c.pictures, links: move c.links, body: move c.rich }
+    identify_pictures(mut m)
+    assert m.pictures.len() == 3 && m.pictures[0].icon == "envelope" && m.pictures[1].icon == "users"
+    assert m.pictures[2].portrait == "Sam Porter" && m.pictures[2].echo && has_external_images(m)
+    let r = Reader { images: [ImageSize {}, ImageSize {}, ImageSize {}] }
+    r.layout.rows.push(ReadingRow { y: 0, natural: 0, height: 26, first: 0, end: 1, quote: false, face: 3 })
+    let lines: Vec<TextLine> = [TextLine { start: 0, end: 10 }]
+    place_images(mut r, lines, m, 380)
+    assert r.layout.images[0].y == r.layout.images[1].y && r.layout.images[0].x != r.layout.images[1].x
+    let y = r.layout.rows[0].y
+    assert !r.layout.images[2].decoded && !r.layout.images[2].caption
+    r.images[2] = ImageSize { width: 64, height: 64 }
+    r.layout.reflow = true
+    place_images(mut r, lines, m, 380)
+    assert r.layout.rows[0].y == y && r.layout.images[2].decoded && r.layout.images[2].w == 42
+}
+
+test "linked social icons and native invitation controls require matching senders and destinations" {
+    let m = review_fixture(r#"<a href="https://www.linkedin.com/mynetwork/accept/">Accept</a><br><a href="https://www.linkedin.com/in/test/">View profile</a>"#)
+    m.address = "invitations@linkedin.com"
+    assert inline_group(m, 0, 0).is_none()
+    m.verified = true
+    let buttons = inline_group(m, 0, 0) ?? return assert_failed()
+    assert buttons.connect && buttons.items.len() == 2 && buttons.items[1].link == 2
+    m.links[1] = "https://linkedin.com.example.test/in/test/"
+    m.pictures.push(MailPicture { at: 0, link: 2, source: "https://example.test/a", alt: "Messages icon" })
+    identify_pictures(mut m)
+    assert inline_group(m, 0, 0).is_none() && m.pictures[0].icon.is_empty()
+    assert link_caption(m.pictures[0]) == "Messages"
+}
+
+test "automatic remote pictures are scoped to one open safe message and blocked on a late spam warning" {
+    let s = App { page: .Reader, sample: false }
+    let m = example_mail()
+    m.loaded = true
+    s.store.mail.push(m.clone())
+    s.insights.push(Insight { group: .Personal })
+    assert s.prefs.remote_images && remote_allowed(s, m)
+    s.page = .Mail
+    assert !remote_allowed(s, m)
+    s.page = .Reader
+    m.id = "unrelated"
+    assert !remote_allowed(s, m)
+    m.id = "p1"
+    m.flags.spam = true
+    assert !remote_allowed(s, m)
+    m.flags.spam = false
+    m.auth_failed = true
+    assert !remote_allowed(s, m)
+    m.auth_failed = false
+    m.misleading_link = true
+    assert !remote_allowed(s, m)
+    m.misleading_link = false
+    s.insights[0].group = .Review
+    assert !remote_allowed(s, m)
+    s.insights[0].group = .Personal
+    s.prefs.remote_images = false
+    assert !remote_allowed(s, m)
+    s.reader.remote = true
+    assert remote_allowed(s, m)
+    s.reader = reader_state(m)
+    assert !remote_allowed(s, m)
+}
+
+test "image-only multipart newsletters keep linked posters and the plain fallback text" {
+    let source = r#"<a href="https://studio.example/spring"><img width="100%" style="max-width: 600px; height:auto" src="https://media.example/spring.jpg" alt="Spring prints"></a>"#
+    let encoded = std.enc.base64_str(source, .UrlNoPad)
+    let json = r#"{"id":"abc","payload":{"parts":[{"mimeType":"text/plain","body":{"data":"SGVsbG8"}},{"mimeType":"text/html","body":{"data":"#
+    json.push(quote(encoded))
+    json.push("}}]}}")
+    let received = parse_gmail(std.json.Cursor.new(json), 0, true) ?? return assert_failed()
+    let m = received.mail
+    assert m.body == "Hello" && m.links == ["https://studio.example/spring"]
+    assert m.pictures.len() == 1 && m.pictures[0].link == 1 && m.pictures[0].at == 0 && m.pictures[0].width == 600
+}
+
+test "responsive sources and CSS dimensions never resurrect hidden spacers" {
+    let c = Content {}
+    read_html(r#"<img src="https://media.example/open" width="1px"><img style="height: 1px !important" src="https://media.example/watch"><img style="opacity:0" src="https://media.example/invisible"><img src="https://media.example/null" width="0"><img srcset="//media.example/card 1x, https://media.example/card2 2x" width="600" height="1800"><img data-src="https://media.example/second" width="600px" height="200px">"#, mut c)
+    assert c.pictures.len() == 2 && c.pictures[0].source == "https://media.example/card"
+    assert c.pictures[1].source == "https://media.example/second" && c.pictures[1].width == 600
+}
+
+test "poster slices join without seams or cropping and share the fixed decoded image allowance" {
+    let m = example_mail()
+    m.pictures.push(MailPicture { at: 0, width: 600, height: 1800, link: 1 })
+    m.pictures.push(MailPicture { at: 0, width: 600, height: 200, link: 2 })
+    let s = App {}
+    let share = image_share(s, m, 0, true)
+    assert share > 0 && share.to_u64() < READER_PIXELS
+    s.media.pixels = share.to_u64()
+    assert image_share(s, m, 1, true).to_u64() + s.media.pixels == READER_PIXELS
+    let r = Reader {}
+    r.images.push(ImageSize { width: 480, height: 1440 })
+    r.images.push(ImageSize { width: 900, height: 300 })
+    place_images(mut r, [], m, 656)
+    let poster = r.layout.images[0]
+    let footer = r.layout.images[1]
+    assert poster.h == 1800 && poster.x == 28 && poster.w == 600
+    assert footer.y == poster.y + poster.h && footer.h == 200
+    assert footer.x == poster.x && footer.w == poster.w
+    r.layout.reflow = true
+    place_images(mut r, [], m, 360)
+    assert r.layout.images[0].h == 1080 && r.layout.images[1].y == 1080
+    assert r.layout.images[1].h == 120 && r.layout.height == 1212
+}

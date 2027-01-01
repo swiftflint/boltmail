@@ -1,0 +1,393 @@
+namespace boltmail
+
+priv const APPT_ROW: i64 = 34
+priv const APPT_LINE: i64 = 19
+priv const APPT_REPLY: i64 = 44
+priv const APPT_OPTION: i64 = 32
+
+// Measure once per opening, resize or content change. A hover or a drop
+// passing over the card can reuse the same strings and UTF-8 boundaries.
+priv fn appointment_lines(text: str, width: i64, size: i64, weight: i64, limit: u64) -> Vec<TextLine> needs { Window } {
+    let result: Vec<TextLine> = []
+    let start = 0u64
+    while start < text.len() && result.len() < limit {
+        let bound = text.floor_char_boundary(std.num.min(text.len(), start + 384))
+        let newline = text[start..bound].find("\n") ?? bound - start
+        let stop = start + newline
+        let end = fit_offset(text, TextLine { start, end: stop }, width - 2, size, weight)
+        if end < stop {
+            let at = end
+            while at > start && text.byte(at - 1) != 32 { at -= 1 }
+            if at > start { end = at }
+            if end <= start { end = std.text.next_grapheme(text, start) }
+        }
+        if end > start { result.push(TextLine { start, end }) }
+        start = end
+        while start < text.len() && (text.byte(start) == 10 || text.byte(start) == 32) { start += 1 }
+    }
+    move result
+}
+
+priv fn appointment_tools(card: AppointmentCard) -> i64 {
+    if card.editable { 3 }
+    else if card.from_mail { if card.save_copy { 3 } else { 2 } }
+    else if card.web { 2 } else { 1 }
+}
+
+priv fn appointment_title_space(card: AppointmentCard) -> i64 {
+    card.width - 47 - 14 - appointment_tools(card) * 28
+}
+
+priv fn visible_note_lines(card: AppointmentCard) -> i64 {
+    let count = card.note_lines.len().to_i64()
+    if card.notes_open { count } else { std.num.min(3, count) }
+}
+
+priv fn appointment_size(mut card: AppointmentCard, height: i64) {
+    card.header = 52 + std.num.max(0, card.title_lines.len().to_i64() - 1) * 20
+    card.footer = if card.invited { APPT_REPLY } else { 0i64 }
+    let notes = visible_note_lines(card)
+    let rows = card.rows.len().to_i64() * APPT_ROW + (if notes > 0 { notes * APPT_LINE + 15 } else { 0i64 })
+    let natural = card.header + rows + 8 + card.footer
+    if card.closed_height == 0 || !card.guests_open && !card.notes_open { card.closed_height = natural }
+    card.height = std.num.min(natural, height - 68)
+    card.extent = std.num.max(0, natural - card.height)
+    card.scroll = std.num.clamp(card.scroll, 0, card.extent)
+}
+
+priv fn prepare_appointment(mut s: App) needs { Window } {
+    if s.event >= s.shown.len() { dismiss(mut s); return }
+    let e = s.shown[s.event]
+    let width = std.num.min(316, s.w - 28)
+    let same = s.appointment.id == e.id && s.appointment.calendar == e.calendar
+    if same && s.appointment.ready && s.appointment.etag == e.etag && s.appointment.width == width {
+        appointment_size(mut s.appointment, s.h)
+        return
+    }
+    let card = AppointmentCard { calendar: e.calendar.clone(), id: e.id.clone(), etag: e.etag.clone(),
+        ready: true, width, editable: e.editable && e.calendar != MAIL_CAL, from_mail: e.calendar == MAIL_CAL,
+        web: e.calendar != MAIL_CAL && https_host(e.url).is_some(), invited: may_rsvp(e, s.store.account, s.store.calendars) }
+    if same {
+        card.closed_height = s.appointment.closed_height
+        card.scroll = s.appointment.scroll
+        card.guests_open = s.appointment.guests_open
+        card.notes_open = s.appointment.notes_open
+        card.answering = card.invited && s.appointment.answering
+        card.reply = s.appointment.reply
+    }
+    let linked = email_event_index(s, e)
+    let invitation = ""
+    if linked is .Some(i) {
+        card.save_copy = card.from_mail && can_copy_event(s, i, true)
+        invitation = s.store.invitations[i].meet.clone()
+    }
+    card.title = clean_line(e.title)
+    if card.title.is_empty() { card.title = "Untitled event" }
+    card.title_lines = appointment_lines(card.title, appointment_title_space(card), 15, 600, 3)
+    let (date, time) = appointment_date(e, day_of(s.now))
+    let full = date.clone()
+    if Window.measure(date, 14, 460) + Window.measure(time, 13, 440) > width - 76 {
+        let start = std.time.civil_from_days(day_of(e.start))
+        date = date.replace(std.time.month_long(start.month), std.time.month_short(start.month))
+    }
+    card.rows.push(AppointmentRow { mark: "clock", label: date, value: time, tip: full })
+    let info = event_description(e, invitation)
+    card.room = move info.room
+    if !card.room.is_empty() {
+        let host = https_host(card.room) ?? ""
+        card.rows.push(AppointmentRow { mark: "video-camera", label: "Join the call", action: .Join, tip: "Join on $host" })
+    } else if e.meet_pending {
+        card.rows.push(AppointmentRow { mark: "video-camera", label: "Preparing Google Meet…" })
+    }
+    if !info.place.is_empty() {
+        if https_host(info.place) is .Some(host) {
+            card.link = info.place.clone()
+            card.rows.push(AppointmentRow { mark: "map-pin", label: host, action: .EventLocation, tip: "Open location" })
+        } else {
+            let (room, detail) = appointment_location(info.place)
+            card.rows.push(AppointmentRow { mark: "map-pin", label: room, value: detail, tip: info.place.clone() })
+        }
+    }
+    appointment_people(mut card, e, s.store.account, s.store.calendars)
+    let reminder = appointment_reminder(e, s.store.calendars)
+    if !reminder.is_empty() { card.rows.push(AppointmentRow { mark: "bell", label: "Remind me", value: reminder }) }
+    for i in 0..e.files.len() {
+        let file = e.files[i]
+        let host = https_host(file.url) ?? continue
+        card.rows.push(AppointmentRow { mark: "paperclip", label: file.title.clone(), value: event_file_detail(file),
+            action: .OpenEventFile(i), tip: "Open on $host" })
+    }
+    if linked is .Some(i) {
+        let source = s.store.invitations[i]
+        if invitation_source(s, e, source) is .Some(row) { invitation_files(mut card, e, s.store.mail[row]) }
+        card.rows.push(AppointmentRow { mark: "envelope", label: "View email", value: source.sender.clone(), action: .SourceMail })
+    }
+    card.notes = move info.notes
+    if !card.notes.is_empty() {
+        card.note_lines = appointment_lines(card.notes, width - 66, 13, 440, if card.notes_open { 512u64 } else { 4u64 })
+    }
+    appointment_size(mut card, s.h)
+    s.appointment = move card
+}
+
+@derive(Copy)
+priv struct EventAnchor { box: Rect, side: i64, point: i64 }
+
+priv fn appointment_anchor(s: App, f: Frame, width: i64, height: i64) -> EventAnchor {
+    let x = std.num.clamp(s.menu_x, 14, s.w - 14)
+    let y = std.num.clamp(s.menu_y, 52, s.h - 14)
+    let west = x
+    let east = x
+    // Keyboard navigation, a resized window, or a changing sidebar can
+    // move the event away from the original click. Use the closest visible
+    // occurrence, preferring the block that contains the click.
+    let nearest = s.w + s.h + 1
+    let chosen = rect(0, 0, 0, 0)
+    for hit in f.hits {
+        if hit.action != .Event(s.event) { continue }
+        let r = intersect(hit.area, rect(0, 0, s.w, s.h))
+        if r.w < 1 || r.h < 1 { continue }
+        let distance = std.i64.abs(x - std.num.clamp(x, r.x, r.x + r.w - 1)) +
+            std.i64.abs(y - std.num.clamp(y, r.y, r.y + r.h - 1))
+        if distance >= nearest { continue }
+        nearest = distance
+        chosen = r
+        if distance == 0 { break }
+    }
+    if chosen.w > 0 {
+        if chosen.w <= s.w / 2 {
+            west = chosen.x
+            east = chosen.x + chosen.w
+        }
+        y = if chosen.h < 84 { chosen.y + chosen.h / 2 } else { std.num.clamp(y, chosen.y + 12, chosen.y + chosen.h - 12) }
+    }
+    let side = if east + width + 23 <= s.w { 1i64 } else if west - width >= 23 { -1i64 } else { 0i64 }
+    let left = if side > 0 { east + 10 } else if side < 0 { west - 10 - width } else { (s.w - width) / 2 }
+    // Keep the initiating row in place as guests or notes unfold. Shift
+    // only as far as the bottom edge requires.
+    let base = s.appointment.closed_height
+    let align = if base > 0 { std.num.min(base, height) } else { height }
+    let top = std.num.clamp(y - align / 2, 52, s.h - height - 14)
+    let point = std.num.clamp(y - top, 21, height - 21)
+    EventAnchor { box: rect(left, top, width, height), side, point }
+}
+
+priv fn appointment_pointer(f: Frame, r: Rect, side: i64, y: i64) needs { Window } {
+    if side == 0 { return }
+    let edge = if side > 0 { r.x } else { r.x + r.w - 1 }
+    let color = blend(f.p.raised, f.p.ink, 18)
+    for i in 0i64..9 {
+        let x = edge - i * side
+        let h = 9 - i
+        box(x, y - h, 1, 2 * h + 1, 0, color)
+        if h > 1 { box(x, y - h + 1, 1, 2 * h - 1, 0, f.p.raised) }
+    }
+}
+
+priv fn appointment_ink(f: Frame) -> u32 {
+    if f.dark { 0xc3c3ca } else { 0x60616b }
+}
+
+priv fn appointment_header(s: App, mut f: Frame, r: Rect) needs { Window } {
+    let c = s.appointment
+    let cy = r.y + 30
+    let end = r.x + r.w
+    let x = r.x + 47
+    let ink = appointment_ink(f)
+    let mark = if c.invited || !s.shown[s.event].guests.is_empty() { "user-check" } else { "calendar-check" }
+    let accent = if f.dark { 0x77a5ffu32 } else { 0x246bfdu32 }
+    if c.web && c.editable {
+        tool(mut f, r.x + 25, cy, if f.hover == .EventWeb { if external_client(s.sync.client) { "brand-microsoft" } else { "brand-google" } } else { mark },
+            "Open in calendar", .EventWeb, accent)
+    } else { glyph(mark, r.x + 25, cy, 18, accent) }
+    let width = appointment_title_space(c)
+    for i in 0..c.title_lines.len() {
+        let span = c.title_lines[i]
+        let last = i + 1 == c.title_lines.len()
+        let part = c.title[span.start..(if last { c.title.len() } else { span.end })].trim()
+        label(part, x, cy + i.to_i64() * 20, width, 15, 600, blend(f.p.raised, f.p.ink, 90))
+        if last && span.end < c.title.len() {
+            hit(mut f, rect(x, cy - 11, width, 22 + i.to_i64() * 20), .EventHint(0))
+            if f.hover == .EventHint(0) { hint(mut f, c.title, x + width / 2, cy + i.to_i64() * 20) }
+        }
+    }
+    if c.editable {
+        tool(mut f, end - 80, cy, "pencil", "Edit event", .EditEvent, ink)
+        tool(mut f, end - 52, cy, "trash", "Delete event", .DeleteEvent, hover_color(ink, f.p.red, warmth(f, .DeleteEvent)))
+    } else if c.from_mail {
+        if c.save_copy { tool(mut f, end - 80, cy, "calendar-check", "Add to calendar", .SaveMailEvent, ink) }
+        tool(mut f, end - 52, cy, "eye-off", "Hide from calendar", .HideMailEvent, ink)
+    } else if c.web {
+        tool(mut f, end - 52, cy, if external_client(s.sync.client) { "brand-microsoft" } else { "brand-google" }, "Open in calendar", .EventWeb, ink)
+    }
+    tool(mut f, end - 24, cy, "x", "Close", .CloseAppointment, ink)
+}
+
+priv fn appointment_highlight(mut f: Frame, r: Rect, a: Action, focused: bool) needs { Window } {
+    hit(mut f, r, a)
+    let heat = if focused { 1000i64 } else { warmth(f, a) }
+    if heat > 0 { tint(r, 8, f.p.ink, tween(0, if f.dark { 20 } else { 12 }, heat)) }
+    let down = pressure(f, a)
+    if down > 0 { tint(r, 8, f.p.ink, tween(0, 15, down)) }
+}
+
+priv fn appointment_row(s: App, mut f: Frame, r: Rect, i: u64, y: i64) needs { Window } {
+    let row = s.appointment.rows[i]
+    let cy = y + APPT_ROW / 2
+    let end = r.x + r.w - 16
+    let x = r.x + 47
+    let join = row.action == .Join
+    let width = end - x - (if join { 32 } else { 0 })
+    let area = rect(r.x + 8, y + 1, r.w - (if join { 48 } else { 16 }), APPT_ROW - 2)
+    let size = if row.nested { 13i64 } else { 14i64 }
+    let meta = if row.value.is_empty() { 0i64 } else { std.num.min(width / 2, Window.measure(row.value, 13, 440) + 2) }
+    let space = width - meta - (if meta == 0 { 0 } else { 9 })
+    let hint_action = if row.action != .None { row.action } else { Action.EventHint(i + 1) }
+    if row.action != .None { appointment_highlight(mut f, area, row.action, false) }
+    else if !row.tip.is_empty() && (row.tip != row.label || Window.measure(row.label, size, 460) > space) {
+        hit(mut f, area, hint_action)
+    }
+    if f.hover == hint_action && !row.tip.is_empty() { hint(mut f, row.tip, x + space / 2, cy) }
+    if row.nested {
+        box(r.x + 24, y, 2, APPT_ROW, 0, blend(f.p.raised, f.p.ink, 10))
+        box(r.x + 22, cy - 3, 6, 6, 3, blend(f.p.raised, f.p.ink, 32))
+    } else { glyph(row.mark, r.x + 25, cy, 16, appointment_ink(f)) }
+    let text = blend(f.p.raised, f.p.ink, if row.nested { 71 } else { 81 })
+    label(row.label, x, cy, space, size, 460, text)
+    if meta > 0 { right(row.value, end - meta, cy, meta, 13, 440, if f.dark { 0xa2a2a9 } else { 0x7d7e87 }) }
+    if join { copy_link_tool(s, mut f, s.appointment.room, end - 8, cy) }
+}
+
+
+priv fn appointment_notes(c: AppointmentCard, mut f: Frame, r: Rect, top: i64, view: Rect) needs { Window } {
+    let count = visible_note_lines(c)
+    if count == 0 { return }
+    let bottom = top + count * APPT_LINE + 15
+    if bottom <= view.y || top >= view.y + view.h { return }
+    let expandable = c.note_lines.len() > 3
+    if expandable {
+        let surface = rect(r.x + 8, top + 1, r.w - 16, bottom - top - 2)
+        appointment_highlight(mut f, surface, .EventNotes, false)
+    }
+    let ink = appointment_ink(f)
+    glyph("align-left", r.x + 25, top + 17, 16, ink)
+    let start = std.num.max(0, (view.y - top - 15) / APPT_LINE)
+    let limit = std.num.min(count, (view.y + view.h - top) / APPT_LINE + 1)
+    for i in start..limit {
+        let span = c.note_lines[i.to_u64()]
+        let cy = top + 17 + i * APPT_LINE
+        let truncated = i + 1 == count && span.end < c.notes.len()
+        let text = c.notes[span.start..span.end].trim()
+        if truncated { text.push("…") }
+        label(text, r.x + 47, cy, r.w - 64, 13, 440, blend(f.p.raised, f.p.ink, 81))
+    }
+    if expandable {
+        let y = std.num.clamp(top + 17, view.y + 10, std.num.min(bottom - 12, view.y + view.h - 10))
+        if f.hover == .EventNotes {
+            hint(mut f, if c.notes_open { "Collapse notes" } else { "Show full notes" }, r.x + 92, y)
+        }
+        if c.notes_open { glyph("minus", r.x + 25, bottom - 17, 12, ink) }
+        else { glyph("chevron-down", r.x + 25, bottom - 17, 12, ink) }
+    }
+}
+
+priv fn appointment_body(s: App, mut f: Frame, r: Rect) needs { Window } {
+    let c = s.appointment
+    let view = rect(r.x + 1, r.y + c.header, r.w - 2, r.h - c.header - c.footer - 6)
+    if view.h < 1 { return }
+    let from = f.hits.len()
+    clip(view)
+    let top = view.y - c.scroll
+    let first = std.num.min(c.rows.len(), (c.scroll / APPT_ROW).to_u64())
+    let end = std.num.min(c.rows.len(), ((c.scroll + view.h + APPT_ROW - 1) / APPT_ROW).to_u64())
+    for i in first..end { appointment_row(s, mut f, r, i, top + i.to_i64() * APPT_ROW) }
+    appointment_notes(c, mut f, r, top + c.rows.len().to_i64() * APPT_ROW, view)
+    unclip()
+    // The pinned header and response must also occlude hit regions when
+    // either edge passes through the middle of a row.
+    for i in from..f.hits.len() { f.hits[i].area = intersect(f.hits[i].area, view) }
+    if c.extent > 0 {
+        let h = std.num.max(18, view.h * view.h / (view.h + c.extent))
+        let y = view.y + c.scroll * (view.h - h) / c.extent
+        tint(rect(r.x + r.w - 6, y, 3, h), 2, f.p.ink, 48)
+    }
+}
+
+priv fn appointment_status(mut f: Frame, r: Rect, cy: i64, status: str, title: str) needs { Window } {
+    let mark = match status {
+        "accepted" => "check-circle", "tentative" => "question-circle", "declined" => "x-circle", _ => "calendar-check"
+    }
+    let color = match status {
+        "accepted" => if f.dark { 0x45c887u32 } else { 0x20985au32 }, "tentative" => f.p.yellow,
+        "declined" => f.p.red, _ => f.p.blue
+    }
+    glyph(mark, r.x + 25, cy, 16, color)
+    label(title, r.x + 47, cy, r.w - 86, 14, 460, blend(f.p.raised, f.p.ink, 81))
+}
+
+// The menu unfolds away from the click. The card and disclosure stay
+// pinned even near a window edge so a second click cannot send a reply.
+priv fn appointment_menu(r: Rect, height: i64) -> Rect {
+    let h = APPT_OPTION * 3 + 10
+    let w = std.num.min(190, r.w - 16)
+    let top = r.y + r.h - APPT_REPLY
+    let y = if r.y + r.h + h + 10 <= height { r.y + r.h - 1 } else { top - h + 2 }
+    rect(r.x + r.w - 8 - w, y, w, h)
+}
+
+priv fn appointment_reply(s: App, mut f: Frame, r: Rect) needs { Window } {
+    let c = s.appointment
+    if !c.invited { return }
+    let top = r.y + r.h - c.footer
+    let cy = top + APPT_REPLY / 2
+    let end = r.x + r.w - 24
+    let status = s.shown[s.event].response
+    line(r.x + 1, top, r.w - 2, blend(f.p.raised, f.p.ink, 9))
+    let target = rect(if c.answering { 1000 } else { 0 }, 0, 1, 1)
+    slide(mut f.motion.clock, mut f.motion.response, target, 142)
+    let t = f.motion.response.value.x
+    if c.answering {
+        hit(mut f, rect(0, 0, f.w, f.h), .Dismiss)
+        f.tooltip = ""
+    }
+    appointment_highlight(mut f, rect(r.x + 8, top + 6, r.w - 16, APPT_REPLY - 12), .EventReplies, c.answering)
+    appointment_status(mut f, r, cy, status, rsvp_label(status))
+    let (a, b) = std.f64.sin_cos(t.to_f64() * std.f64.TAU / 2000.0)
+    Window.icon("chevron-down", end - 6, cy - 6, 12, f.p.icon, b, a)
+    if !c.answering { return }
+    let menu = appointment_menu(r, f.h)
+    menu.y += tween(if menu.y < top { 4 } else { -4 }, 0, t)
+    let native = floating(mut f, menu, 12, false)
+    hit(mut f, menu, .Background)
+    f.modal_start = f.hits.len()
+    for i in 0u64..3 {
+        let reply = (["accepted", "tentative", "declined"])[i]
+        let label = (["Accept", "Maybe", "Decline"])[i]
+        let y = menu.y + 5 + i.to_i64() * APPT_OPTION
+        let row = rect(menu.x + 5, y, menu.w - 10, APPT_OPTION)
+        appointment_highlight(mut f, row, .Rsvp(i), c.reply == i.to_i64() && !(f.hover is .Rsvp(_)))
+        appointment_status(mut f, menu, y + APPT_OPTION / 2, reply, label)
+        if reply == status { glyph("check", menu.x + menu.w - 20, y + APPT_OPTION / 2, 14, f.p.icon) }
+    }
+    finish_glass(native)
+}
+
+priv fn draw_appointment(s: App, mut f: Frame) needs { Window } {
+    if !s.appointment.ready || s.event >= s.shown.len() { return }
+    let card = s.appointment
+    let anchor = appointment_anchor(s, f, card.width, card.height)
+    // Only animate local disclosure. Changing the selected event or
+    // resizing the window lays out the new card in one pass.
+    slide(mut f.motion.clock, mut f.motion.event_card, anchor.box, 144)
+    let r = f.motion.event_card.value
+    let tip = std.num.clamp(anchor.box.y + anchor.point, r.y + 21, r.y + r.h - 21)
+    r.y += f.motion.rise
+    f.tooltip = ""
+    overlay(mut f, r)
+    let native = floating(mut f, r, 14, false)
+    appointment_pointer(f, r, anchor.side, tip + f.motion.rise)
+    appointment_header(s, mut f, r)
+    appointment_body(s, mut f, r)
+    appointment_reply(s, mut f, r)
+    finish_glass(native)
+}

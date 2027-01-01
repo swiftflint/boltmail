@@ -1,0 +1,48 @@
+namespace boltmail
+
+priv fn review_fixture(markup: str) -> Mail {
+    let c = Content {}
+    read_html(markup, mut c)
+    Mail { id: "m1", sender: "Code", address: "review@example.test", subject: "Review", when: 1,
+        body: move c.rich, spans: move c.spans, links: move c.links, loaded: true }
+}
+
+test "Nested HTML review highlights preserve tabs, indentation, blank lines and literal operators" {
+    let m = review_fixture("<h2>Review</h2><div class='highlight highlight-source-diff'><pre><code>\n@@ range @@\n<span>- value &lt; 2</span>\n<span>+ value &lt; 3</span>\n\n\tprint(&amp;value)\n</code></pre></div><p>After</p>")
+    assert m.body == "Review\n\n@@ range @@\n- value < 2\n+ value < 3\n\n\tprint(&value)\n\nAfter"
+    let block = block_at(m, 1) ?? return assert_failed()
+    assert language_name(block.style) == "Diff" && block.diff && block.lines == 5
+    assert m.body[block.range.start..block.range.end] == "@@ range @@\n- value < 2\n+ value < 3\n\n\tprint(&value)\n"
+    assert diff_change("+ value") == 1 && diff_change("- value") == 2 && diff_change("@@ bounds @@") == 3
+    assert diff_change("+++ b/src") == 0
+}
+
+test "Review lists do not emit empty bullets or split titles from their content" {
+    let m = review_fixture("<ol start='3'><li><p>See <code>check()</code>.</p></li><li><a href='https://example.test/a'>Test first</a></li></ol><ul><li><p>  </p></li><li><p>Then merge</p></li></ul>")
+    assert m.body.starts_with("3. See check().") && m.body.contains("4. Test first")
+    assert !m.body.contains("• \n") && m.body.ends_with("• Then merge")
+    assert m.links == ["https://example.test/a"]
+    assert block_at(m, 1).is_none()
+    for span in m.spans {
+        if span.link > 0 { assert m.body[span.start..span.end] == "Test first" }
+    }
+}
+
+test "Only matched Markdown fences become cards and code URLs stay literal" {
+    let body = "See https://example.test/a\n```ts\nconst site = 'https://code.test';\n  send(site);\n```\nSee https://example.test/b\n~~~open"
+    let links: Vec<str> = []
+    let spans: Vec<MailSpan> = []
+    plain_markup(mut body, mut links, mut spans)
+    assert links == ["https://example.test/a", "https://example.test/b"] && spans.len() == 3
+    assert language_name(spans[1].style) == "TypeScript"
+    assert body[spans[1].start..spans[1].end] == "const site = 'https://code.test';\n  send(site);\n"
+    assert body[spans[2].start..spans[2].end] == links[1] && body.ends_with("~~~open")
+    assert fences("~~~rust\nlet a = 1;").is_empty()
+}
+
+test "Review code rejects bidi overrides and does not render active content" {
+    let m = review_fixture("<p>Before</p><pre><code class='language-rust'>fn main() {<br/>   \u{202e}run();<script>alert(1)</script><br/>}</code></pre>")
+    let b = block_at(m, 0) ?? return assert_failed()
+    assert language_name(b.style) == "Rust" && b.lines == 3
+    assert m.body == "Before\n\nfn main() {\n   run();\n}"
+}

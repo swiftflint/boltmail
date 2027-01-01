@@ -1,0 +1,138 @@
+namespace ruido
+
+priv fn modulation(m: Modulation, t: f64, stretch: f64) -> f64 {
+    let elapsed = t - m.delay * stretch
+    if elapsed <= 0.0 { return 0.0 }
+    (std.f64.TAU * m.rate * t).sin() * unit(elapsed / 0.12)
+}
+
+priv fn oscillator(mut phase: f64, wave: Wave, hz: f64, rate: f64) -> f64 {
+    let p = phase
+    let step = (hz / rate).clamp(-0.5, 0.5)
+    phase += step
+    phase -= phase.floor()
+    let half = if p < 0.5 { p + 0.5 } else { p - 0.5 }
+    let dt = step.abs().to_f32()
+    match wave {
+        .Sine => (std.f64.TAU * p).sin()
+        .Triangle => 1.0 - 4.0 * ((p + 0.25).fract() - 0.5).abs()
+        .Sawtooth => 2.0 * half - 1.0 - audio.poly_blep(half.to_f32(), dt).to_f64()
+        .Square => {
+            let square: f64 = if p < 0.5 { 1.0 } else { -1.0 }
+            square + audio.poly_blep(p.to_f32(), dt).to_f64() - audio.poly_blep(half.to_f32(), dt).to_f64()
+        }
+    }
+}
+
+@derive(Copy)
+priv enum Driver { Tone, Fm(Fm), Noise(Color), Custom }
+
+priv struct PartVoice {
+    rc: RenderContext, env: Envelope, start: f64, end: f64, release_at: f64 = std.f64.INFINITY
+    driver: Driver = .Tone, custom: Option<fn(mut Vec<f64>, RenderContext, f64) -> f64> = .None, state_data: Vec<f64> = []
+    wave: Wave, pitch: Sweep = Sweep {}, phase: f64 = 0.0, detune: f64
+    mod_pitch: Sweep = Sweep {}, mod_phase: f64 = 0.0, deviation: f64 = 0.0
+    vibrato: Modulation, tremolo: Modulation, noise_index: u64 = 0
+    filter: Filter, cutoff: Sweep = Sweep {}, coeff: Biquad = Biquad {}, state: FilterState = FilterState {}
+    pan: Stereo
+}
+
+priv fn part_voice(p: Part, rc: RenderContext, mut bank: NoiseBank, mut seed: u32) -> PartVoice {
+    let env = p.env.stretched(rc.stretch)
+    let start = p.offset * rc.stretch
+    let angle = (p.pan + 1.0) * std.f64.PI * 0.25
+    let pan = if p.pan == 0.0 { Stereo { left: 1.0, right: 1.0 } }
+        else { Stereo { left: angle.cos(), right: angle.sin() } }
+    let v = PartVoice {
+        rc, env, start, end: start + env.length(), pan, wave: p.waveform
+        detune: (p.detune / 1200.0).exp2(), vibrato: p.vibrato, tremolo: p.tremolo, filter: p.filter
+    }
+    if env.sustain > 0.0 {
+        if rc.held { v.end = std.f64.INFINITY }
+        else { v.release_at = env.attack + env.hold }
+    }
+    if p.filter.frequency > 0.0 {
+        let f = p.filter
+        let scale = if f.track { rc.pitch * rc.force } else { rc.force }
+        v.cutoff = sweep(f.frequency, f.glide_to, f.glide_time, scale, env, rc)
+        v.coeff = biquad(f.kind, v.cutoff.end, f.q, rc.rate)
+    }
+    match p.source {
+        .Tone(hz) => { v.pitch = sweep(hz, p.glide_to, p.glide_time, rc.pitch, env, rc) }
+        .Fm(hz, m) => {
+            v.driver = .Fm(m)
+            v.pitch = sweep(hz, p.glide_to, p.glide_time, rc.pitch, env, rc)
+            v.mod_pitch = sweep(hz, p.glide_to, p.glide_time, rc.pitch * m.ratio, env, rc)
+            v.deviation = hz * rc.pitch * m.ratio * rc.force.sqrt()
+        }
+        .Noise(color) => {
+            v.driver = .Noise(color)
+            prepare_noise(mut bank, color, rc.rate)
+            v.noise_index = (random(mut seed) * rc.rate * 2.0).to_u64()
+        }
+        .Custom(g) => {
+            v.driver = .Custom
+            v.custom = .Some(g.sample)
+            v.state_data = g.state.clone()
+        }
+    }
+    move v
+}
+
+priv fn release_part(mut v: PartVoice, at: f64) {
+    if v.env.sustain > 0.0 && !v.release_at.is_finite() {
+        v.release_at = (at - v.start).max(0.0)
+        v.end = v.start + v.release_at + v.env.release
+    }
+}
+
+priv fn part_source(mut v: PartVoice, t: f64, bank: NoiseBank) -> f64 {
+    let rc = v.rc
+    let vib = if v.vibrato.depth > 0.0 {
+        (modulation(v.vibrato, t, rc.stretch) * v.vibrato.depth / 1200.0).exp2()
+    } else { 1.0 }
+    match v.driver {
+        .Tone => oscillator(mut v.phase, v.wave, sweep_at(v.pitch, t) * vib * v.detune, rc.rate)
+        .Fm(m) => {
+            let modulator = oscillator(mut v.mod_phase, m.waveform, sweep_at(v.mod_pitch, t) * vib, rc.rate)
+            let time = if m.index_time < 0.0 { v.env.decay } else { m.index_time }
+            let index = if m.index_to.is_finite() {
+                m.index_to + (m.index - m.index_to) * fall(t, time * rc.stretch)
+            } else { m.index }
+            let hz = sweep_at(v.pitch, t) + modulator * index * v.deviation
+            oscillator(mut v.phase, v.wave, hz * vib, rc.rate)
+        }
+        .Noise(color) => {
+            let sample = read_noise(bank, color, v.noise_index)
+            v.noise_index += 1
+            if v.noise_index >= rc.rate.to_u64() * 2 { v.noise_index = 0 }
+            sample
+        }
+        .Custom => {
+            if v.custom is .Some(f) {
+                return f(mut v.state_data, rc, t)
+            }
+            0.0
+        }
+    }
+}
+
+priv fn part_sample(mut v: PartVoice, elapsed: f64, bank: NoiseBank) -> Stereo {
+    let t = elapsed - v.start
+    if t < 0.0 || elapsed >= v.end { return Stereo {} }
+    let x = part_source(mut v, t, bank)
+    if v.filter.frequency > 0.0 {
+        let coeff = if t < v.cutoff.duration {
+            biquad(v.filter.kind, sweep_at(v.cutoff, t), v.filter.q, v.rc.rate)
+        } else { v.coeff }
+        x = filter_sample(mut v.state, coeff, x)
+    }
+    if v.tremolo.depth > 0.0 {
+        let depth = unit(v.tremolo.depth) * 0.5
+        x *= 1.0 - depth + modulation(v.tremolo, t, v.rc.stretch) * depth
+    }
+    let gain = if t < v.release_at { v.env.value(t) }
+        else { v.env.value(v.release_at) * fall(t - v.release_at, v.env.release) }
+    x *= gain * v.rc.force
+    Stereo { left: x * v.pan.left, right: x * v.pan.right }
+}

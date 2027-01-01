@@ -1,0 +1,97 @@
+namespace boltmail
+
+// Only index messages that supply buying signals or a prior outgoing
+// relationship. The index is scoped to the current encrypted library.
+// Mailbox row positions are stable even after an individual deletion.
+priv struct Campaigns {
+    keys: Map<str, u64> = [], rows: Vec<Vec<u64>> = []
+}
+
+priv fn sales_topic(text: str) -> str {
+    if text.contains("book a demo") || text.contains("quick call") && text.contains("business") ||
+        text.contains("generate leads") || text.contains("grow your sales") ||
+        text.contains("free consultation") || text.contains("buy backlinks") { return "pitch" }
+    if text.contains("% off") || text.contains("flash sale") || text.contains("shop now") ||
+        text.contains("limited time offer") || text.contains("exclusive offer") ||
+        text.contains("special discount") || text.contains("promo code") || text.contains("clearance sale") {
+        return "sale"
+    }
+    if solicitation(text) || text.contains("claim your prize") || text.contains("you have won") { return "lure" }
+    ""
+}
+
+priv fn campaign_key(m: Mail) -> str {
+    if m.flags.draft || m.flags.scheduled { return "" }
+    if m.flags.sent {
+        let address = parse_sender(m.recipient).1
+        if email_address(address) { return "to:${address.ascii_lower_str()}" }
+        return ""
+    }
+    if !email_address(m.address) || !m.invite.is_empty() || !m.order.is_empty() || m.calendar_hint { return "" }
+    let text = "${m.subject} ${bounded(m.snippet, 280)}".ascii_lower_str()
+    let topic = sales_topic(text)
+    if topic.is_empty() || auth_hint(text).is_some() { return "" }
+    "$topic:${m.address.ascii_lower_str()}"
+}
+
+priv fn campaign_name(lib: Library, i: u64) -> str {
+    if i >= lib.entries.len() { return "" }
+    let index = lib.entries[i].campaign.to_u64()
+    if index == 0 { return "" }
+    lib.signals.keys.keys_view()[index - 1].clone()
+}
+
+priv fn save_campaign(mut lib: Library, i: u64, key: str) -> bool {
+    if campaign_name(lib, i) == key { return false }
+    let prior = lib.entries[i].campaign.to_u64()
+    if prior != 0 { lib.signals.rows[prior - 1].retain { n => n != i } }
+    lib.entries[i].campaign = 0
+    if key.is_empty() || key.len() > 350 { return true }
+    let n = lib.signals.keys.get_str(key) ?? lib.signals.rows.len()
+    if n == lib.signals.rows.len() {
+        lib.signals.keys.put(key.clone(), n)
+        lib.signals.rows.push([])
+    }
+    lib.entries[i].campaign = (n + 1).to_u32()
+    // Bound the work on a prolific sender without retaining message text.
+    let rows = lib.signals.rows[n].len()
+    if rows < 64 { lib.signals.rows[n].push(i) }
+    else {
+        let oldest = 0u64
+        for k in 1..rows {
+            if lib.entries[lib.signals.rows[n][k]].when < lib.entries[lib.signals.rows[n][oldest]].when { oldest = k }
+        }
+        if lib.entries[lib.signals.rows[n][oldest]].when < lib.entries[i].when { lib.signals.rows[n][oldest] = i }
+    }
+    true
+}
+
+@derive(Copy)
+priv struct SenderHistory { similar: i64 = 0, discarded: i64 = 0, engaged: bool = false }
+
+priv fn wrote_to(lib: Library, address: str) -> bool {
+    let n = lib.signals.keys.get_str("to:${address.ascii_lower_str()}") ?? return false
+    for i in lib.signals.rows[n] {
+        let r = lib.entries[i]
+        if !r.removed && r.flags.sent && !r.flags.trash { return true }
+    }
+    false
+}
+
+priv fn campaign_history(lib: Library, m: Mail) -> SenderHistory {
+    let seen = SenderHistory {}
+    let key = campaign_key(m)
+    if key.is_empty() || m.flags.sent { return seen }
+    let n = lib.signals.keys.get_str(key) ?? return seen
+    for i in lib.signals.rows[n] {
+        let r = lib.entries[i]
+        if r.removed || r.flags.sent || r.flags.draft || r.when >= m.when || r.when < m.when - 60 * DAY ||
+            lib.lookup.at(i) == m.id { continue }
+        if r.flags.starred || r.opened && !r.flags.spam || !r.flags.unread && !r.flags.trash && !r.flags.spam {
+            seen.engaged = true
+        }
+        if r.flags.spam || r.flags.trash && r.flags.unread { seen.discarded += 1 }
+        seen.similar += 1
+    }
+    seen
+}

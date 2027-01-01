@@ -1,0 +1,234 @@
+namespace boltmail
+
+// Keep keyboard focus distinct from pointer hover. Hit targets stay in place
+// during the short entrance and press animations.
+priv fn welcome_ring(s: App, f: Frame, r: Rect, radius: i64, action: Action) needs { Window } {
+    if action != s.welcome_focus || (s.popup is .SignOut | .RemoveLocal) { return }
+    tint(rect(r.x - 3, r.y - 3, r.w + 6, r.h + 6), radius + 3, f.p.accent, 121)
+    fill(rect(r.x - 1, r.y - 1, r.w + 2, r.h + 2), radius + 1, f.p.chrome)
+}
+
+priv fn welcome_google_action(s: App, mut f: Frame, y: i64) needs { Window } {
+    let action = welcome_login(s)
+    let title = match action {
+        .SignIn => "Continue with Google",
+        .UnlockClient => "Unlock saved client",
+        _ => "Use your own OAuth client"
+    }
+    welcome_primary(s, mut f, y, title, action)
+}
+
+priv fn welcome_primary(s: App, mut f: Frame, cy: i64, title: str, action: Action) needs { Window } {
+    let cx = f.w / 2
+    let r = rect(cx - 136, cy - 23, 272, 46)
+    let heat = warmth(f, action)
+    let down = tween(0, 1, pressure(f, action))
+    let google = action == .SignIn
+    let setup = action == .ClientSetup
+    let text_color = if google { 0x1f1f1fu32 } else if setup { 0xffffffu32 } else { f.p.on_button }
+    welcome_ring(s, f, r, 12, action)
+    let face = if setup { f.p.button } else if google { 0xffffffu32 } else { f.p.button }
+    finished_face(f, r, 12, face, heat, pressure(f, action))
+    let dx = if google || setup { 15i64 } else { 0i64 }
+    if setup { glyph("oauth-key", cx - Window.measure(title, 15, 520) / 2 - 5, cy + down, 20, text_color) }
+    if google { glyph("brand-google", cx - Window.measure(title, 15, 520) / 2 - 6, cy + down, 24, text_color) }
+    center(title, r.x + dx, cy + down, r.w, 15, 520, text_color)
+    hit(mut f, r, action)
+}
+
+priv fn welcome_link(s: App, mut f: Frame, cx: i64, cy: i64, icon: str, title: str, action: Action) needs { Window } {
+    let extra: i64 = if icon.is_empty() { 0 } else { 20 }
+    let w = Window.measure(title, 13, 480) + extra + 26
+    let r = rect(cx - w / 2, cy - 16, w, 32)
+    let heat = warmth(f, action)
+    welcome_ring(s, f, r, 8, action)
+    if heat > 0 { tint(r, 8, f.p.ink, tween(0, 12, heat)) }
+    let ink = if action == .Logout { hover_color(f.p.secondary, f.p.red, heat) }
+        else { hover_color(f.p.secondary, f.p.ink, heat) }
+    if extra > 0 { glyph(icon, r.x + 19, cy, 13, ink) }
+    center(title, r.x + extra, cy, r.w - extra, 13, 480, ink)
+    hit(mut f, r, action)
+}
+
+priv fn welcome_header(s: App, mut f: Frame, view: Welcome) needs { Window } {
+    let mac = std.os.macos()
+    let p = f.p
+    let cy = if mac { s.header_y } else { 26i64 }
+    if view == .Access {
+        let r = rect(if mac { s.control_right + 8 } else { 12 }, cy - 16, 72, 32)
+        tint(r, 9, p.chrome, 231)
+        welcome_ring(s, f, r, 9, .Back)
+        let heat = warmth(f, .Back)
+        if heat > 0 { tint(r, 9, p.ink, tween(0, 14, heat)) }
+        let color = hover_color(p.secondary, p.ink, heat)
+        glyph("chevron-left", r.x + 14, cy, 13, color)
+        label("Back", r.x + 26, cy, 42, 14, 500, color)
+        hit(mut f, r, .Back)
+    }
+    let cx = f.w - (if mac { 30 } else { 126 })
+    let tile = rect(cx - 16, cy - 16, 32, 32)
+    welcome_ring(s, f, tile, 10, .Theme)
+    let native = mac && !s.prefs.opaque && Window.glass(tile.x, tile.y, tile.w, tile.h, 10) == 1
+    if !native {
+        if mac { tint(tile, 10, p.chrome, if f.dark { 224 } else { 242 }) }
+        else { tint(tile, 10, p.ink, if f.dark { 15 } else { 10 }) }
+    }
+    tool(mut f, cx, cy, if f.dark { "sun" } else { "moon" }, "Switch appearance", .Theme, p.secondary)
+    finish_glass(native)
+    if !mac {
+        tool(mut f, f.w - 83, 25, "minus", "Minimize", .Minimize, p.secondary)
+        tool(mut f, f.w - 52, 25, "square", "Maximize", .Zoom, p.secondary)
+        tool(mut f, f.w - 21, 25, "x", "Close", .Close, p.secondary)
+    }
+}
+
+priv fn welcome_hero(s: App, mut f: Frame, view: Welcome) needs { Window } {
+    let has_client = s.sync.saved_client || s.sync.once
+    let main_extra = (if has_client { 1i64 } else { 0 }) + (if s.saved_indexes { 1 } else { 0 })
+    let compact = f.h < (if view == .Main && main_extra == 2 { 604i64 } else if view == .Main && main_extra == 1 { 566 } else { 536 })
+    let tight = view == .Main && compact && main_extra == 2 && f.h < 460
+    let cx = f.w / 2
+    let extra = s.saved_indexes || !s.error.is_empty() || s.seed.reconnect
+    let cy = if view == .Main { f.h / 2 - (if compact { 60i64 } else { 64 }) } else { f.h / 2 + (if f.h < 468 && extra { -10 } else if compact { 9 } else { 0 }) }
+    let offset = if tight { 52i64 } else if compact { 58 } else { 75 }
+    let link_gap = if tight { 26i64 } else { 30 }
+    let gap = if tight { 20i64 } else { 24 }
+    let footer = gap + main_extra * link_gap + 20
+    let row = if tight { 41i64 } else if compact { 45 } else { 62 }
+    // Move the hero up before compressing the four rows. Reserve the full footer.
+    if view == .Main {
+        let top_limit = if compact { 126i64 } else { 176 }
+        cy = std.num.min(cy, std.num.max(top_limit, f.h - offset - 4 * row - footer))
+    }
+    let size: i64 = if compact { 92 } else { 132 }
+    let rise = tween(9, 0, f.motion.reveal)
+    let y = cy - (if compact { 76 } else { 105 }) + rise
+    let n = size - tween(6, 0, f.motion.reveal)
+    // The mark and the title sit on the sidebar color. Choices sit below it.
+    rail_face(rect(0, 0, f.w, cy + (if tight { 45 } else if compact { 51 } else { 62 })), 0, f.p)
+    let top = rail_palette(f.p)
+    glyph("emblem", cx, y, n, f.p.ink)
+    let title = match view {
+        .Browser => "Continue in your browser",
+        .Checking => "Connecting your account…",
+        .Syncing => if s.seed.issue.is_empty() { "Getting your inbox ready" } else { "Sync paused" },
+        .Locked => "Unlock Boltmail",
+        _ => "Welcome to Boltmail"
+    }
+    let description = match view {
+        .Browser => "Choose your account, then allow access to return here.",
+        .Checking => "Verifying access to your mailbox.",
+        .Syncing => if s.seed.issue.is_empty() { s.bound.clone() } else { s.seed.issue.clone() },
+        .Locked => if s.accounts.locked { "Unlock your system keyring to open your accounts." }
+            else { "Unlock your system keyring to open your saved account." },
+        _ => "Choose a provider to connect your inbox."
+    }
+    center(title, 16, cy + rise / 2, f.w - 32, if compact { 27 } else { 33 }, 600, top.ink)
+    let issue = !s.error.is_empty() && !(s.popup is .SignOut | .GoogleClient)
+    let note = if issue { s.error } else { description }
+    center(note, 24, cy + (if compact { 32 } else { 39 }) + rise / 2, f.w - 48,
+        if issue { 13 } else if compact { 14 } else { 16 }, if issue { 480 } else { 420 },
+        if issue { top.ink } else { top.secondary })
+    let primary = cy + (if compact { 83 } else { 107 })
+    let secondary = primary + (if compact { 48 } else { 55 })
+    match view {
+        .Browser => {
+            welcome_primary(s, mut f, primary, "Open browser again", .OpenBrowser)
+            welcome_link(s, mut f, cx, secondary, "", "Cancel sign-in", .CancelLogin)
+        },
+        .Syncing => {
+            if s.seed.issue.is_empty() {
+                let book = s.library.book
+                sync_meter(s, f, rect(cx - 133, primary - 17, 266, 4))
+                let detail = if book.count > 0 { sync_summary(s) }
+                    else if s.seed.offline { "Offline · Sync resumes when you’re connected" }
+                    else { "Fetching your latest messages…" }
+                center(detail, 12, primary + 10, f.w - 24, 13, 460, f.p.secondary)
+            } else {
+                if s.library.book.count > 0 {
+                    center(sync_count(s.library.book), 12, primary - 34, f.w - 24, 12, 460, f.p.secondary)
+                }
+                welcome_primary(s, mut f, primary, if s.seed.reconnect { "Sign in again" } else { "Try again" }, .Refresh)
+            }
+            if account_total(s) > 1 { welcome_link(s, mut f, cx, secondary, "users", "Switch account", .Account) }
+            else { welcome_link(s, mut f, cx, secondary, "", "Sign out", .Logout) }
+        },
+        .Checking => welcome_link(s, mut f, cx, primary, "", "Cancel sign-in", .CancelLogin),
+        .Locked => {
+            welcome_primary(s, mut f, primary, "Try again", .Connect)
+            if !s.accounts.locked { welcome_link(s, mut f, cx, secondary, "", "Sign out", .Logout) }
+        },
+        _ => {
+            let start = cy + offset
+            let height = 4 * std.num.min(row, (f.h - start - footer) / 4)
+            mailbox_options(s, mut f, rect(cx - 181, start, 362, height), true)
+            let links = start + height + gap
+            welcome_link(s, mut f, cx, links, "lock", "Privacy & permissions", .Permissions)
+            if has_client {
+                welcome_link(s, mut f, cx, links + link_gap, "sliders-horizontal", "Manage Google client", .ClientSetup)
+            }
+            if s.saved_indexes { welcome_link(s, mut f, cx, links + (if has_client { link_gap * 2 } else { link_gap }), "", "Remove saved mail…", .RemoveLocal) }
+        }
+    }
+    if view == .Syncing && s.seed.reconnect {
+        welcome_link(s, mut f, cx, secondary + 34, "sliders-horizontal", "Change Google client", .ClientSetup)
+    }
+}
+
+priv fn access_row(f: Frame, x: i64, cy: i64, icon: str, title: str, text: str) needs { Window } {
+    glyph(icon, x + 12, cy - 1, 18, f.p.icon)
+    label(title, x + 37, cy - 10, 333, 15, 550, f.p.ink)
+    label(text, x + 37, cy + 11, 365, 13, 420, f.p.secondary)
+}
+
+priv fn welcome_access(s: App, mut f: Frame) needs { Window } {
+    let x = f.w / 2 - 204
+    let compact = f.h < 540
+    let live = !s.sync.push.config.topic.is_empty()
+    let gap: i64 = if compact { 52 } else { 65 }
+    let height = (if compact { 3 } else { 4 }) * gap + (if compact { 137 } else { 176 }) + (if live { 23 } else { 0 })
+    let y = (f.h - height) / 2 + (if compact && live { 13 } else { 23 }) + tween(5, 0, f.motion.reveal)
+    center("Privacy & permissions", x, y, 408, if compact { 25 } else { 29 }, 600, f.p.ink)
+    let row = y + (if compact { 57 } else { 78 })
+    if compact {
+        access_row(f, x, row, "envelope", "Gmail & Calendar", "Read, organize and send mail. Manage your events.")
+    } else {
+        access_row(f, x, row, "envelope", "Gmail", "Read, organize and send mail from your account.")
+        access_row(f, x, row + gap, "calendar", "Google Calendar", "View your calendars and manage events.")
+    }
+    let photos = row + (if compact { gap } else { gap * 2 })
+    let at = x + 404 - SWITCH_WIDTH
+    welcome_ring(s, f, switch_bounds(at, photos), SWITCH_RADIUS, .ContactPhotos)
+    access_row(f, x, photos, "user", "Google Contacts", "Match photos and find recipients by name.")
+    small_toggle(mut f, at, photos, s.photos.ask_contacts, .ContactPhotos)
+    hit(mut f, rect(x, photos - 24, 408, 48), .ContactPhotos)
+    let mail_access = photos + gap
+    access_row(f, x, mail_access, "download", "Mailbox indexing",
+        "Full Gmail access includes permanent deletion permission.")
+    let privacy = mail_access + gap
+    access_row(f, x, privacy, "lock", "On this device", "Encrypted mail cache. Image controls in Privacy.")
+    if live { label("Live updates use your Google Cloud Pub/Sub project.", x + 37, privacy + 32, 372, 13, 420, f.p.secondary) }
+    let button = y + height - 19
+    welcome_google_action(s, mut f, button)
+    let cy = button + (if compact { 41 } else { 46 })
+    let cx = f.w / 2
+    welcome_link(s, mut f, cx - 64, cy, "", "Privacy Policy", .PrivacyPolicy)
+    center("·", cx - 13, cy, 12, 14, 500, f.p.icon)
+    welcome_link(s, mut f, cx + 56, cy, "", "Terms of Service", .TermsOfService)
+}
+
+priv fn draw_welcome(s: App, mut f: Frame) needs { Window } {
+    let view = welcome_screen(s)
+    hit(mut f, rect(0, 0, f.w, 48), .Drag)
+    if !s.prefs.opaque { tint(rect(0, 0, f.w, f.h), 0, f.p.chrome, if f.dark { 98 } else { 133 }) }
+    if s.popup == .GoogleClient {
+        if f.w >= 790 { welcome_header(s, mut f, .Main) }
+        return
+    }
+    if view == .Access { welcome_access(s, mut f) }
+    else { welcome_hero(s, mut f, view) }
+    let page = f.p
+    if view != .Access { f.p = rail_palette(page) }
+    welcome_header(s, mut f, view)
+    f.p = page
+}

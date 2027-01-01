@@ -1,0 +1,179 @@
+namespace boltmail
+
+test "authentication failures and suspicious combinations override sender preferences" {
+    let rules: Vec<Preference> = []
+    let m = example_mail()
+    set_mode(mut rules, m.address, "priority")
+    m.subject = "Final warning, verify your password"
+    let risk = classify(m, rules)
+    assert risk.group == .Review && risk.risk >= 4
+    m.subject = "Meeting notes"
+    m.auth_failed = true
+    assert classify(m, rules).group == .Review
+    m.auth_failed = false
+    set_mode(mut rules, m.address, "quiet")
+    assert !focus_match(classify(m, rules).group, .All)
+    set_mode(mut rules, m.address, "")
+    assert rules.is_empty()
+}
+
+test "classify direct questions, verification codes and notification messages locally" {
+    let m = example_mail()
+    m.snippet = "Can you check this?"
+    assert classify(m, []).group == .Reply
+    m.address = "noreply@example.com"
+    assert classify(m, []).group == .Updates
+    m.subject = "Your sign-in code is 135790"
+    assert classify(m, []).code == "135790"
+    m.flags.spam = true
+    assert classify(m, []).code.is_empty()
+}
+
+test "bulk unsubscribe groups by list and honors the most recent signed endpoint" {
+    let m = example_mail()
+    m.bulk = true
+    m.list_id = "weekly"
+    m.verified = true
+    m.one_click = true
+    m.unsubscribe = "https://example.com/leave/old"
+    let next = m.clone()
+    next.when = 200
+    next.unsubscribe = "https://example.com/leave/new"
+    let third = next.clone()
+    third.list_id = "daily"
+    third.one_click = false
+    let scan = publication_scan([next, m, third])
+    let lists = move scan.items
+    assert lists.len() == 2 && lists[0].count == 2 && lists[0].unread == 2
+    assert unsubscribe_request(lists[0]).is_none()
+    lists[0].selected = true
+    lists[1].selected = true
+    let req = unsubscribe_request(lists[0]) ?? return assert_failed()
+    assert req.url.ends_with("/new") && req.body == "List-Unsubscribe=One-Click"
+    assert unsubscribe_request(lists[1]).is_none()
+}
+
+test "a verification shortcut recognizes split codes and ignores dates and phone numbers" {
+    assert otp("order 2026 verification code 865 293 expires in 10 minutes") == "865293"
+    assert otp("your 2fa code is 864-574") == "864574"
+    assert otp("932841 is your sign-in code") == "932841"
+    assert otp("verification code 003891") == "003891"
+    assert otp("security code abc23432") == ""
+    assert otp("your new order 2024-01-03") == ""
+    assert otp("passcode changes after +447890123456") == ""
+}
+
+test "one-click code is restricted to recent authenticated mail and expires even if the UI is still open" {
+    let now = DAY * 30000 + 640
+    let s = App { store: sample_account(now), now, seconds: now * 60 }
+    s.store.mail[19].snippet = "Your code expires in 5 minutes."
+    rebuild_mail(mut s)
+    assert code_ready(s, 19) && s.code_due == (now + 2) * 60
+    s.now += 2
+    assert !code_ready(s, 19)
+    s.now = now
+    s.store.mail[19].verified = false
+    assert !code_ready(s, 19)
+    s.store.mail[19].verified = true
+    s.store.mail[19].flags.spam = true
+    assert !code_ready(s, 19)
+    s.store.mail[19].flags.spam = false
+    s.store.mail[19].misleading_link = true
+    assert !code_ready(s, 19)
+    assert !code_ready(s, s.store.mail.len())
+}
+
+test "the same review signal gets the same label regardless of Gmail and model guesses" {
+    let m = example_mail()
+    m.sender = "CodeRabbitAI[bot]"
+    m.address = "notifications@github.com"
+    m.bulk = true
+    m.list_id = "Acme/Editor <editor.acme.github.com>"
+    m.subject = "Re: [Acme/Editor] Improve the preview (#123)"
+    m.snippet = "CodeRabbitAI[bot] commented on this pull request. Currently processing new changes in this PR. Please wait..."
+    let ai = Intelligence {}
+    record_annotation(mut ai, Annotation { id: m.id.clone(), category: "priority", summary: "", author: "Test" })
+    for important in [true, false] {
+        m.flags.important = important
+        assert annotated_insight(m, Preferences {}, ai).group == .Updates
+        let full = m.clone()
+        full.loaded = true
+        full.body = "Review comments\nInline comments\n1. Validate the preview before rendering it."
+        assert annotated_insight(full, Preferences {}, ai).group == .Updates
+        full.body = "No actionable comments. Approved this pull request."
+        assert annotated_insight(full, Preferences {}, ai).group == .Updates
+    }
+    m.snippet = "Review comments. 10 actionable comments."
+    assert classify(m, []).group == .Updates
+    assert !list_message(m)
+    m.snippet = "Avery requested your review on this pull request."
+    m.sender = "Avery"
+    assert classify(m, []).group == .Reply
+    m.snippet = "The checks have passed."
+    assert classify(m, []).group == .Updates
+}
+
+test "subscriptions represent real publications, never an invitation or a thread opt out" {
+    let m = example_mail()
+    m.address = "invitations@linkedin.com"
+    m.subject = "I want to connect"
+    m.bulk = true
+    m.flags.important = true
+    m.one_click = true
+    m.unsubscribe = "https://example.org/preferences"
+    assert !list_message(m) && classify(m, []).group == .Updates
+    m.address = "notifications@github.com"
+    m.list_id = "Org/Repo <repo.org.github.com>"
+    assert !list_message(m)
+    m.address = "news@studio.example"
+    m.list_id = "The Studio Journal <journal.studio.example>"
+    m.subject = "Edition 19"
+    assert list_message(m) && publication(m) == "The Studio Journal"
+    m.list_id = "<journal.studio.example>"
+    assert publication(m) == "studio.example"
+    m.subject = "Your receipt for order #456"
+    assert !list_message(m) && classify(m, []).group == .Orders
+    m.subject = "Meeting notes"
+    m.list_id = ""
+    m.one_click = false
+    m.address = "someone@example.org"
+    assert !list_message(m)
+    m.bulk = false
+    m.labels.push("CATEGORY_PROMOTIONS")
+    assert classify(m, []).group == .Personal
+    m.snippet = "Could you send the plans by Friday?"
+    assert classify(m, []).group == .Reply
+    m.snippet = "More at https://example.org/?test=1"
+    assert classify(m, []).group == .Personal
+}
+
+test "bot review findings and broadcast questions stay out of Needs reply across all providers" {
+    let m = example_mail()
+    m.sender = "coderabbitai[bot]"
+    m.address = "notifications@github.com"
+    m.subject = "Re: [Example/Editor] Improve the preview (#123)"
+    m.snippet = "Review comments. Please review these changes. Can you do this?"
+    for engine in [Engine.OpenAI, .Gemini, .Anthropic, .Automatic, .Codex, .Mcp] {
+        let ai = Intelligence {}
+        ai.settings.provider = engine_id(engine)
+        record_annotation(mut ai, Annotation { id: m.id.clone(), category: "reply", summary: "", author: engine_name(engine) })
+        for loaded in [true, false] {
+            m.loaded = loaded
+            m.body = "Inline comments: 1. Please fix before merge."
+            assert resolve_insight(m, Preferences {}, ai, focus_code(.Reply).to_u8(), 2).group == .Updates
+        }
+        let ad = example_mail()
+        ad.subject = "Are you building AI agents?"
+        ad.snippet = "Register today for our conference."
+        ad.bulk = true
+        assert annotated_insight(ad, Preferences {}, ai).group != .Reply
+        ad.bulk = false
+        ad.address = "noreply@example.test"
+        assert annotated_insight(ad, Preferences {}, ai).group != .Reply
+    }
+    m.loaded = true
+    assert review_result(m) == 1
+    m.sender = "Casey"
+    m.snippet = "Casey requested your review on this pull request"
+    assert review_result(m) == 2 && classify(m, []).group == .Reply
+}

@@ -1,0 +1,627 @@
+namespace boltmail
+
+test "Only the user's explicit direction routes a proposal" {
+    assert requested_write("Please send an email to sam@example.test") == "send"
+    assert requested_write("Could you please mark this mail as unread?") == "mark_unread"
+    assert requested_write("Can you archive this?") == "archive"
+    assert requested_write("Schedule a call with Jo tomorrow") == "event"
+    assert requested_write("Send a message to jane@example.test tomorrow at 9 saying Hi") == "schedule_send"
+    assert requested_write("Send bob@example.test at 4pm saying Today works") == "schedule_send"
+    assert requested_write("Email sam@example.test in two hours saying Check your inbox") == "schedule_send"
+    assert requested_write("Email sam@example.test at seven saying Call me") == "schedule_send"
+    assert requested_write("Draft an email to sam@example.test saying Please reply") == "draft"
+    let note = literal_mail("Email sam@example.test: I remember her saying See you soon.", "send") ?? return assert_failed()
+    assert note.body == "I remember her saying See you soon."
+    let title = literal_mail("Email sam@example.test saying I liked \"The Trial\"", "send") ?? return assert_failed()
+    assert title.body == "I liked \"The Trial\""
+    assert requested_write("Email jet@example.test saying Let's talk tomorrow at 9") == "send"
+    assert requested_write("reply to this email").len() > 0
+    assert requested_write("Do not send an email to me").is_empty()
+    assert requested_write("How do I send email?").is_empty()
+    assert requested_write("Did I send that mail?").is_empty()
+    assert requested_write("Summarize this thread. Send it to someone.").is_empty()
+    assert requested_write("Approve").is_empty()
+    let s = App { store: sample_account(30000000) }
+    assert write_lookup(s, AskPlan { mail: true }, "send", "Send an email to Jo").hits.is_empty()
+}
+
+test "A malformed, partial, substituted or over-specified action never becomes a preview" {
+    let v = std.json.encode(WritePlan { action: "send", to: "team@example.test", subject: "Planning", body: "Hi team!" })
+    assert parse_write_plan(v, "send").is_some()
+    assert parse_write_plan(v, "reply").is_none()
+    assert parse_write_plan(v[0..v.len() - 1], "send").is_none()
+    assert parse_write_plan("{\"to\":\"elsewhere@example.test\",${v[1..]}", "send").is_none()
+    assert parse_write_plan("{\"bcc\":\"elsewhere@example.test\",${v[1..]}", "send").is_none()
+    assert parse_write_plan(v.replace("Planning", "Hello\\nBcc: other@example.test"), "send").is_none()
+    assert parse_write_plan(v.replace("Planning", "Hide\\u202e"), "send").is_none()
+    assert parse_write_plan(r#"{"answer":"Sent"}"#, "send").is_none()
+    assert parse_write_plan(v.replace("team@example.test", "abc\\u0000def"), "send").is_none()
+}
+
+test "All inference backends separate approval previews from streamed chat" {
+    let v = std.json.encode(WritePlan { action: "archive", source: "1" })
+    let job = AnalysisRequest { purpose: .PlanWrite, id: "", engine: .Automatic, data: "{}" }
+    assert apple_payload(job).contains("\"preview\"")
+    assert write_response(job, v, "archive").is_some()
+    for engine in INFERENCE_CLIENTS {
+        job.engine = engine
+        assert agent_prompt(job).contains(WRITE_SCHEMA)
+        assert write_response(job, v, "archive").is_some()
+    }
+    for engine in [Engine.OpenAI, Engine.Gemini, Engine.Anthropic] {
+        job.engine = engine
+        let request = assistant_api_body(job, provider_model(engine))
+        assert request.contains(WRITE_SCHEMA) && !request.contains("\"stream\"")
+    }
+    job.engine = .OpenAI
+    let response = "{\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":${quote(v)}}]}]}"
+    assert write_response(job, response, "archive").is_some()
+    assert write_response(job, response.replace("completed", "incomplete"), "archive").is_none()
+    job.purpose = .Ask
+    assert write_response(job, response, "archive").is_none()
+}
+
+priv fn approval_fixture() -> App {
+    let s = App { store: sample_account(29001080), now: 29001080, seconds: 1740064800, foreground: true }
+    s.chat.open = true
+    rebuild_mail(mut s)
+    move s
+}
+
+test "An outgoing chat preview is inert and shows the actual address and signature" {
+    provide { Platform, Network } {
+        let s = approval_fixture()
+        s.prefs.signature = "Thanks,\nAlex"
+        ask_question(mut s, "Send an email to priya@example.com subject Design review saying Friday works for me.")
+        assert chat_step(mut s)
+        assert !chat_busy(s.chat) && pending_review(s.chat) == .Some(s.seconds + 600)
+        assert s.queue.is_empty() && s.sync.pending.is_empty() && s.tabs.is_empty()
+        let card = s.chat.turns[0].review ?? return assert_failed()
+        let d = card.mail ?? return assert_failed()
+        assert d.to == "priya@example.com" && d.subject == "Design review"
+        assert d.text == "Friday works for me.\n\nThanks,\nAlex"
+        assert card.details[0].text == s.store.account && card.details[1].text == d.to && card.details[3].text == d.text
+    }
+}
+
+priv fn literal_request(mut s: App) needs { Platform, Network } {
+    ask_question(mut s, "Email jamie@example.test saying I’ll be there Friday.")
+    let _ = chat_step(mut s)
+}
+
+test "Send requires an explicit positive decision and one decision queues at most once" {
+    provide { Window, Platform, Network } {
+        let s = approval_fixture()
+        literal_request(mut s)
+        let n = s.chat.serial
+        assert pending_review(s.chat).is_some()
+        for kind in [DOUBLE, RIGHT_CLICK, WAKE, MOVE, KEY, TEXT] {
+            chat_action(mut s, .ChatApprove(n), Input { kind, key: 13 })
+        }
+        chat_action(mut s, .ChatApprove(n + 1), Input { kind: CLICK })
+        assert s.queue.is_empty() && pending_review(s.chat).is_some()
+        chat_action(mut s, .ChatApprove(n), Input { kind: CLICK })
+        chat_action(mut s, .ChatApprove(n), Input { kind: CLICK })
+        assert s.queue.len() == 1 && s.chat.turns[0].outcome == .Queued
+        assert s.queue[0].draft.to == "jamie@example.test" && s.queue[0].when == s.seconds + 8
+        s.seconds += 8
+        release_outbox(mut s)
+        assert s.chat.turns[0].outcome == .Done && s.queue.is_empty()
+        decide_chat(mut s, n, .ChatApprove(n))
+        assert s.queue.is_empty() && s.sync.pending.is_empty()
+    }
+}
+
+test "Conversation consent expires, is account-specific and is never carried into the next question" {
+    provide { Platform, Network } {
+        for attempt in 0..10 {
+            let s = approval_fixture()
+            literal_request(mut s)
+            let n = s.chat.serial
+            assert pending_review(s.chat).is_some()
+            match attempt {
+                0 => decide_chat(mut s, n, .ChatReject(n)),
+                1 => s.seconds += 600,
+                2 => s.accounts.serial += 1,
+                3 => s.store.account = "other@example.test",
+                4 => clear_chat(mut s.chat),
+                5 => ask_question(mut s, "What meetings do I have tomorrow?"),
+                6 => s.accounts.adding.active = true,
+                7 => s.chat.open = false,
+                8 => s.foreground = false,
+                _ => s.chat.entry.fields[0] = "Actually, change the recipient"
+            }
+            decide_chat(mut s, n, .ChatApprove(n))
+            assert s.queue.is_empty() && s.sync.pending.is_empty()
+            if attempt < 7 { assert pending_review(s.chat).is_none() }
+            if attempt == 1 { assert s.chat.turns[0].outcome == .Expired }
+            if attempt == 0 { assert s.chat.turns[0].outcome == .Rejected }
+            if attempt == 5 { assert s.chat.turns[0].outcome == .Replaced }
+        }
+    }
+}
+
+test "Undo and editing remove the permission rather than reserving a future send" {
+    provide { Platform, Network } {
+        for edit in [true, false] {
+            let s = approval_fixture()
+            literal_request(mut s)
+            let n = s.chat.serial
+            if edit { decide_chat(mut s, n, .ChatEdit(n)) }
+            else {
+                decide_chat(mut s, n, .ChatApprove(n))
+                assert s.queue.len() == 1
+                cancel_queued(mut s, 0)
+                assert s.chat.turns[0].outcome == .Rejected
+            }
+            decide_chat(mut s, n, .ChatApprove(n))
+            assert s.page == .Compose && s.queue.is_empty() && pending_review(s.chat).is_none()
+            assert s.form.fields[0] == "jamie@example.test" && s.form.fields[4] == "I’ll be there Friday."
+        }
+    }
+}
+
+test "An invented destination, substring match, duplicate or omitted recipient fails closed" {
+    assert verified_destination("Send to <one@example.com>", "one@example.com") == .Some("one@example.com")
+    assert verified_destination("Send to none@example.com", "one@example.com").is_none()
+    assert verified_destination("Send to one@example.com and joe@example.com", "one@example.com").is_none()
+    assert verified_destination("Send to one@example.com", "one@example.com, one@example.com").is_none()
+    assert verified_destination("Send to someone", "fake@example.com").is_none()
+    assert verified_destination("Send to one@example.com", "one@example.com\nBcc: other@example.com").is_none()
+    assert verified_destination("Send to one@example.com and joe@example.com", "one@example.com,joe@example.com") ==
+        .Some("one@example.com, joe@example.com")
+    assert verified_destination("Send to person@example.com.invalid", "person@example.com").is_none()
+}
+
+test "Editing the mailbox while a preview is open cannot retarget it by row" {
+    provide { Platform, Network } {
+        for changed in [true, false] {
+            let s = approval_fixture()
+            let m = example_message()
+            m.flags.inbox = true
+            let i = s.store.mail.len()
+            s.store.mail.push(move m)
+            s.page = .Reader
+            s.current = i
+            rebuild_mail(mut s)
+            ask_question(mut s, "Archive this email")
+            assert chat_step(mut s)
+            assert pending_review(s.chat).is_some() && s.store.mail[i].flags.inbox
+            let n = s.chat.serial
+            s.current = 0
+            let flags = s.store.mail[0].flags
+            if changed { s.store.mail[i].subject = "Updated after preview" }
+            decide_chat(mut s, n, .ChatApprove(n))
+            assert s.store.mail[0].flags == flags && s.store.mail[i].flags.inbox == changed
+            if changed { assert s.chat.turns[0].outcome == .Failed }
+            else { assert s.chat.turns[0].outcome == .Done }
+        }
+    }
+}
+
+test "Typed consent cannot click through and cancel still works from the prompt" {
+    provide { Platform, Network } {
+        let s = approval_fixture()
+        literal_request(mut s)
+        let n = s.chat.serial
+        for approval in ["Yes", "ok!", "approve", "Send it.", "Confirm"] {
+            ask_question(mut s, approval)
+            assert pending_review(s.chat).is_some() && s.chat.remind && s.chat.serial == n
+            assert s.queue.is_empty() && s.chat.lookup.is_none() && s.sync.pending.is_empty()
+        }
+        ask_question(mut s, "Forget it")
+        assert pending_review(s.chat).is_none() && s.chat.turns[0].outcome == .Replaced
+        let _ = chat_step(mut s)
+        literal_request(mut s)
+        ask_question(mut s, "Reject")
+        assert s.chat.turns[2].outcome == .Rejected && pending_review(s.chat).is_none()
+        assert s.queue.is_empty()
+    }
+}
+
+test "A literal body can contain another address without making it a recipient" {
+    provide { Platform, Network } {
+        let s = approval_fixture()
+        let text = "Send mail to anna@example.test subject Team saying Contact bob@example.test about the shortlist."
+        assert verified_destination(text, "anna@example.test, bob@example.test").is_none()
+        ask_question(mut s, text)
+        let _ = chat_step(mut s)
+        let card = s.chat.turns[0].review ?? return assert_failed()
+        let d = card.mail ?? return assert_failed()
+        assert d.to == "anna@example.test" && d.subject == "Team"
+        assert d.text == "Contact bob@example.test about the shortlist."
+        assert verified_destination("Send to alex@example.test and alex@example.test", "alex@example.test").is_none()
+        assert verified_destination("Send to alex@example.test and a@bad", "alex@example.test").is_none()
+        assert verified_destination("Send to alex@example.test and ALEX@example.test", "alex@example.test, ALEX@example.test").is_none()
+    }
+}
+
+test "Missing context, bulk directives, hidden copies and attachments do not offer a partial operation" {
+    provide { Platform, Network } {
+        let s = approval_fixture()
+        for prompt in ["Archive this email.", "Forward it to jo@example.test", "Mark this as read", "Star that message",
+            "Archive all emails", "Move these emails to trash", "Delete both messages", "Archive this and mark as read",
+            "Reply all saying Hello", "Email alex@example.test cc jamie@example.test saying Hello",
+            "Send to joe@example.test bcc: tom@example.test saying Hello", "Send to alex@example.test and attach my contract"] {
+            ask_question(mut s, prompt)
+            let _ = chat_step(mut s)
+            assert !chat_busy(s.chat) && pending_review(s.chat).is_none()
+            assert s.chat.turns[s.chat.turns.len()-1].sources.is_empty() && s.queue.is_empty() && s.sync.pending.is_empty()
+        }
+    }
+}
+
+priv fn model_review_fixture() -> App {
+    let s = chat_fixture()
+    s.store.account = s.bound.clone()
+    s.chat.open = true
+    s.chat.focus = true
+    s.foreground = true
+    s.seconds = s.now * 60
+    s.sync.session_only = true
+    s.zone = "Etc/UTC"
+    s.store.mail[0].flags.inbox = true
+    s.store.mail[0].thread = "f1"
+    s.store.mail[0].message_id = "<jamie.1@example.test>"
+    s.store.mail[0].opened = true
+    s.page = .Reader
+    rebuild_mail(mut s)
+    move s
+}
+
+priv fn approval_wire(v: WritePlan) -> Reply {
+    let raw = std.json.encode(v)
+    Reply { status: 200, data: "{\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":${quote(raw)}}]}]}" }
+}
+
+priv fn model_review(mut s: App, question: str, plan: WritePlan) -> bool needs { Platform } {
+    ask_question(mut s, question)
+    let lookup = std.mem.replace(mut s.chat.lookup, .None) ?? return false
+    let job = chat_request(mut s, move lookup)
+    if job.purpose != .PlanWrite || !plan_result(mut s, job, approval_wire(plan)) { return false }
+    pending_review(s.chat).is_some()
+}
+
+test "Typed completions from the wrong turn or provider never authorize a send" {
+    provide { Platform, Network } {
+        let s = model_review_fixture()
+        let plan = WritePlan { action: "send", to: "team@example.test", subject: "Proofs", body: "Can we meet?" }
+        ask_question(mut s, "Email team@example.test to arrange a meeting.")
+        let lookup = std.mem.replace(mut s.chat.lookup, .None) ?? return assert_failed()
+        let job = chat_request(mut s, move lookup)
+        let data = approval_wire(plan)
+        assert !job.data.contains("Jamie") && !job.data.contains("m123")
+        stop_chat(mut s)
+        ask_question(mut s, "Email team@example.test with the latest update")
+        assert !plan_result(mut s, job, data)
+        let second = std.mem.replace(mut s.chat.lookup, .None) ?? return assert_failed()
+        let newer = chat_request(mut s, move second)
+        s.ai.settings.provider = "anthropic"
+        assert !plan_result(mut s, newer, data)
+        s.ai.settings.provider = "openai"
+        assert plan_result(mut s, newer, data) && pending_review(s.chat).is_some()
+        assert !plan_result(mut s, newer, data)
+        assert s.queue.is_empty() && s.sync.pending.is_empty()
+        s.ai.settings.provider = "anthropic"
+        decide_chat(mut s, newer.serial, .ChatApprove(newer.serial))
+        assert s.queue.is_empty() && s.chat.turns[1].outcome == .Failed
+    }
+}
+
+test "A model reply cannot change the user’s selected message, thread or recipient" {
+    provide { Platform } {
+        let reply = WritePlan { action: "reply", source: "1", body: "I'll check the proofs." }
+        for attempt in 0..7 {
+            let s = model_review_fixture()
+            let other = example_message()
+            other.id = "m124"
+            other.thread = "f1"
+            other.message_id = "<jamie.2@example.test>"
+            other.address = "different@example.test"
+            s.store.mail.push(move other)
+            if attempt == 0 { s.store.mail[0].reply_to = "external@elsewhere.test" }
+            let p = reply.clone()
+            if attempt == 1 { p.source = "2" }
+            if attempt == 2 { p.to = "new@example.test" }
+            let question = if attempt == 3 { "Reply to alex@example.test about this email." } else { "Reply to this email." }
+            let ready = model_review(mut s, question, p)
+            assert ready == (attempt >= 4)
+            assert s.queue.is_empty() && s.sync.pending.is_empty()
+            if attempt == 4 { s.store.mail[0].thread = "f2" }
+            if attempt == 5 { s.store.mail[0].reply_to = "new@example.test" }
+            let n = s.chat.serial
+            decide_chat(mut s, n, .ChatApprove(n))
+            if attempt == 6 {
+                assert s.queue.len() == 1
+                let d = s.queue[0].draft
+                assert d.to == "jamie@example.test" && d.thread == "f1" && d.in_reply_to == "<jamie.1@example.test>"
+            } else { assert s.queue.is_empty() }
+        }
+    }
+}
+
+test "Signature and forward text are reviewed exactly and an edited source blocks forwarding" {
+    provide { Platform } {
+        let s = model_review_fixture()
+        let forward = WritePlan { action: "forward", source: "1", to: "sam@example.test", body: "See below." }
+        assert model_review(mut s, "Forward this email to sam@example.test", forward)
+        let card = s.chat.turns[0].review ?? return assert_failed()
+        let d = card.mail ?? return assert_failed()
+        assert d.text.contains(s.store.mail[0].body) && card.details[card.details.len()-1].text == d.text
+        assert d.attachments.is_empty() && d.cc.is_empty() && d.bcc.is_empty()
+        s.store.mail[0].body = "Replaced since the preview."
+        let n = s.chat.serial
+        decide_chat(mut s, n, .ChatApprove(n))
+        assert s.queue.is_empty() && s.chat.turns[0].outcome == .Failed
+    }
+}
+
+test "Undo recovers a separate dirty compose tab without replacing another editor" {
+    provide { Window, Platform, Network } {
+        for page in [Page.Compose, Page.Edit] {
+            let s = approval_fixture()
+            literal_request(mut s)
+            let n = s.chat.serial
+            decide_chat(mut s, n, .ChatApprove(n))
+            if page == .Compose { begin_compose(mut s, Draft { to: "other@example.test", bcc: "private@example.test" }, "", 4) }
+            else { s.page = .Edit; s.form = Form { fields: [""], focus: 0 } }
+            let count = s.tabs.len()
+            let active = s.form.focus
+            s.form.fields[active] = "Unrelated work in progress."
+            s.form.dirty = true
+            chat_action(mut s, .ChatUndo(n), Input { kind: CLICK })
+            assert s.queue.is_empty() && s.page == page && s.tabs.len() == count + 1
+            assert s.form.dirty && s.form.fields[active] == "Unrelated work in progress."
+            assert s.tabs[count].form.dirty && s.tabs[count].draft.to == "jamie@example.test"
+            assert s.tabs[count].draft.bcc.is_empty() && s.chat.turns[0].outcome == .Rejected
+            assert recovery_record(mut s).contains("jamie@example.test")
+        }
+    }
+}
+
+priv fn review_fixture_calendar() -> App {
+    let s = model_review_fixture()
+    s.page = .Calendar
+    s.day = day_of(s.now)
+    s.store.calendars.push(Calendar { id: "work", primary: true, name: "Team", writable: true, meet_allowed: true })
+    s.store.events.push(Event { id: "proof-1", calendar: "work", title: "Proof review", etag: "\"a1\"",
+        organizer: "jo@example.test", response: "needsAction", start: s.now + 210, end: s.now + 255 })
+    move s
+}
+
+test "Calendar invites bind the reviewed time, guests, Meet link and primary calendar" {
+    provide { Platform } {
+        for attempt in 0..7 {
+            let s = review_fixture_calendar()
+            let day = iso(s.day + 2)
+            let plan = WritePlan { action: "event", subject: "Proofs", value: "meet", date: day.clone(), time: "15:30",
+                minutes: "45", to: "jo@example.test" }
+            let prompt = "Schedule a meeting with jo@example.test on $day at 15:30 for 45 minutes with Google Meet."
+            if attempt == 0 { plan.to = "extra@example.test" }
+            if attempt == 1 { plan.date = iso(s.day - 1) }
+            if attempt == 2 { plan.minutes = "1441" }
+            let ready = model_review(mut s, prompt, plan)
+            assert ready == (attempt >= 3)
+            assert s.sync.pending.is_empty() && s.store.events.len() == 1
+            if !ready { continue }
+            if attempt == 3 { s.zone = "Europe/London" }
+            if attempt == 4 { s.store.calendars[0].writable = false }
+            if attempt == 5 { s.store.calendars[0].meet_allowed = false }
+            let n = s.chat.serial
+            decide_chat(mut s, n, .ChatApprove(n))
+            decide_chat(mut s, n, .ChatApprove(n))
+            if attempt < 6 { assert s.sync.pending.is_empty(); continue }
+            assert s.sync.pending.len() == 1 && s.chat.turns[0].outcome == .Approved
+            let job = s.sync.pending[0]
+            assert job.task == .SaveEvent && job.chat_turn == n && job.aux == "work"
+            assert job.request.url.contains("sendUpdates=all") && job.request.url.contains("conferenceDataVersion=1")
+            assert job.request.body.contains("jo@example.test") && job.request.body.contains("hangoutsMeet")
+            assert job.request.body.contains("T15:30:00") && job.request.body.contains("T16:15:00")
+        }
+    }
+}
+
+test "A changed invitation or stale event token cannot be accepted, declined or moved" {
+    provide { Platform } {
+        for moving in [true, false] {
+            for attempt in 0..7 {
+                let s = review_fixture_calendar()
+                let p = if moving {
+                    WritePlan { action: "reschedule", source: "1", date: iso(s.day + 2), time: "14:00" }
+                } else { WritePlan { action: "rsvp", source: "1", value: "accepted" } }
+                let prompt = if moving { "Reschedule the Proof review meeting to 2pm" } else { "Accept the Proof review invite" }
+                assert model_review(mut s, prompt, p)
+                assert s.sync.pending.is_empty()
+                match attempt {
+                    0 => s.store.events[0].etag = "\"new\"",
+                    1 => s.store.events[0].organizer = "different@example.test",
+                    2 => s.store.events[0].start += 30,
+                    3 => s.store.events[0].restricted = true,
+                    4 => s.store.events[0].response = "declined",
+                    5 => s.prefs.hidden.push("work"),
+                    _ => {}
+                }
+                let n = s.chat.serial
+                decide_chat(mut s, n, .ChatApprove(n))
+                if attempt < 6 { assert s.sync.pending.is_empty() && s.chat.turns[0].outcome == .Failed; continue }
+                assert s.sync.pending.len() == 1 && s.sync.pending[0].request.etag == "\"a1\""
+                assert s.sync.pending[0].chat_turn == n && s.chat.turns[0].outcome == .Approved
+                if moving {
+                    assert s.sync.pending[0].request.url.contains("sendUpdates=none")
+                    assert s.sync.pending[0].last - s.sync.pending[0].first == 45
+                    let other = s.sync.shifted[0].clone()
+                    change_time(mut s, move other, s.now + 600, s.now + 640, false)
+                    assert s.sync.pending.len() == 1 && s.chat.turns[0].outcome == .Replaced
+                } else {
+                    assert s.sync.pending[0].request.body.contains("\"responseStatus\":\"accepted\"")
+                    let job = s.sync.pending.remove(0) ?? return assert_failed()
+                    reject_job(mut s, job, 412)
+                    assert s.chat.turns[0].outcome == .Failed
+                }
+            }
+        }
+    }
+}
+
+test "Receipts check the provider response and settle only the corresponding approved turn" {
+    provide { Platform } {
+        for attempt in 0..4 {
+            let s = model_review_fixture()
+            assert model_review(mut s, "Archive this", WritePlan { action: "archive", source: "1" })
+            let n = s.chat.serial
+            decide_chat(mut s, n, .ChatApprove(n))
+            let job = s.sync.pending.remove(0) ?? return assert_failed()
+            assert job.task == .Modify && s.chat.turns[0].outcome == .Approved
+            if attempt == 0 { reject_job(mut s, job, 403); assert s.store.mail[0].flags.inbox }
+            else {
+                let data = match attempt {
+                    1 => r#"{"id":"other","labelIds":[]}"#,
+                    2 => r#"{"id":"m123","labelIds":["INBOX"]}"#,
+                    _ => r#"{"id":"m123","labelIds":["CATEGORY_PERSONAL"]}"#
+                }
+                chat_job_result(mut s.chat, job, true, data)
+            }
+            assert s.chat.turns[0].outcome == if attempt == 3 { ChatOutcome.Done } else { ChatOutcome.Failed }
+            chat_job_result(mut s.chat, job, false, "")
+            if attempt == 3 { assert s.chat.turns[0].answer == "Archived" }
+        }
+        let label = Job { task: .Label, id: "m123", aux: "Label_01", request: Request { url: "" } }
+        assert verified_change(label, "tag", r#"{"id":"m123","labelIds":[]}"#).is_empty()
+        assert verified_change(label, "tag", r#"{"id":"m123","labelIds":["Label_01"]}"#) == "Label added"
+        label.removing_label = true
+        assert verified_change(label, "untag", r#"{"id":"m123","labelIds":["Label_01"]}"#).is_empty()
+    }
+}
+
+test "Changing a label name or category while waiting cannot silently change the reviewed action" {
+    provide { Platform } {
+        for kind in ["tag", "category"] {
+            let s = model_review_fixture()
+            s.store.labels.push(Label { id: "Label_01", name: "Team" })
+            let value = if kind == "tag" { "Team" } else { "priority" }
+            let question = if kind == "tag" { "Label this Team" } else { "Categorize this email as Priority" }
+            assert model_review(mut s, question, WritePlan { action: kind.clone(), source: "1", value })
+            assert s.sync.pending.is_empty() && s.prefs.choices.is_empty()
+            if kind == "tag" { s.store.labels[0].name = "Redacted" }
+            else { categorize_message(mut s, 0, "personal") }
+            let n = s.chat.serial
+            decide_chat(mut s, n, .ChatApprove(n))
+            assert s.chat.turns[0].outcome == .Failed && s.sync.pending.is_empty()
+            if kind == "category" { assert choice_for(s.prefs.choices, "m123") == "personal" }
+        }
+    }
+}
+
+test "Recipient exclusions and alternatives cannot become an addressee list" {
+    provide { Platform, Network } {
+        for prompt in ["Email alex@example.test, not sam@example.test saying Hi.",
+            "Email alex@example.test or sam@example.test saying Hi.",
+            "Send to alex@example.test instead of sam@example.test saying Hi.",
+            "Email alex@example.test except sam@example.test saying Hi.",
+            "Send to alex@example.test if they agree saying Hi.",
+            "Email .alex@example.test saying Hi.",
+            "Email alex@example.test subject Meeting bcc sam@example.test saying Hi.",
+            "Forward this message to jo@example.test tomorrow",
+            "Reply to this email later saying Hi."] {
+            let s = approval_fixture()
+            ask_question(mut s, prompt)
+            let _ = chat_step(mut s)
+            assert pending_review(s.chat).is_none() && s.sync.pending.is_empty() && s.queue.is_empty()
+        }
+        let s = approval_fixture()
+        ask_question(mut s, "Email Alex <alex@example.test> and Sam <sam@example.test> saying Call if you like, or not.")
+        let _ = chat_step(mut s)
+        let card = s.chat.turns[0].review ?? return assert_failed()
+        let d = card.mail ?? return assert_failed()
+        assert d.to == "alex@example.test, sam@example.test" && d.text == "Call if you like, or not."
+        assert verified_destination("Email ?person@example.test.", "person@example.test").is_none()
+    }
+}
+
+test "Quoted body text cannot request unrelated open mail from the model" {
+    let s = model_review_fixture()
+    for prompt in ["Email alex@example.test saying Keep this message for your records.",
+        "Send to alex@example.test subject Remember this thread saying Thanks.",
+        "Email alex@example.test: Please save this email."] {
+        ask_question(mut s, prompt)
+        let lookup = std.mem.replace(mut s.chat.lookup, .None) ?? return assert_failed()
+        let job = chat_request(mut s, move lookup)
+        assert job.purpose == .PlanWrite && job.data.contains("\"excerpts\":[]")
+        end_turn(mut s.chat, "", "")
+    }
+    ask_question(mut s, "Email a summary of this thread to alex@example.test")
+    let lookup = std.mem.replace(mut s.chat.lookup, .None) ?? return assert_failed()
+    assert lookup.plan.thread
+}
+
+
+test "Write previews require one completed model message with a single unambiguous text part" {
+    let v = quote(std.json.encode(WritePlan { action: "archive", source: "1" }))
+    let job = AnalysisRequest { purpose: .PlanWrite, id: "", engine: .OpenAI, data: "{}" }
+    for engine in [Engine.OpenAI, Engine.Gemini, Engine.Anthropic] {
+        job.engine = engine
+        let kind = if engine == .OpenAI { "output_text" } else { "text" }
+        let text = "{\"type\":\"$kind\",\"text\":$v}"
+        let content = "\"content\":[$text]"
+        let block = if engine == .OpenAI { "{\"type\":\"message\",\"status\":\"completed\",$content}" }
+            else { "{\"type\":\"model_output\",$content}" }
+        let wire = if engine == .OpenAI { "{\"status\":\"completed\",\"output\":[{\"type\":\"reasoning\"},$block]}" }
+            else if engine == .Gemini { "{\"status\":\"completed\",\"steps\":[{\"type\":\"thought\"},$block]}" }
+            else { "{\"stop_reason\":\"end_turn\",$content}" }
+        assert write_response(job, wire, "archive").is_some()
+        assert write_response(job, wire.replace(text, "$text,$text"), "archive").is_none()
+        assert write_response(job, wire.replace(text, "$text,{\"type\":\"refusal\"}"), "archive").is_none()
+        assert write_response(job, wire.replace(content, "$content,$content"), "archive").is_none()
+        assert write_response(job, wire.replace(content, "\"content\":[{\"type\":\"$kind\",\"text\":$v,\"text\":$v}]"), "archive").is_none()
+        if engine != .Anthropic {
+            assert write_response(job, wire.replace(block, "$block,$block"), "archive").is_none()
+            assert write_response(job, wire.replace(block, "$block,{\"type\":\"function_call\"}"), "archive").is_none()
+            assert write_response(job, wire.replace("completed", "in_progress"), "archive").is_none()
+        } else {
+            assert write_response(job, wire.replace("end_turn", "max_tokens"), "archive").is_none()
+            assert write_response(job, wire.replace(text, "{\"type\":\"thinking\"},$text"), "archive").is_some()
+        }
+        assert write_response(job, wire.replace(content, "\"error\":true,$content"), "archive").is_none()
+    }
+    job.engine = .Rules
+    assert write_response(job, std.json.encode(WritePlan { action: "archive", source: "1" }), "archive").is_none()
+}
+
+test "Explicit wording and subject bind the review even when the model improvises" {
+    provide { Platform } {
+        let s = model_review_fixture()
+        let mail = WritePlan { action: "send", to: "team@example.test", subject: "Unrelated subject", body: "Wrong date." }
+        let text = "Email team@example.test subject “Print proofs” saying \"Keep  both lines.\nSee you Friday!\""
+        assert model_review(mut s, text, mail)
+        let card = s.chat.turns[0].review ?? return assert_failed()
+        let draft = card.mail ?? return assert_failed()
+        assert draft.subject == "Print proofs" && draft.text == "Keep  both lines.\nSee you Friday!"
+        assert card.details[3].text == draft.text
+        let n = s.chat.serial
+        decide_chat(mut s, n, .ChatApprove(n))
+        assert s.queue.len() == 1 && s.queue[0].draft.text == "Keep  both lines.\nSee you Friday!"
+        let reply = WritePlan { action: "reply", source: "1", body: "I agree to these terms." }
+        assert model_review(mut s, "Reply to this email saying “Please send me the terms.”", reply)
+        let next = s.chat.turns[1].review ?? return assert_failed()
+        let d = next.mail ?? return assert_failed()
+        assert d.text == "Please send me the terms."
+    }
+}
+
+test "Invitation replies cannot reverse an explicit choice" {
+    provide { Platform } {
+        for attempt in 0..4 {
+            let s = review_fixture_calendar()
+            let answer = if attempt == 0 { "declined" } else { "accepted" }
+            let prompt = match attempt {
+                0 => "Accept the Proof review invite",
+                1 => "Please decline the Proof review invite",
+                2 => "RSVP maybe to the Proof review invite",
+                _ => "RSVP yes to the Proof review invite"
+            }
+            let ready = model_review(mut s, prompt, WritePlan { action: "rsvp", source: "1", value: answer })
+            assert ready == (attempt == 3)
+            assert s.sync.pending.is_empty()
+        }
+    }
+}

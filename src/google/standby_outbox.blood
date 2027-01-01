@@ -1,0 +1,138 @@
+namespace boltmail
+
+priv fn sending_now(s: App, id: str) -> bool {
+    fetching(s.sync, .Send, id) || s.accounts.background.active == .Send &&
+        s.accounts.background.owner == s.bound && s.accounts.background.id == id
+}
+
+// The user may select the owner while its scheduled send or token
+// refresh is in flight. Finish against the live queue, never a disk copy.
+priv fn receive_selected(mut s: App, task: PassiveTask, reply: Reply) -> bool needs { Platform } {
+    let ok = reply.status >= 200 && reply.status < 300 && valid_document(reply.data)
+    let root = std.json.Cursor.new(reply.data)
+    if task == .Send {
+        let id = s.accounts.background.id.clone()
+        let i = queue_index(s.queue, id) ?? return false
+        if !s.queue[i].held { return false }
+        let job = Job { task: .Send, id, request: Request { url: "" } }
+        if ok { write_result(mut s, job, root) }
+        else { reject_job(mut s, job, reply.status) }
+        return true
+    }
+    // A failed refresh leaves the normal foreground retry and identity
+    // check in place. Do not mark the token verified before that check.
+    if task == .Refresh && ok {
+        let imap = s.sync.imap
+        let rotated = !field(root, "refresh_token").is_empty()
+        if accept_token(mut s, root, .None) && !s.sync.detached && (rotated || imap != s.sync.imap) && !remember_account(mut s) {
+            notice(mut s, "Couldn’t save the updated login")
+            return true
+        }
+    }
+    false
+}
+
+// Read only the specific mailbox's outbox. The scratch state has no Google
+// jobs, mail library or editor state from the foreground account.
+priv fn passive_outbox(item: AccountProfile, now: i64) -> Option<App> needs { Platform } {
+    let queue = std.json.decode<Outbox>(read_slot(OUTBOX)) ?? return .None
+    if queue.account != item.login.account || queue.queued.len() > OUTBOX_LIMIT { return .None }
+    let local = App { sample: false, bound: item.login.account.clone(), seconds: now / 1000, fraction: now % 1000,
+        store: Store { account: item.login.account.clone() }, queue: move queue.queued }
+    local.prefs = std.json.decode<Preferences>(read_slot(SETTINGS)) ?? Preferences {}
+    restore_receipts(mut local)
+    .Some(move local)
+}
+
+priv fn missed_outgoing(item: Queued, now: i64, started: i64) -> bool {
+    let due = item.when * 1000 + item.fraction
+    due <= now && (started <= 0 || due <= started || now - due > 120000)
+}
+
+priv struct PassiveSend { id: str, next: i64, submitted: bool }
+
+// Queue changes go to disk before the network can see any bytes. A missed
+// deadline at startup, ambiguous HTTP result or crash leaves a held draft.
+priv fn submit_parked(item: AccountProfile, token: str, now: i64, started: i64) -> Option<PassiveSend> needs { Platform, Network } {
+    let local = passive_outbox(item, now)?
+    let due = next_outgoing(local.queue)
+    if due == 0 || due > now { return .Some(PassiveSend { id: "", next: due, submitted: false }) }
+    for i in 0..local.queue.len() {
+        let q = local.queue[i]
+        if q.held || q.when * 1000 + q.fraction != due { continue }
+        let id = q.id.clone()
+        let missed = missed_outgoing(q, now, started)
+        local.queue[i].held = true
+        let request: Option<Request> = if missed { .None } else { outgoing_request(mut local, i) }
+        if !store_queue(local) { return .None }
+        let submitted = false
+        if request is .Some(r) {
+            // The native upload path snapshots the key and opens every
+            // attachment now, before the foreground profile is restored.
+            submitted = if external_client(item.login.client) {
+                Network.standby_submit(if r.streaming { 13 } else { 12 }, r.method, r.url, r.body,
+                    provider_auth(item.login.client, token, item.login.account)) == 1
+            } else { Network.standby_submit(if r.streaming { 6 } else { 0 }, r.method, r.url, r.body, token) == 1 }
+        }
+        return .Some(PassiveSend { id, next: next_outgoing(local.queue), submitted })
+    }
+    .None
+}
+
+priv fn start_passive_send(mut s: App, i: u64) -> bool needs { Platform, Network } {
+    let item = s.accounts.book.items[i]
+    let now = account_time(s)
+    let result: Option<PassiveSend> = .None
+    if select_profile(item) {
+        result = submit_parked(item, s.accounts.background.boxes[i].token, now, s.accounts.background.started)
+    }
+    let _ = resume_profile(s.accounts.book.items[s.accounts.book.current])
+    if result is .Some(sent) {
+        s.accounts.book.items[i].outgoing = sent.next
+        if sent.submitted {
+            s.accounts.background.id = move sent.id
+            return true
+        }
+        if sent.id.is_empty() { return false }
+    } else {
+        // A missing file or an unavailable volume must not spin the UI.
+        s.accounts.background.boxes[i].retry_at = now + 60000
+    }
+    s.accounts.background.boxes[i].missed_send = true
+    false
+}
+
+priv fn finish_parked(item: AccountProfile, now: i64, queued: str, sent: str) -> bool needs { Platform } {
+    let local = passive_outbox(item, now) ?? return false
+    let i = queue_index(local.queue, queued) ?? return false
+    if !local.queue[i].held || !valid_id(sent) { return false }
+    register_sent(mut local, i, sent)
+    let removed = local.queue.remove(i) ?? return false
+    if !store_queue(local) { return false }
+    if removed.draft.remind > 0 && watched_settings(read_slot(SETTINGS), removed.draft, sent, now / 1000) is .Some(text) {
+        let _ = save_slot(SETTINGS, text)
+    }
+    let _ = save_receipts(mut local)
+    if !removed.draft.attachments.is_empty() {
+        // A forwarded file may still be referenced by another draft.
+        let empty: Vec<u8> = []
+        if Platform.read(RECOVERY, mut empty) > 0 {
+            let editors = std.json.decode<Recovery>(read_slot(RECOVERY)) ?? return true
+            if editors.account != local.bound { return true }
+            restore_editors(mut local, move editors)
+        }
+        collect_parts(mut local.staged, removed.draft)
+        let _ = retire_parts(mut local, false)
+    }
+    true
+}
+
+priv fn finish_passive_send(mut s: App, i: u64, sent: str) needs { Platform } {
+    let item = s.accounts.book.items[i]
+    let ok = valid_id(sent) && select_profile(item) && finish_parked(item, account_time(s), s.accounts.background.id, sent)
+    let _ = resume_profile(s.accounts.book.items[s.accounts.book.current])
+    if !ok { s.accounts.background.boxes[i].missed_send = true }
+    // Never replay stale deadlines after restart. The durable held flag in
+    // OUTBOX is authoritative even if this metadata write fails.
+    let _ = write_book(s.accounts.key, s.accounts.book, s.sync.storage)
+}

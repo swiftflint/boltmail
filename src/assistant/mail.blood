@@ -1,0 +1,195 @@
+namespace boltmail
+
+priv fn allowed_excerpt(s: App, m: Mail, info: Insight) -> bool {
+    if !can_read_part(m) || m.auth_failed || m.misleading_link || m.id.starts_with("local-") ||
+        !info.code.is_empty() || info.risk > 0 || info.confidence >= LIKELY_SPAM ||
+        info.group == .Review || info.group == .Quiet || is_snoozed(s.prefs.later, m.id, s.seconds) { return false }
+    let text = "${m.subject} ${m.snippet}"
+    if private_topic(text) || sensitive_excerpt(text) { return false }
+    if m.loaded {
+        let start = bounded(m.body, 3072)
+        if private_topic(start) || sensitive_excerpt(start) { return false }
+    }
+    true
+}
+
+priv fn assistant_excerpt(m: Mail, limit: u64) -> str {
+    let snippet = if m.loaded && (m.opened || limit > 440) { reply_input(m, bounded(m.body, 3072)) } else { "" }
+    let text = if snippet.is_empty() { bounded(m.snippet, limit) } else { bounded(snippet, limit) }
+    model_text(text)
+}
+
+priv fn assistant_sender(m: Mail) -> str {
+    if m.flags.sent { return "Me" }
+    if m.sender.contains("@") { return sender_domain(m.address) }
+    model_text(bounded(m.sender, 72))
+}
+
+priv fn assistant_mail(m: Mail, score: i64, size: u64) -> Evidence {
+    let title = if m.subject.is_empty() { "No subject" } else { bounded(clean_line(m.subject), 180) }
+    let sender = assistant_sender(m)
+    let hint = "$sender · ${date_short(day_of(m.when))}"
+    let item = "{\"type\":\"email\",\"sender\":${quote(sender)},\"mine\":${m.flags.sent},\"subject\":${quote(model_text(title))},\"date\":${quote(agent_time(m.when))},\"unread\":${m.flags.unread},\"excerpt\":${quote(assistant_excerpt(m, size))}}"
+    Evidence { kind: .Mail, id: m.id.clone(), title, hint, input: item, score, when: m.when, mine: m.flags.sent }
+}
+
+priv fn mail_in_scope(q: AskPlan, f: Flags, when: i64) -> bool {
+    !f.spam && !f.trash && !f.draft && !f.scheduled && f.sent == q.sent && (!q.unread || f.unread) &&
+        (q.last == 0 || day_of(when) >= q.first && day_of(when) < q.last)
+}
+
+priv fn examine_mail(s: App, mut lookup: Lookup, m: Mail) {
+    let plan = lookup.plan
+    if !mail_in_scope(plan, m.flags, m.when) { return }
+    for filter in plan.filters { if !contains_term(m, filter) { return } }
+    let score = if plan.terms.is_empty() { 1i64 } else {
+        topic_score(plan.terms, "${m.sender} ${m.address} ${m.subject}", if m.flags.sent { "${m.recipient} ${m.snippet}" } else { m.snippet.clone() })
+    }
+    if score == 0 { return }
+    if lookup.hits.len() >= 10 {
+        let last = lookup.hits[9]
+        if score < last.score || score == last.score && m.when <= last.when { return }
+    }
+    let info = mail_insight(s, m)
+    if !allowed_excerpt(s, m, info) || plan.replies && !reply_wanted(m, info) { return }
+    keep_evidence(mut lookup, assistant_mail(m, score, 440))
+}
+
+priv fn keep_thread_preview(s: App, mut lookup: Lookup, part: PartHeader, title: str, score: i64) {
+    if !part.shareable { return }
+    let m = Mail { id: part.id.clone(), sender: part.sender.clone(), address: part.address.clone(),
+        subject: title.clone(), snippet: part.preview.clone(), when: part.when,
+        flags: Flags { sent: part.sent, unread: part.unread } }
+    if allowed_excerpt(s, m, mail_insight(s, m)) { keep_evidence(mut lookup, assistant_mail(m, score, 256)) }
+}
+
+// The current body is already in memory. Other messages in the thread
+// are excerpts, including both sides of the conversation when available.
+priv fn collect_conversation(s: App, mut lookup: Lookup, i: u64) {
+    if i >= s.store.mail.len() { return }
+    let selected = s.store.mail[i]
+    if !allowed_excerpt(s, selected, mail_insight(s, selected)) { return }
+    keep_evidence(mut lookup, assistant_mail(selected, 200, 1900))
+    if selected.thread.is_empty() { return }
+    for at in 0..s.store.mail.len() {
+        let m = s.store.mail[at]
+        if m.id == selected.id || m.thread != selected.thread && !thread_member(s, i, at) ||
+            !allowed_excerpt(s, m, mail_insight(s, m)) { continue }
+        keep_evidence(mut lookup, assistant_mail(m, 100, 440))
+    }
+    if s.conversation.id != selected.thread { return }
+    for part in s.conversation.parts {
+        if find_mail(s.store.mail, part.id).is_none() { keep_thread_preview(s, mut lookup, part, selected.subject, 100) }
+    }
+}
+
+priv fn start_lookup(s: App, move plan: AskPlan) -> Lookup {
+    let lookup = Lookup { plan: move plan }
+    if lookup.plan.thread {
+        if s.current < s.store.mail.len() && (thread_work(s) || fetching(s.sync, .Thread, s.store.mail[s.current].thread)) {
+            lookup.thread_source = s.store.mail[s.current].id.clone()
+            lookup.wait_until = s.seconds + 3
+        } else { collect_conversation(s, mut lookup, s.current) }
+        return move lookup
+    }
+    if lookup.plan.calendar { assistant_calendar(s, mut lookup) }
+    if lookup.plan.orders { assistant_orders(s, mut lookup) }
+    if !lookup.plan.mail { return move lookup }
+    lookup.size = s.library.entries.len()
+    for m in s.store.mail {
+        if lookup.size > 0 { lookup.resident.put(m.id.clone(), true) }
+        examine_mail(s, mut lookup, m)
+    }
+    move lookup
+}
+
+priv fn waiting_for_thread(s: App, lookup: Lookup) -> bool {
+    if lookup.thread_source.is_empty() || s.seconds >= lookup.wait_until { return false }
+    let i = find_mail(s.store.mail, lookup.thread_source) ?? return false
+    thread_work(s) || fetching(s.sync, .Thread, s.store.mail[i].thread)
+}
+
+priv fn lookup_header(s: App, mut lookup: Lookup, i: u64) -> Option<Mail> needs { Platform } {
+    let file = s.library.entries[i].file
+    if lookup.file != file {
+        lookup.file = file
+        lookup.block = library_read(s.library, MAIL_HEADERS + file.to_i32())
+    }
+    cached_header(lookup.block, expand_ref(s.library, i))
+}
+
+// Read each encrypted header block once across slices. Body downloads,
+// read receipts, pagination state and the folder cursor stay untouched.
+priv fn scan_mailbox(s: App, mut lookup: Lookup) needs { Platform } {
+    let ids = s.library.lookup
+    if lookup.size > s.library.entries.len() || lookup.size > ids.len() {
+        lookup.incomplete = true
+        lookup.cursor = lookup.size
+        return
+    }
+    let stop = Platform.millis() + 4
+    while lookup.cursor < lookup.size {
+        if lookup.cursor % 24 == 0 && Platform.millis() >= stop { return }
+        let i = lookup.cursor
+        lookup.cursor += 1
+        let row = s.library.entries[i]
+        if row.removed || row.file == 0 || !mail_in_scope(lookup.plan, row.flags, row.when) || lookup.resident.contains_str(ids.at(i)) { continue }
+        if lookup.hits.len() == 10 {
+            let last = lookup.hits[9]
+            let best = std.num.max(1, lookup.plan.terms.len().to_i64() * 12)
+            if last.score > best || last.score == best && row.when <= last.when { continue }
+        }
+        if lookup_header(s, mut lookup, i) is .Some(m) {
+            examine_mail(s, mut lookup, m)
+        } else { lookup.incomplete = true }
+    }
+}
+
+// Rebuild previous sources from the current local record. Follow-ups still
+// work after a page change, without retaining prompt data on the chat turn.
+priv fn refresh_evidence(s: App, mut lookup: Lookup, source: Evidence) needs { Platform } {
+    refresh_evidence_source(s, mut lookup, source, false)
+}
+
+priv fn refresh_evidence_source(s: App, mut lookup: Lookup, source: Evidence, allow_archived: bool) needs { Platform } {
+    if source.kind == .Event {
+        if event_index(s.store.events, source.calendar, source.id) is .Some(i) {
+            if calendar_evidence(s, s.store.events[i], source.score) is .Some(item) { keep_evidence(mut lookup, move item) }
+            return
+        }
+        if allow_archived && source.archived {
+            if archived_event_by_id(s, source.calendar, source.id, -source.when) is .Some(e) {
+                if e.start == -source.when && bounded(clean_line(e.title), 180) == source.title {
+                    if calendar_evidence(s, e, source.score) is .Some(item) {
+                        item.archived = true
+                        item.hint.push(" · Cached")
+                        item.input = "{\"archived\":true,${item.input[1..]}"
+                        keep_evidence(mut lookup, move item)
+                    }
+                }
+            }
+        }
+        return
+    }
+    if source.kind == .Order {
+        let i = order_index(s.store.orders, source.id) ?? return
+        if order_evidence(s.store.orders[i], source.score) is .Some(item) { keep_evidence(mut lookup, move item) }
+        return
+    }
+    let size = if source.score == 200 { 1900u64 } else { 440u64 }
+    if find_mail(s.store.mail, source.id) is .Some(i) {
+        let m = s.store.mail[i]
+        if allowed_excerpt(s, m, mail_insight(s, m)) { keep_evidence(mut lookup, assistant_mail(m, source.score, size)) }
+        return
+    }
+    if (try s.library.lookup.get_str(source.id)) is .Ok(i) {
+        let row = s.library.entries[i]
+        if row.removed || row.file == 0 { return }
+        let m = lookup_header(s, mut lookup, i) ?? return
+        if allowed_excerpt(s, m, mail_insight(s, m)) { keep_evidence(mut lookup, assistant_mail(m, source.score, size)) }
+        return
+    }
+    for part in s.conversation.parts {
+        if part.id == source.id { keep_thread_preview(s, mut lookup, part, source.title, source.score); return }
+    }
+}

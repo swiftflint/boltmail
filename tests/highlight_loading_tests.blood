@@ -1,0 +1,168 @@
+namespace boltmail
+
+test "only current message detail or a real body fetch can reserve Highlights" {
+    let s = brief_fixture(.OpenAI)
+    assert !waiting_for_brief(s) && !brief_visible(s)
+    s.ai.running = .Some(AnalysisRequest { id: s.store.mail[0].id.clone(), engine: .OpenAI })
+    assert !waiting_for_brief(s)
+    s.ai.running = .Some(AnalysisRequest { id: "elsewhere", engine: .OpenAI, detail: true })
+    assert !waiting_for_brief(s)
+    inspect_reader(mut s)
+    assert update_brief_wait(mut s) && !update_brief_wait(mut s)
+    assert brief_visible(s) && !has_highlights(s)
+    assert brief_space(s) == BRIEF_HEADER + BRIEF_PLACEHOLDER + BRIEF_GAP
+    let job = s.ai.queue.remove(0) ?? return assert_failed()
+    s.ai.running = .Some(move job)
+    assert waiting_for_brief(s)
+    s.ai.settings.provider = "gemini"
+    assert update_brief_wait(mut s) && !brief_visible(s)
+    s.ai.settings.provider = "openai"
+    s.ai.running = .None
+    s.store.mail[0].loaded = false
+    read_message(mut s, 0)
+    assert waiting_for_brief(s)
+    s.sync.pending.clear()
+    s.sync.background.clear()
+    assert !waiting_for_brief(s)
+}
+
+test "background jobs, protected mail and short folded replies never show a summary loader" {
+    let s = brief_fixture(.Gemini)
+    inspect_reader(mut s)
+    assert waiting_for_brief(s)
+    s.ai.queue[0].purpose = .Ask
+    assert !waiting_for_brief(s)
+    s.ai.queue[0].purpose = .Classify
+    s.ai.queue[0].history = true
+    assert !waiting_for_brief(s)
+    s.ai.queue[0].history = false
+    s.sync.paused = true
+    assert !waiting_for_brief(s)
+    s.sync.paused = false
+    s.insights[0].group = .Review
+    assert !waiting_for_brief(s)
+    s.insights[0].group = .Personal
+    s.store.mail[0].flags.spam = true
+    assert !waiting_for_brief(s)
+    s.store.mail[0].flags.spam = false
+    s.reader.reply = ReplyText { history: true, end: 40 }
+    assert !waiting_for_brief(s)
+    s.reader.reply = ReplyText {}
+    assert waiting_for_brief(s)
+    read_message(mut s, 1)
+    assert !waiting_for_brief(s) && !s.reader.waiting_brief
+}
+
+test "the placeholder and the real summary share a card and settle to the measured height" {
+    let s = brief_fixture(.OpenAI)
+    s.foreground = true
+    inspect_reader(mut s)
+    assert update_brief_wait(mut s)
+    let m = Motion { ready: true }
+    begin_motion(mut m, s, .None, 42, false)
+    assert m.brief_light == 1000 && m.highlights.value.x == 1000
+    assert displayed_brief_height(s, m) == BRIEF_HEADER + BRIEF_PLACEHOLDER
+    begin_motion(mut m, s, .None, 822, false)
+    assert m.clock.next == 0
+    assert brief_wave(mut m.clock, m.brief_wait_at) == 500 && m.clock.next == 855
+    m.clock.next = 829
+    assert brief_wave(mut m.clock, m.brief_wait_at) == 500 && m.clock.next == 829
+    record_annotation(mut s.ai, saved_example(s.store.mail[0].id))
+    load_brief(mut s)
+    assert update_brief_wait(mut s) && has_highlights(s)
+    s.reader.brief = Brief { width: 656, height: 38 }
+    begin_motion(mut m, s, .None, 980, false)
+    assert m.brief_light == 0 && m.brief_mix == 0 && m.brief_wait_at == -1
+    assert displayed_brief_height(s, m) == BRIEF_HEADER + BRIEF_PLACEHOLDER
+    begin_motion(mut m, s, .None, 1060, false)
+    let h = displayed_brief_height(s, m)
+    assert h > BRIEF_HEADER + 38 && h < BRIEF_HEADER + BRIEF_PLACEHOLDER
+    begin_motion(mut m, s, .None, 1680, false)
+    assert m.brief_light == 1000 && m.brief_mix == 1000 && m.clock.next == 0
+    assert displayed_brief_height(s, m) + BRIEF_GAP == brief_space(s)
+}
+
+test "closing a placeholder stays closed when the provider finishes and reduced motion stays static" {
+    provide { Window, Platform, std.sys.Host } {
+        let s = brief_fixture(.Anthropic)
+        s.foreground = true
+        s.prefs.reduce_motion = true
+        inspect_reader(mut s)
+        assert update_brief_wait(mut s)
+        let m = Motion { ready: true }
+        begin_motion(mut m, s, .None, 10, false)
+        assert brief_wave(mut m.clock, m.brief_wait_at) == -1 && m.clock.next == 0
+        mail_action(mut s, .ShowHighlights, Input { kind: CLICK })
+        assert s.reader.collapsed && brief_space(s) == BRIEF_HEADER + BRIEF_GAP
+        begin_motion(mut m, s, .None, 20, false)
+        assert m.brief_wait_at == -1 && m.highlights.value.x == 0
+        let result = saved_example(s.store.mail[0].id)
+        result.author = annotation_author(.Anthropic)
+        record_annotation(mut s.ai, move result)
+        load_brief(mut s)
+        assert update_brief_wait(mut s) && has_highlights(s)
+        assert s.reader.collapsed && brief_space(s) == BRIEF_HEADER + BRIEF_GAP
+        mail_action(mut s, .ShowHighlights, Input { kind: CLICK })
+        begin_motion(mut m, s, .None, 30, false)
+        assert m.brief_light == 1000 && m.highlights.value.x == 1000 && m.clock.next == 0
+    }
+}
+
+test "a rejected request retires its placeholder even without other changes and anchors the reader" {
+    provide { Window, Platform, Network, std.sys.Host } {
+        let s = brief_fixture(.OpenAI)
+        inspect_reader(mut s)
+        assert update_brief_wait(mut s)
+        s.scroll = 620
+        let before = brief_space(s)
+        let job = s.ai.queue.remove(0) ?? return assert_failed()
+        assert !finish_analysis(mut s, job, Reply { status: 429, data: "" })
+        assert update_brief_wait(mut s)
+        assert !brief_visible(s) && s.reader.brief_anchor == before
+        prepare_brief(mut s, 656)
+        assert s.scroll == 620 - before && !update_brief_wait(mut s)
+        inspect_reader(mut s)
+        assert s.ai.queue.is_empty() && !waiting_for_brief(s)
+    }
+}
+
+test "the placeholder hands off to a longer summary without moving a scrolled passage" {
+    provide { Window } {
+        let s = brief_fixture(.OpenAI)
+        s.foreground = true
+        inspect_reader(mut s)
+        assert update_brief_wait(mut s)
+        let m = Motion { ready: true }
+        begin_motion(mut m, s, .None, 50, false)
+        s.scroll = 414
+        record_annotation(mut s.ai, saved_example(s.store.mail[0].id))
+        load_brief(mut s)
+        assert update_brief_wait(mut s) && has_highlights(s)
+        s.reader.brief = Brief { width: 656, height: 104 }
+        prepare_brief(mut s, 656)
+        begin_motion(mut m, s, .None, 720, false)
+        assert s.scroll == 414 + 104 - BRIEF_PLACEHOLDER
+        assert m.brief_mix == 1000 && m.brief_light == 1000 && m.clock.next == 0
+    }
+}
+
+test "a desktop notification opens its own cached summary before the first reader paint" {
+    provide { Window, Platform, Network, std.sys.Host } {
+        let s = brief_fixture(.OpenAI)
+        let note = saved_example(s.store.mail[0].id)
+        record_annotation(mut s.ai, note.clone())
+        show_page(mut s, .Mail)
+        s.reader = Reader {}
+        s.sync.paused = true
+        s.arrivals.recent.push(Arrival { token: 14, id: note.id.clone() })
+        s.arrivals.clicked = 14
+        s.popup = .ConfirmLink
+        let _ = next_jobs(mut s, Input { kind: WAKE })
+        assert s.arrivals.clicked == 14 && s.page == .Mail
+        s.popup = .None
+        assert next_jobs(mut s, Input { kind: WAKE })
+        assert s.arrivals.clicked == 0 && s.page == .Reader
+        assert s.reader.saved_brief && s.reader.summary == note.summary && !s.reader.waiting_brief
+        assert s.ai.queue.is_empty() && s.ai.running.is_none()
+    }
+}

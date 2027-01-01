@@ -1,0 +1,242 @@
+namespace boltmail
+
+// A parked mailbox exists only until its last write settles. Keeping it
+// outside App lets the next selection use a clean reader and a different
+// HTTPS channel. Native jobs own their upload handles until collection.
+priv struct PendingMailbox { state: App, directory: str, retry_at: i64 = 0 }
+priv struct AccountWrites {
+    sessions: Vec<PendingMailbox> = [], draining: Vec<i32> = [],
+    retired_stream: BulkWorker = BulkWorker {}, index: Option<PendingMailbox> = .None, next_index: u64 = 0, rotate: i64 = 0
+}
+
+priv fn owns_writes(p: PendingMailbox, item: AccountProfile) -> bool {
+    p.state.bound == item.login.account && p.directory == item.directory &&
+        p.state.sync.bucket == item.login.bucket && p.state.sync.storage == item.login.storage &&
+        p.state.sync.subject == item.subject
+}
+
+priv fn pending_owner(work: AccountWrites, book: AccountBook, index: u64) -> Option<u64> {
+    if index >= book.items.len() { return .None }
+    for i in 0..work.sessions.len() {
+        if owns_writes(work.sessions[i], book.items[index]) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn switch_lane(work: AccountWrites, current: i32, writing: bool, incoming: Option<u64>) -> i32 {
+    if incoming is .Some(i) { return work.sessions[i].state.sync.lane }
+    if !writing { return current }
+    let lane = 0i32
+    loop {
+        let used = lane == current || work.draining.contains(lane)
+        if work.index is .Some(p) && p.state.sync.lane == lane { used = true }
+        for p in work.sessions { if p.state.sync.lane == lane { used = true; break } }
+        if !used { return lane }
+        lane += 1
+    }
+}
+
+priv fn detach_writes(mut s: App) {
+    s.accounts = Accounts {}
+    s.sync.pending.retain { j => finish_before_switch(j) }
+    s.sync.background.retain { j => finish_before_switch(j) }
+    s.sync.waiting_login = false
+    s.sync.listener = InboxListener {}
+    s.sync.stream = BulkWorker {}
+    s.sync.push = Push { granted: s.sync.push.granted }
+    s.sync.delta.clear()
+    s.sync.history_id = ""
+    s.sync.history_next = ""
+    s.sync.history_work = 0
+    s.sync.draft_intent = ""
+    s.sync.cal_events.clear()
+    s.sync.cal_next.clear()
+    s.sync.covered.clear()
+    s.sync.search_due = 0
+    s.sync.next_sync = 0
+    s.sync.next_calendar = 0
+    s.pager.load = PageLoad {}
+    s.seed = InitialSync { background: !s.library.book.complete && !s.library.entries.is_empty() }
+    s.agents = AgentState {}
+    s.chat = Chat {}
+    s.writer = ReplyWriter {}
+    s.waiting = WaitingList { stale: true }
+    s.replies = ReplyBatch {}
+    s.receipts.check = .None
+    s.files = Previews {}
+    s.media = ReaderMedia {}
+    s.typefaces = FontPicker {}
+    s.arrivals = Arrivals {}
+    s.grid = GridDrag {}
+    s.selecting = false
+    clear_tip(mut s, 0)
+    if s.page != .Compose && s.page != .Edit { set_folder(mut s, .Inbox) }
+}
+
+// A return before the reply arrives takes back the exact job, its
+// tentative edits and its rollback data. No request is submitted twice.
+priv fn rejoin_writes(mut s: App) needs { Platform } {
+    s.sync.detached = false
+    if !select_profile(s.accounts.book.items[s.accounts.book.current]) { locked_account(mut s); return }
+    take_standby(mut s)
+    s.keys.menu_dirty = true
+    if s.sync.write_failed {
+        notice(mut s, "Some changes couldn’t be saved. Check this account.")
+        s.sync.write_failed = false
+    }
+    if !fetching(s.sync, .Profile, "resume") {
+        let job = Job { task: .Profile, request: Request { url: "$GMAIL/profile" }, id: "resume" }
+        if s.sync.verified { enqueue(mut s, move job) }
+        else { s.sync.pending.insert(0, move job) ?? return }
+    }
+    rebuild_calendar(mut s)
+    if s.page == .Mail && local_mail(s) && !read_local_page(mut s) { import_storage_error(mut s) }
+}
+
+priv fn drain_lane(mut work: AccountWrites, lane: i32) needs { Network } {
+    if Network.mail_lane(lane) != 1 { return }
+    if Network.status() == 0 { Network.cancel(); work.draining.push(lane) }
+    else {
+        let empty: Vec<u8> = []
+        let _ = Network.collect(mut empty)
+    }
+}
+
+priv fn collect_lanes(mut work: AccountWrites) needs { Network } {
+    let n = work.draining.len()
+    while n > 0 {
+        n -= 1
+        if Network.mail_lane(work.draining[n]) != 1 || Network.status() == 0 { continue }
+        let empty: Vec<u8> = []
+        let _ = Network.collect(mut empty)
+        let _ = work.draining.remove(n) ?? continue
+    }
+}
+
+// Only the UI thread selects a storage profile. Never leave it pointed at
+// a background account while processing input, painting or saving edits.
+priv fn finish_writes(mut s: App, mut owner: App, i: u64) -> bool needs { Platform } {
+    if !save_recovery(mut owner) || !store_queue(owner) || !checkpoint_account(mut owner) { return false }
+    if recent_rows(mut owner) is .Some(index) { keep_index(mut s.accounts, i, move index) }
+    let has_history = !s.accounts.background.boxes[i].history.is_empty()
+    s.accounts.background.boxes[i].write_failed = owner.sync.write_failed
+    s.accounts.background.boxes[i].reconnect = owner.sync.paused && owner.seed.reconnect
+    if !owner.sync.paused && owner.seconds < owner.sync.expires - 30 {
+        s.accounts.background.boxes[i].verified = owner.sync.verified && has_history
+        s.accounts.background.boxes[i].token = std.mem.replace(mut owner.sync.token, "")
+        s.accounts.background.boxes[i].expires = owner.sync.expires
+    }
+    if owner.sync.write_failed {
+        for q in owner.queue {
+            if q.held { s.accounts.background.boxes[i].missed_send = true; break }
+        }
+        if owner.page == .Edit {
+            s.accounts.background.boxes[i].edit = .Some(UnfinishedEvent { editing: std.mem.replace(mut owner.editing, Event {}),
+                original: std.mem.replace(mut owner.original, .None), form: std.mem.replace(mut owner.form, Form {}),
+                meet: std.mem.replace(mut owner.meet_request, "") })
+        }
+    }
+    s.accounts.book.items[i].unread = owner.counts.inbox
+    s.accounts.book.items[i].outgoing = next_outgoing(owner.queue)
+    s.accounts.background.boxes[i].writing = false
+    s.accounts.background.wake = 0
+    true
+}
+
+priv fn advance_writes(mut s: App, mut owner: App, i: u64) -> bool needs { Platform, Network, std.sys.Fs } {
+    owner.seconds = s.seconds
+    owner.now = s.now
+    owner.fraction = s.fraction
+    if standby_writing(s.accounts, i) {
+        let reply = standby_reply() ?? return false
+        let task = std.mem.replace(mut s.accounts.background.active, .Idle)
+        owner.accounts.background.id = std.mem.replace(mut s.accounts.background.id, "")
+        s.accounts.background.owner = ""
+        s.accounts.background.wake = 0
+        let _ = receive_selected(mut owner, task, reply)
+    }
+    if owner.sync.paused && account_writing(owner) { auth_failure(mut owner, 401) }
+    let _ = network_step(mut owner)
+    // Keep an OAuth rotation even if a subsequent edit takes a long time.
+    let login = s.accounts.book.items[i].login
+    if !owner.sync.refresh.is_empty() && (login.refresh != owner.sync.refresh || (login.imap || login.can_imap) != owner.sync.imap) {
+        s.accounts.book.items[i].login.refresh = owner.sync.refresh.clone()
+        s.accounts.book.items[i].login.imap = owner.sync.imap
+        s.accounts.book.items[i].login.can_imap = owner.sync.imap
+        if !write_book(s.accounts.key, s.accounts.book, owner.sync.storage) { owner.sync.write_failed = true }
+    }
+    if owner.sync.active.is_some() || owner.sync.cancelled || account_writing(owner) { return false }
+    finish_writes(mut s, mut owner, i)
+}
+
+priv fn write_step(mut s: App, mut work: AccountWrites) -> bool needs { Platform, Network, std.sys.Fs } {
+    if work.sessions.is_empty() && work.draining.is_empty() { return false }
+    collect_lanes(mut work)
+    let changed = false
+    let n = work.sessions.len()
+    while n > 0 {
+        n -= 1
+        let p = work.sessions[n]
+        if p.retry_at > s.seconds { continue }
+        let lane = p.state.sync.lane
+        let busy = p.state.sync.active.is_some() || p.state.sync.cancelled
+        let index = other_account(s.accounts.book, p.state.bound)
+        if index is .Some(i) && owns_writes(p, s.accounts.book.items[i]) {
+            if Network.mail_lane(lane) != 1 { continue }
+            if standby_writing(s.accounts, i) {
+                if Network.standby_status() == 0 { continue }
+            } else if busy && Network.status() == 0 { continue }
+            let opened = select_profile(s.accounts.book.items[i])
+            let done = opened && advance_writes(mut s, mut work.sessions[n].state, i)
+            let restored = resume_profile(s.accounts.book.items[s.accounts.book.current])
+            if !restored { locked_account(mut s); changed = true; break }
+            if !done {
+                let owner = work.sessions[n].state
+                if !opened || owner.sync.active.is_none() && !owner.sync.cancelled {
+                    work.sessions[n].retry_at = s.seconds + 5
+                    s.accounts.background.boxes[i].write_failed = true
+                    changed = true
+                }
+                continue
+            }
+        } else if busy { drain_lane(mut work, lane) }
+        let _ = work.sessions.remove(n) ?? continue
+        if s.popup == .Account { changed = true }
+    }
+    let _ = Network.mail_lane(s.sync.lane)
+    changed
+}
+
+priv fn write_wait(s: App, work: AccountWrites, timeout: i64) -> i64 needs { Platform } {
+    let wait = timeout
+    if work.index is .Some(p) {
+        if p.state.sync.active.is_none() {
+            let due = if work.rotate > s.seconds { std.num.min(work.rotate, p.retry_at) } else { p.retry_at }
+            wait = std.num.min(wait, std.num.max(0, (due - s.seconds) * 1000 - s.fraction))
+        }
+        let resume = p.state.index_budget.resume
+        // Offline body reads already have a seconds-based retry deadline.
+        // Only a deferred IMAP slice needs a separate millisecond wake.
+        if p.state.seed.bulk.window.left > 0 || resume > 0 && p.state.sync.stream.active {
+            wait = std.num.min(wait, std.num.max(1, resume - Platform.millis()))
+        }
+    } else if !work.retired_stream.active && index_candidate(s, work.next_index).is_some() { return 0 }
+    for p in work.sessions {
+        if p.retry_at > s.seconds { wait = std.num.min(wait, (p.retry_at - s.seconds) * 1000); continue }
+        if p.state.sync.active.is_none() && !p.state.sync.cancelled && p.state.bound != s.accounts.background.owner {
+            return 0
+        }
+    }
+    wait
+}
+
+priv fn close_writes(s: App, work: AccountWrites) needs { Network } {
+    Network.imap_background(1)
+    Network.imap_cancel()
+    Network.imap_background(0)
+    if work.index is .Some(p) && p.state.sync.active.is_some() && Network.mail_lane(p.state.sync.lane) == 1 { Network.cancel() }
+    for p in work.sessions {
+        if p.state.sync.active.is_some() && Network.mail_lane(p.state.sync.lane) == 1 { Network.cancel() }
+    }
+    let _ = Network.mail_lane(s.sync.lane)
+}

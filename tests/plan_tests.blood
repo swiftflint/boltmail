@@ -1,0 +1,319 @@
+namespace boltmail
+
+priv fn plan_mail() -> Mail {
+    let day = date_key("2026-12-01") ?? 0
+    Mail { id: "y1", sender: "YouTube", address: "billing@youtube.com", verified: true,
+        subject: "Your YouTube Premium membership", when: day * DAY,
+        snippet: "Your YouTube Premium membership renews on January 1, 2027 for ₹149 per month." }
+}
+
+test "authenticated billing mail identifies YouTube and iCloud, and shows only explicit dates" {
+    let m = plan_mail()
+    let yt = plan_notice(m) ?? return assert_failed()
+    assert yt.name == "YouTube Premium" && yt.price == "₹149" && yt.period == "Monthly"
+    assert yt.date == (date_key("2027-01-01") ?? 0) && yt.source == "y1"
+    assert plan_status(yt, day_of(m.when)) == "Renews Jan 1, 2027"
+    assert !plan_status(yt, yt.date + 1).starts_with("Renews")
+    assert plan_url(yt) == "https://www.youtube.com/paid_memberships"
+    m.address = "no_reply@email.apple.com"
+    m.subject = "Your receipt from Apple"
+    m.snippet = "iCloud+ with 200 GB of storage (Monthly) Renews 31 December 2026 ₹219.00"
+    let cloud = plan_notice(m) ?? return assert_failed()
+    assert cloud.name == "iCloud+" && cloud.period == "Monthly" && cloud.price == "₹219.00"
+    assert cloud.date == (date_key("2026-12-31") ?? 0)
+    m.address = "billing@service.test"
+    m.snippet = "Your receipt for an annual subscription  EUR 49,99"
+    m.subject = "Subscription payment received"
+    let sub = plan_notice(m) ?? return assert_failed()
+    assert sub.name == "service.test" && sub.period == "Yearly" && sub.price == "EUR 49,99"
+    assert sub.date == 0 && plan_url(sub).is_empty()
+}
+
+test "promotions, spoofed payment requests, spam, single purchases and list subscriptions stay out of Paid plans" {
+    let m = plan_mail()
+    m.verified = false
+    assert plan_notice(m).is_none()
+    m.verified = true
+    m.auth_failed = true
+    assert plan_notice(m).is_none()
+    m.auth_failed = false
+    m.flags.spam = true
+    assert plan_notice(m).is_none()
+    m.flags.spam = false
+    m.snippet = "Start your free trial of YouTube Premium. After 30 days your membership renews at $$13.99/month."
+    assert plan_notice(m).is_none()
+    m.subject = "Your receipt from Apple"
+    m.address = "sales@email.apple.com"
+    m.snippet = "One-time purchase of a movie, USD 4.99"
+    assert plan_notice(m).is_none()
+    m.subject = "Subscription confirmation"
+    m.snippet = "You have subscribed to the newsletter."
+    m.address = "person@news.test"
+    m.one_click = true
+    m.bulk = true
+    assert plan_notice(m).is_none()
+    m = plan_mail()
+    m.address = "billing@youtube.com.evil.example"
+    let item = plan_notice(m) ?? return
+    assert item.domain != "youtube.com" && plan_url(item).is_empty()
+}
+
+test "latest notice wins independently of delivery order and old prices do not leak into cancellations" {
+    let s = App { sample: true }
+    let old = plan_mail()
+    let current = plan_mail()
+    current.id = "newer"
+    current.when += DAY
+    current.subject = "Your YouTube Premium membership has been canceled"
+    current.snippet = "Your benefits end on December 22, 2026."
+    s.store.mail.push(move current)
+    s.store.mail.push(move old)
+    provide { Platform } {
+        list_action(mut s, .Lists)
+        assert s.paid && s.plans.len() == 1 && s.lists.is_empty()
+        assert s.plans[0].kind == .Cancellation && s.plans[0].price.is_empty()
+        assert s.plans[0].source == "newer" && s.plans[0].date == (date_key("2026-12-22") ?? 0)
+        list_action(mut s, .PlanView(false))
+        assert !s.paid && s.plans.len() == 1
+        list_action(mut s, .PlanView(true))
+        list_action(mut s, .ViewPlan(0))
+        assert s.page == .Reader && s.reader_return == .Lists && s.current == 0
+    }
+}
+
+test "a paid plan on a cold page is detected without an unsubscribe header or a network request" {
+    provide { Platform } {
+        let s = indexed_fixture(620)
+        let block = MailBlock {}
+        let m = plan_mail()
+        m.id = "id600"
+        assert pack_mail(mut block, m, .Orders, "")
+        assert publish_block(mut s.library, move block)
+        s.library.book.relabel = 0
+        list_action(mut s, .Lists)
+        for _ in 0..15 { if lists_step(mut s) { break } }
+        assert s.plans.len() == 1 && s.plans[0].name == "YouTube Premium" && s.plans[0].source == "id600"
+        assert s.store.mail.is_empty() && s.sync.background.is_empty() && s.sync.pending.is_empty()
+        s.scroll = 142
+        list_action(mut s, .ViewPlan(0))
+        assert s.page == .Reader && mail_section(s) == .Lists && s.store.mail[s.current].id == "id600"
+        assert s.sync.pending.len() == 1 && s.sync.pending[0].id == "id600" && s.sync.pending[0].intent == .None
+        show_page(mut s, .Lists)
+        assert s.paid && s.scroll == 142
+    }
+}
+
+test "ordinary cancellation terms keep renewals, mixed prices stay private to the receipt and Manage follows the biller" {
+    let m = plan_mail()
+    m.address = "no_reply@email.apple.com"
+    m.subject = "Your receipt from Apple"
+    m.snippet = "YouTube Premium (Monthly) Automatically renews 31-Dec-2026 unless you cancel. ₹149.00"
+    let ios = plan_notice(m) ?? return assert_failed()
+    assert ios.kind == .Renewal && ios.name == "YouTube Premium" && ios.price == "₹149.00"
+    assert ios.date == (date_key("2026-12-31") ?? 0)
+    assert plan_url(ios) == "https://account.apple.com/account/manage/section/subscriptions"
+    m.subject = "Google Play Order Receipt"
+    m.address = "googleplay-noreply@google.com"
+    m.snippet = "YouTube Premium membership, next billing date is 2027-01-03 unless you cancel. USD 16.99"
+    let play = plan_notice(m) ?? return assert_failed()
+    assert play.kind == .Renewal && play.date == (date_key("2027-01-03") ?? 0)
+    assert plan_url(play) == "https://play.google.com/store/account/subscriptions"
+    assert plan_amount("$$10 off your next ₹500 payment").is_empty()
+    assert plan_amount("€8.00 then €9.00 then €8.00").is_empty()
+    assert plan_amount("Your receipt US$$14.99. Total US$$14.99") == "US$$14.99"
+    assert plan_amount("Your receipt ₹ 1,599.00") == "₹1,599.00"
+    m.subject = "You’ve cancelled your YouTube Premium subscription"
+    m.snippet = "You have access through 31 December 2026."
+    let ended = plan_notice(m) ?? return assert_failed()
+    assert ended.kind == .Cancellation && ended.date == (date_key("2026-12-31") ?? 0)
+}
+
+test "processor receipts use the correct domain mark without relaxing evidence checks" {
+    let m = plan_mail()
+    m.sender = "Billing"
+    m.subject = "Your monthly subscription"
+    m.snippet = "Subscription renewal on 18 December 2026 for ₹259"
+    m.address = "billing@mail.dodopayments.com"
+    let dodo = plan_notice(m) ?? return assert_failed()
+    assert dodo.date == (date_key("2026-12-18") ?? 0)
+    assert dodo.name == "Dodo Payments" && dodo.domain == "dodopayments.com" && dodo.period == "Monthly"
+    m.address = "billing@stripe.com"
+    let stripe = plan_notice(m) ?? return assert_failed()
+    assert stripe.name == "Stripe"
+    m.address = "fake@lookalikedodopayments.com"
+    let other = plan_notice(m) ?? return assert_failed()
+    assert other.name != dodo.name
+    m.address = "billing@dodopayments.com"
+    m.snippet = "Your plan includes unlimited projects"
+    assert plan_notice(m).is_none()
+}
+
+// Synthetic billing mail only. Bodies arrive independently of the IMAP
+// headers, and no mailbox or provider call is needed to exercise the parser.
+priv fn receipt_fixture(id: str, subject: str, body: str) -> str {
+    let encoded = std.enc.base64_str(body, .UrlNoPad)
+    let auth = r#"{"name":"Authentication-Results","value":"mx.google.com; dmarc=pass header.from=apple.com"}"#
+    server_message(id, subject).replace("Sam <sam@example.com>", "Apple <no_reply@email.apple.com>")
+        .replace("\"headers\":[", "\"headers\":[$auth,").replace("SGVsbG8", encoded)
+}
+
+test "calendar search matches still expose verified recurring payments until an invitation is confirmed" {
+    provide { Platform } {
+        for batch in [true, false] {
+            let s = invitation_state()
+            let data = receipt_fixture("p1", "Your receipt from Apple",
+                "Apple Music (Monthly) ₹119.00\niCloud+ (Monthly) ₹219.00\nJoin the support call at https://meet.google.com/abc-defg-hij")
+            let job = Job { task: if batch { .Batch } else { .Metadata }, id: "events", aux: "p1",
+                ids: ["p1"], request: message_get("p1", false), background: true }
+            if batch { ingest_batch(mut s, job, multipart_message(data)) }
+            else { ingest_message(mut s, job, std.json.Cursor.new(data)) }
+            let at = find_mail(s.store.mail, "p1") ?? return assert_failed()
+            assert billing_candidate(s.store.mail[at])
+            let request = s.sync.background.remove(0)?
+            assert request.task == .Message && request.aux == "events" && request.id == "p1"
+            ingest_message(mut s, request, std.json.Cursor.new(data))
+            assert s.store.invitations.is_empty()
+            let items = notice_plans(s.store.mail[at])
+            assert items.len() == 2 && items[0].name == "Apple Music" && items[1].name == "iCloud+"
+            s.store.mail[at].calendar_hint = true
+            assert notice_plans(s.store.mail[at]).is_empty()
+        }
+    }
+}
+
+test "one authenticated App Store receipt retains each paid service without sharing the total" {
+    let m = plan_mail()
+    m.address = "no_reply@email.apple.com"
+    m.subject = "Your receipt from Apple"
+    m.loaded = true
+    m.body = "iCloud+ with 200 GB of storage (Monthly) ₹219.00\nApple Music (Monthly) ₹119.00\nTotal ₹338.00"
+    let results = notice_plans(m)
+    assert results.len() == 2 && results[0].name == "iCloud+" && results[1].name == "Apple Music"
+    assert results[0].price == "₹219.00" && results[1].price == "₹119.00"
+    assert results[1].source == results[0].source && results[1].store == .Apple
+}
+
+test "authenticated processor receipts keep unrelated products and collapse a repeat invoice" {
+    let m = plan_mail()
+    m.address = "billing@notify.dodopayments.com"
+    m.subject = "Payment successful"
+    m.snippet = "Product: Cloud Studio Pro · Monthly subscription · USD 12.00"
+    let scan = ListScan {}
+    let first = plan_notice(m) ?? return assert_failed()
+    assert first.name == "Cloud Studio Pro" && first.domain == "dodopayments.com"
+    add_plan(mut scan, move first)
+    m.snippet = "Your subscription to Code Pilot will renew on January 5, 2027 for USD 19 per month"
+    add_plan(mut scan, plan_notice(m) ?? return assert_failed())
+    m.when += 1
+    m.id = "newest"
+    m.snippet = "Product: CLOUD STUDIO PRO · Monthly subscription · USD 13.00"
+    add_plan(mut scan, plan_notice(m) ?? return assert_failed())
+    assert scan.plans.len() == 2 && scan.plans[0].source == "newest" && scan.plans[1].name == "Code Pilot"
+    m.address = "receipts@stripe.com"
+    m.subject = "Your receipt from Ridge Labs #A112"
+    m.snippet = "Billing for a quarterly plan. USD 21.00"
+    let stripe = plan_notice(m) ?? return assert_failed()
+    assert stripe.name == "Ridge Labs" && stripe.period == "Quarterly" && stripe.domain == "stripe.com"
+}
+
+test "money received, customer sales, one time charges, promotions and spoofed services never create a plan" {
+    let m = plan_mail()
+    m.address = "noreply@dodopayments.com"
+    m.subject = "Cha-ching! A payment came in"
+    m.snippet = "Payment from a customer. Monthly subscription for USD 9"
+    assert plan_notice(m).is_none()
+    m.subject = "Your receipt from Stripe"
+    for text in ["A one-time purchase of a subscription gift card USD 20", "Open your store dashboard. Customer email: sales@example.org · monthly USD 20",
+        "Your payout of USD 20.00 for 2 monthly subscriptions", "Order confirmation for a single purchase · USD 10",
+        "Start your free trial of our monthly plan for USD 12", "Monthly newsletter · You have subscribed to the newsletter."] {
+        m.snippet = text.clone()
+        assert plan_notice(m).is_none()
+    }
+    m.subject = "Your receipt from Netflix"
+    m.address = "no-reply@other.test"
+    m.snippet = "Annual subscription · USD 20"
+    let notice = plan_notice(m) ?? return
+    assert notice.domain == "other.test" && plan_url(notice).is_empty()
+}
+
+test "payment notices beyond the preheader and billing messages with unsubscribe links keep real plan details" {
+    let m = plan_mail()
+    m.address = "notifications@github.com"
+    m.subject = "Your invoice"
+    m.snippet = ""
+    m.loaded = true
+    m.bulk = true
+    m.one_click = true
+    m.body = ""
+    for i in 0..110 { m.body.push("Statement line $i. ") }
+    m.body.push("GitHub Copilot monthly plan · USD 10.00. Next billing date: 2027-01-21. Unsubscribe from marketing.")
+    let item = plan_notice(m) ?? return assert_failed()
+    assert item.name == "GitHub Copilot" && item.period == "Monthly" && item.date == (date_key("2027-01-21") ?? 0)
+    m.misleading_link = true
+    assert plan_notice(m).is_none()
+}
+
+test "upgrade finds an older unflagged invoice in cached MIME and does not request the message" {
+    provide { Platform } {
+        let s = indexed_fixture(10)
+        let raw = receipt_fixture("id8", "Your invoice", "Apple Music · monthly · USD 11.99")
+        let result = parse_gmail(std.json.Cursor.new(raw), 0, false) ?? return assert_failed()
+        let m = move result.mail
+        let block = MailBlock {}
+        assert pack_mail(mut block, m, .Orders, raw)
+        assert publish_block(mut s.library, move block)
+        s.library.entries[8].billing = false
+        s.library.book.relabel = 0
+        list_action(mut s, .Lists)
+        for _ in 0..20 { if lists_step(mut s) { break } }
+        assert s.library.book.plan_index == PLAN_INDEX_VERSION && s.library.entries[8].billing
+        assert s.plans.len() == 1 && s.plans[0].name == "Apple Music" && s.plans[0].price == "USD 11.99"
+        assert s.sync.pending.is_empty() && s.sync.background.is_empty()
+        assert s.library.book.relabel == 0
+    }
+}
+
+test "prioritizing a billing header does not advance the general offline cursor or read spam" {
+    provide { Platform } {
+        let s = offline_review_fixture()
+        s.paid = true
+        s.page = .Lists
+        s.library.entries[8].billing = true
+        s.library.entries[9].billing = true
+        s.library.entries[9].flags.spam = true
+        s.list_scan.priority = [9u64, 8]
+        let (batch, pos) = receipt_batch(s) ?? return assert_failed()
+        assert batch.ids == ["pr8"] && batch.generation == 1 && offline_job(batch) && pos == 2
+        s.paid = false
+        assert receipt_batch(s).is_none() && s.library.book.offline == 1
+    }
+}
+
+test "a receipt total only overrides differing prices when the final charge is explicit" {
+    assert plan_price("Base USD 12.00\nTax USD 0.60\nAmount paid: USD 12.60") == "USD 12.60"
+    assert plan_price("USD 12.00\nTax USD 0.60").is_empty()
+    assert plan_price("Amount paid: USD 10.00\nAmount paid: USD 80.00").is_empty()
+}
+
+test "a store body arriving while Paid plans is open replaces the generic header with the original services" {
+    provide { Platform } {
+        let s = indexed_fixture(4)
+        s.library.book.relabel = 0
+        s.library.book.plan_index = PLAN_INDEX_VERSION
+        let raw = receipt_fixture("id2", "Your receipt from Apple", "Apple Music (Monthly) ₹119.00\niCloud+ (Monthly) ₹219.00")
+        let m = parse_gmail(std.json.Cursor.new(raw), 0, false) ?? return assert_failed()
+        let block = MailBlock {}
+        assert pack_mail(mut block, m.mail, .Orders, "")
+        assert publish_block(mut s.library, move block)
+        list_action(mut s, .Lists)
+        for _ in 0..15 { if lists_step(mut s) { break } }
+        assert s.list_scan.priority.contains(2) && s.plans.is_empty()
+        let body = MailBlock {}
+        assert pack_mail(mut body, m.mail, .Orders, raw)
+        assert publish_block(mut s.library, move body)
+        s.list_scan.incoming.push(2)
+        assert lists_step(mut s)
+        assert s.plans.len() == 2 && s.plans[0].source == "id2" && s.plans[1].source == "id2"
+        assert s.library.book.plan_index == PLAN_INDEX_VERSION
+    }
+}

@@ -1,0 +1,418 @@
+namespace boltmail
+
+priv fn dukaan_receipt() -> Mail {
+    let m = parcel_mail("purchase", "mydukaan.io", "2026-12-14", "Dukaan confirmed your order #81123456789012",
+        "Order confirmation\nProduct: The Accidental CTO – Diwali Gift\nOrder placed on Dec 14, 2026")
+    m.sender = "Dukaan"
+    m
+}
+
+priv fn parcel_confirmation() -> Mail {
+    parcel_mail("received", "delhivery.com", "2026-12-21", "Your order has been delivered",
+        "Delivered successfully\nTracking ID: 81123456789012")
+}
+
+priv fn ingest_parcel(mut s: App, move m: Mail) {
+    let job = Job { task: .Message, id: m.id.clone(), background: true, request: Request { url: "" } }
+    let _ = upsert_mail(mut s, move m, job, [])
+}
+
+test "shop and courier updates converge for all six arrival orders and each source still opens its parcel" {
+    let messages = [dukaan_receipt(), shiprocket_attempt(), parcel_confirmation()]
+    for i in 0..3 {
+        for j in 0..3 {
+            if i == j { continue }
+            let s = App { sample: false }
+            for n in [i, j, 3u64 - i - j] { ingest_parcel(mut s, messages[n].clone()) }
+            assert s.store.order_mail.len() == 3 && s.store.orders.len() == 1
+            let o = s.store.orders[0]
+            assert o.vendor == "Dukaan" && o.domain == "mydukaan.io"
+            assert o.stage == DELIVERED && o.source == "received" && o.note.is_empty()
+            assert o.number == "73819264-0" && o.tracking == "81123456789012"
+            assert o.items.len() == 1 && product_key(o.items[0].name) == "the accidental cto diwali gift"
+            for m in s.store.mail { assert order_index(s.store.orders, m.order) == .Some(0) }
+            let copy = std.json.decode<Store>(cache_mailbox(s))?
+            assert copy.orders.len() == 1 && copy.order_mail.len() == 3
+            for m in copy.mail { assert order_index(copy.orders, m.order) == .Some(0) }
+        }
+    }
+}
+
+test "a receipt and a failed delivery attempt are one active shipment, with a distinct product and waybill" {
+    let s = App { sample: false }
+    ingest_parcel(mut s, shiprocket_attempt())
+    assert s.store.orders[0].items[0].name == "The Accidental CTO - Diwali Gift"
+    assert s.store.orders[0].merchant == "dukaan"
+    ingest_parcel(mut s, dukaan_receipt())
+    assert s.store.orders.len() == 1 && s.store.orders[0].stage == SHIPPED
+    assert s.store.orders[0].note == "Delivery attempted" && s.store.orders[0].source == "attempt"
+    assert s.store.orders[0].placed == (date_key("2026-12-14") ?? 0)
+}
+
+priv fn title_only_delivery() -> Mail {
+    parcel_mail("waybill", "parcel.example", "2026-12-20", "Package delivered",
+        "Tracking number: EXAMPLE12345\nOrder ID: OTHER987654\nOrder Details: Total 1 items The accidental CTO — Diwali Gift Shipping Details: Delivery Address: other details")
+}
+
+test "different company, unrelated IDs and a unique title in the body join and undo if a second purchase appears" {
+    for late in [true, false] {
+        let s = App { sample: false }
+        let other = dukaan_receipt()
+        other.subject = "Order confirmation #12347890"
+        other.id = "different"
+        other.body = "Order ID: 12347890\nItem Name: The Accidental CTO - Diwali Gift"
+        if !late { ingest_parcel(mut s, other.clone()) }
+        ingest_parcel(mut s, title_only_delivery())
+        ingest_parcel(mut s, dukaan_receipt())
+        if late {
+            assert s.store.orders.len() == 1 && s.store.orders[0].stage == DELIVERED
+            assert s.store.orders[0].vendor == "Dukaan"
+            s.store = std.json.decode<Store>(cache_mailbox(s))?
+            ingest_parcel(mut s, other.clone())
+        }
+        assert s.store.orders.len() == 3
+        assert order_index(s.store.orders, "mail:purchase") != order_index(s.store.orders, "mail:waybill")
+        assert order_index(s.store.orders, "mail:different") != order_index(s.store.orders, "mail:waybill")
+    }
+}
+
+test "only unambiguous product evidence joins cross-provider notices" {
+    for case in 0..8 {
+        let s = App { sample: false }
+        let first = dukaan_receipt()
+        let other = title_only_delivery()
+        match case {
+            0 => { other.verified = false },
+            1 => { other.when += 60 * DAY },
+            2 => { other.body = other.body.replace("Diwali Gift", "Diwali Gift XL") },
+            3 => { first.body.push("\nTracking ID: OTHER1234") },
+            4 => { other.subject = "Order confirmation" },
+            5 => { other.body.push("\nOrder placed on Dec 11, 2026") },
+            6 => { first.body = "Item: Gift Card"; other.body = "Tracking number: EXAMPLE12345\nProduct: Gift Card" },
+            _ => { first.body = "Delivery by Dec 22"; other.body = "Delivery by Dec 22\nTracking number: EXAMPLE12345" }
+        }
+        ingest_parcel(mut s, move first)
+        ingest_parcel(mut s, move other)
+        assert s.store.orders.len() == 2
+    }
+}
+
+test "explicit order dates separate repeat purchases with identical product titles" {
+    let s = App { sample: false }
+    let repeat = dukaan_receipt()
+    repeat.subject = "Order confirmation #12347890"
+    repeat.id = "repeat"
+    repeat.body = "Order ID: 12347890\nItem Name: The Accidental CTO - Diwali Gift\nOrdered on Dec 17, 2026"
+    let notice = title_only_delivery()
+    notice.body.push("\nOrder placed on Dec 14, 2026")
+    ingest_parcel(mut s, move repeat)
+    ingest_parcel(mut s, move notice)
+    ingest_parcel(mut s, dukaan_receipt())
+    assert s.store.orders.len() == 2
+    assert order_index(s.store.orders, "mail:purchase") == order_index(s.store.orders, "mail:waybill")
+    assert order_index(s.store.orders, "mail:repeat") != order_index(s.store.orders, "mail:waybill")
+}
+
+test "older saved shipment summaries can be repaired in place from their source without a mailbox reset" {
+    let s = App { sample: false }
+    let m = flipkart_notice()
+    m.order = "rmt.flipkart.com:OLD"
+    s.store.orders = [Order { source: m.id.clone(), key: m.order.clone(), vendor: "Flipkart", stage: SHIPPED }]
+    let header = m.clone()
+    strip_body(mut header)
+    s.store.mail.push(move header)
+    repair_deliveries(mut s)
+    repair_deliveries(mut s)
+    assert s.sync.background.len() == 1
+    let job = s.sync.background.remove(0)?
+    assert job.task == .Message && job.id == m.id
+    let _ = upsert_mail(mut s, move m, job, [])
+    assert s.store.orders.len() == 1 && s.store.orders[0].start != 0
+    assert order_index(s.store.orders, "rmt.flipkart.com:OLD") == .Some(0)
+    assert s.sync.calendar_changed
+    repair_deliveries(mut s)
+    assert s.sync.background.is_empty()
+}
+
+test "a bridge notice joins a courier and shop without merging two distinct packages on that order" {
+    let shop = parcel_mail("receipt", "shop.example", "2026-12-10", "Order #STORE94283", "Thank you for your order")
+    let loose = parcel_mail("waybill", "parcel.example", "2026-12-11", "Package shipped", "Tracking number: PARCEL9001")
+    let bridge = parcel_mail("bridge", "shop.example", "2026-12-12", "Order #STORE94283 dispatched", "Tracking number: PARCEL9001")
+    let split = parcel_mail("split", "shop.example", "2026-12-13", "Order #STORE94283 shipped", "Tracking number: PARCEL9002")
+    let s = App { sample: false }
+    ingest_parcel(mut s, move shop)
+    ingest_parcel(mut s, move loose)
+    assert s.store.orders.len() == 2
+    ingest_parcel(mut s, move bridge)
+    assert s.store.orders.len() == 1
+    ingest_parcel(mut s, move split)
+    assert s.store.orders.len() == 2
+    let a = order_index(s.store.orders, "mail:waybill") ?? return assert_failed()
+    let b = order_index(s.store.orders, "mail:split") ?? return assert_failed()
+    assert a != b && s.store.orders[b].tracking == "PARCEL9002"
+    assert order_index(s.store.orders, "mail:bridge") == .Some(a)
+}
+
+test "generic subjects work from full bodies and short previews, without mistaking adverts or outgoing mail" {
+    let m = parcel_mail("plain", "parcel.example", "2026-12-10", "An update for you",
+        "Your parcel has been shipped. Tracking ID: PARCEL4321. Expected delivery: Dec 14")
+    let order = extract_order(m, [], 0) ?? return assert_failed()
+    assert order.stage == SHIPPED && order.start != 0
+    m.snippet = m.body.clone()
+    strip_body(mut m)
+    assert delivery_candidate(m)
+    m.flags.sent = true
+    assert extract_order(m, [], 0).is_none()
+    m.flags.sent = false
+    m.snippet = "Get your next order 10% off"
+    assert !delivery_candidate(m)
+}
+
+test "a later better body replaces the header and does not change consent on a different tracking number" {
+    let m = parcel_mail("notify", "shop.example", "2026-12-10", "Order #SALE23982 shipped",
+        "Shipped via FedEx with tracking ID: ONE12345678. Arriving Dec 12")
+    let s = App { sample: false }
+    ingest_parcel(mut s, m.clone())
+    s.store.orders[0].live = true
+    ingest_parcel(mut s, m.clone())
+    assert s.store.orders.len() == 1 && s.store.orders[0].live && s.store.order_mail.len() == 1
+    m.body = "Shipped via FedEx with tracking ID: TWO12345678. Arriving Dec 13"
+    ingest_parcel(mut s, move m)
+    assert s.store.orders.len() == 1 && !s.store.orders[0].live
+    assert s.store.orders[0].tracking == "TWO12345678"
+}
+
+test "24 sync permutations per identity strategy yield one revised forecast on replay and one completion" {
+    let promised = date_key("2026-12-24") ?? return assert_failed()
+    for by_title in [false, true] {
+        let receipt = dukaan_receipt()
+        if by_title { receipt.subject = "Dukaan confirmed your order #OTHER123456" }
+        let shipped = parcel_mail("ship", "parcel.example", "2026-12-18", "Package shipped",
+            "Tracking ID: 81123456789012. Delivery by December 20, 2026")
+        let retry = parcel_mail("retry", "delhivery.com", "2026-12-22", "Your shipment is on the way",
+            "AWB No. 81123456789012. Revised delivery date: Dec 24, 2026")
+        let messages = [receipt, shipped, shiprocket_attempt(), retry]
+        let n = 0u64
+        for a in 0..4 {
+            for b in 0..4 {
+                if a == b { continue }
+                for c in 0..4 {
+                    if c == a || c == b { continue }
+                    let order = [a, b, c, 6u64 - a - b - c]
+                    let s = App { day: promised, period: .Month, sample: false, page: .Calendar, now: promised * DAY }
+                    for i in order { ingest_parcel(mut s, messages[i].clone()) }
+                    assert s.store.orders.len() == 1 && s.store.orders[0].vendor == "Dukaan"
+                    s.store = std.json.decode<Store>(cache_mailbox(s))?
+                    for i in order { ingest_parcel(mut s, messages[i].clone()) }
+                    rebuild_calendar(mut s)
+                    assert s.store.orders.len() == 1 && s.store.order_mail.len() == 4 && s.shown.len() == 1
+                    assert s.shown[0].start == promised * DAY && s.store.orders[0].source == "retry"
+                    assert s.store.orders[0].stage == SHIPPED && s.store.orders[0].note.is_empty()
+                    for m in s.store.mail { assert order_index(s.store.orders, m.order) == .Some(0) }
+                    let confirmation = parcel_confirmation()
+                    confirmation.when = promised * DAY + 600
+                    ingest_parcel(mut s, move confirmation)
+                    rebuild_calendar(mut s)
+                    assert s.store.orders.len() == 1 && s.store.orders[0].stage == DELIVERED && s.shown.is_empty()
+                    n += 1
+                }
+            }
+        }
+        assert n == 24
+    }
+}
+
+test "label changes exclude only the affected evidence, and removing Gmail sources leaves no orphan calendar cards" {
+    let s = App { sample: false, day: date_key("2026-12-30") ?? 0 }
+    ingest_parcel(mut s, flipkart_notice())
+    ingest_parcel(mut s, parcel_mail("finished", "flipkart.com", "2026-12-29",
+        "Your order #OD123456789012345678 has been delivered", ""))
+    rebuild_mail(mut s)
+    assert s.shown.is_empty() && s.store.orders[0].stage == DELIVERED
+    for op in [Change.Trash, Change.Spam] {
+        let i = find_mail(s.store.mail, "finished") ?? return assert_failed()
+        apply_change(mut s, i, op, true)
+        assert s.store.orders.len() == 1 && s.store.orders[0].stage == SHIPPED && s.shown.len() == 1
+        undo_change(mut s)
+        assert s.store.orders[0].stage == DELIVERED && s.shown.is_empty()
+    }
+    remove_synced_mail(mut s, ["finished"])
+    assert s.store.orders.len() == 1 && s.shown.len() == 1
+    remove_synced_mail(mut s, ["flip-shipped"])
+    assert s.store.order_mail.is_empty() && s.store.orders.is_empty() && s.shown.is_empty()
+}
+
+test "metadata refreshes cannot replace structured shipping data and identical bodies do not trigger another projection" {
+    let s = App { sample: false, day: date_key("2026-12-30") ?? 0 }
+    let schema: Vec<str> = [r#"{"@type":"ParcelDelivery","trackingNumber":"ABC12345678","expectedArrivalUntil":"2026-12-30","itemShipped":{"name":"Wool Travel Blanket"}}"#]
+    let m = parcel_mail("typed", "shop.example", "2026-12-28", "Order #ORDER1234 shipped", "A parcel is on its way.")
+    let full = Job { task: .Message, id: "typed", background: true, request: Request { url: "" } }
+    let _ = upsert_mail(mut s, m.clone(), full, schema)
+    rebuild_mail(mut s)
+    assert s.shown.len() == 1 && !s.sync.calendar_changed
+    let _ = upsert_mail(mut s, m.clone(), full, schema)
+    assert !s.sync.calendar_changed
+    strip_body(mut m)
+    let scan = Job { task: .Batch, id: "orders", background: true, request: Request { url: "" } }
+    let _ = upsert_mail(mut s, move m, scan, [])
+    assert s.store.orders[0].tracking == "ABC12345678"
+    assert s.store.orders[0].items[0].name == "Wool Travel Blanket"
+    assert s.store.orders[0].start == s.day * DAY && !s.sync.calendar_changed
+}
+
+test "24 sync orders with four independent senders and no shared identifiers reconstruct one item" {
+    let messages = [
+        parcel_mail("bought", "merchant.example", "2026-12-10", "Order confirmation #STORE123459",
+            "Items in your order\nEclipse Studio Headphones — Teal\nQty: 1"),
+        parcel_mail("boxed", "warehouse.example", "2026-12-11", "Order #WHSE48345 packed",
+            "Eclipse Studio Headphones - Teal\nQuantity: 1\nShipping address: example"),
+        parcel_mail("sent", "post.example", "2026-12-12", "Parcel shipped",
+            "Tracking id: TST2981245\nItems in this shipment: Eclipse Studio Headphones - Teal\nDelivery by Dec 15"),
+        parcel_mail("received", "lastmile.example", "2026-12-15", "Delivered: Eclipse Studio Headphones, Teal",
+            "Order number: FINAL6000")
+    ]
+    let n = 0u64
+    for a in 0..4 {
+        for b in 0..4 {
+            if a == b { continue }
+            for c in 0..4 {
+                if c == a || c == b { continue }
+                let s = App { sample: false, day: date_key("2026-12-15") ?? 0 }
+                for i in [a, b, c, 6u64 - a - b - c] {
+                    ingest_parcel(mut s, messages[i].clone())
+                    assert s.store.orders.len() == 1
+                }
+                rebuild_calendar(mut s)
+                assert s.shown.is_empty() && s.store.order_mail.len() == 4
+                let o = s.store.orders[0]
+                assert o.vendor == "merchant.example" && o.tracking == "TST2981245"
+                assert o.source == "received" && o.stage == DELIVERED && o.number == "STORE123459"
+                for m in s.store.mail { assert order_index(s.store.orders, m.order) == .Some(0) }
+                n += 1
+            }
+        }
+    }
+    assert n == 24
+}
+
+test "a middle notice with no waybill cannot bridge conflicting tracking IDs by item title" {
+    let s = App { sample: false }
+    let shop = dukaan_receipt()
+    shop.body.push("\nTracking ID: ORIGINAL124521")
+    ingest_parcel(mut s, shop)
+    ingest_parcel(mut s, parcel_mail("box", "warehouse.example", "2026-12-17", "Package shipped",
+        "Order ID: ORD9997\nThe Accidental CTO - Diwali Gift Qty: 1"))
+    ingest_parcel(mut s, title_only_delivery())
+    assert s.store.orders.len() == 2
+    let i = order_index(s.store.orders, "mail:purchase") ?? return assert_failed()
+    assert s.store.orders[i].stage == SHIPPED && s.store.orders[i].tracking == "ORIGINAL124521"
+    assert order_index(s.store.orders, "mail:waybill") != .Some(i)
+}
+
+test "structured ID variants match text references and different carriers never share scans" {
+    let s = App { sample: false }
+    let m = parcel_mail("structured", "shop.example", "2026-12-18", "A parcel is on its way", "Your parcel has shipped")
+    let data: Vec<str> = [r#"{"@type":"ParcelDelivery","trackingNumber":" #ex12345ty99 ","carrier":{"name":"FedEx"}}"#]
+    let _ = upsert_mail(mut s, m, Job { task: .Message, id: "structured", request: Request { url: "" } }, data)
+    ingest_parcel(mut s, parcel_mail("ping", "info.fedex.com", "2026-12-19", "Shipment in transit", "Tracking number: EX12345TY99"))
+    assert s.store.orders.len() == 1
+    ingest_parcel(mut s, parcel_mail("other", "support.ups.com", "2026-12-20", "Package delivered", "Tracking number: EX12345TY99"))
+    assert s.store.orders.len() == 2
+}
+
+test "product fallbacks reject arbitrary headings, greetings and negative status fragments" {
+    for value in ["Order details\nDelivery address\nQty: 1", "Order ID: #REF10894\nQuantity: 1",
+        "Hello dear customer\nQty: 1", "Hi there,\nQuantity: 1", "Shipping address\nQuantity: 1"] {
+        assert receipt_item(value).is_empty()
+    }
+    let m = shiprocket_attempt()
+    assert infer_item(m, "Customer requested future delivery").is_empty()
+    assert receipt_item("Headphones Model 4 Qty: 1") == "Headphones Model 4"
+    assert receipt_item("Apple iPhone 18 Pro\nQty: 1") == "Apple iPhone 18 Pro"
+    assert receipt_item("Phone: +1 555 0100\nQty: 1").is_empty()
+    assert receipt_item("Example Thing Qty: 4\nItem Name: Correct Product Name") == "Correct Product Name"
+}
+
+test "large histories match newer carrier messages to earlier purchases before discarding any facts" {
+    for via_number in [true, false] {
+        let s = App { sample: false }
+        let source = extract_order(dukaan_receipt(), [], 0) ?? return assert_failed()
+        s.store.order_mail.push(move source)
+        let day = date_key("2026-12-15") ?? return assert_failed()
+        // More than the old UI limit can arrive between a purchase and a
+        // carrier scan. None belongs to either sender in the target order.
+        for n in 0..DELIVERY_SOURCES - 2 {
+            s.store.order_mail.push(Order { key: "busy:$n", source: "order$n", number: "REF$n", domain: "busy.example",
+                updated: day * DAY + n.to_i64(), stage: DELIVERED, verified: true, parsed: true })
+        }
+        let notice = if via_number { parcel_confirmation() } else { title_only_delivery() }
+        ingest_parcel(mut s, move notice)
+        assert s.store.order_mail.len() == DELIVERY_SOURCES
+        assert s.store.orders.len() == DELIVERY_SOURCES - 1
+        assert s.store.orders[0].vendor == "Dukaan" && delivery_step(s.store.orders[0]) == DELIVERED
+        assert s.store.orders[0].items.len() == 1
+        assert order_index(s.store.orders, "mydukaan.io:81123456789012") == .Some(0)
+        let remaining = s.store.orders.len()
+        s.store = std.json.decode<Store>(cache_mailbox(s))?
+        rebuild_orders(mut s)
+        assert s.store.orders.len() == remaining && s.store.orders[0].vendor == "Dukaan"
+    }
+}
+
+test "dispatch, out for delivery and failed attempt still join when couriers change references at each handoff" {
+    let day = date_key("2026-12-20") ?? return assert_failed()
+    let receipt = dukaan_receipt()
+    receipt.subject = "Dukaan confirmed your order #STORE654321"
+    let messages = [
+        receipt,
+        parcel_mail("dispatch", "mydukaan.io", "2026-12-17", "Order #STORE654321 shipped",
+            "Item: The Accidental CTO - Diwali Gift\nDelivery by Dec 20"),
+        parcel_mail("route", "route.example", "2026-12-19", "Your Dukaan order is out for delivery",
+            "Order ID: ROUTE56789\nProduct: The Accidental CTO - Diwali Gift\nDelivery by Dec 20"),
+        shiprocket_attempt()
+    ]
+    let n = 0u64
+    for a in 0..4 {
+        for b in 0..4 {
+            if a == b { continue }
+            for c in 0..4 {
+                if c == a || c == b { continue }
+                let s = App { sample: false, day, period: .Day, page: .Calendar }
+                for i in [a, b, c, 6u64 - a - b - c] { ingest_parcel(mut s, messages[i].clone()) }
+                rebuild_calendar(mut s)
+                assert s.store.orders.len() == 1 && s.store.orders[0].vendor == "Dukaan"
+                assert delivery_badge(s.store.orders[0]) == "Delivery attempted" && s.shown.is_empty()
+                assert s.store.orders[0].source == "attempt" && s.store.orders[0].tracking == "81123456789012"
+                for m in s.store.mail { assert order_index(s.store.orders, m.order) == .Some(0) }
+                ingest_parcel(mut s, parcel_confirmation())
+                assert s.store.orders.len() == 1 && delivery_step(s.store.orders[0]) == DELIVERED
+                n += 1
+            }
+        }
+    }
+    assert n == 24
+}
+
+test "repeated dispatches, conflicting waybills and old or ambiguous attempts stay independent" {
+    for case in 0..4 {
+        let s = App { sample: false }
+        let dispatch = parcel_mail("shop", "mydukaan.io", "2026-12-17", "Order #STORE654321 shipped",
+            "Item: The Accidental CTO - Diwali Gift\nDelivery by Dec 20")
+        let scan = shiprocket_attempt()
+        match case {
+            0 => { scan.subject = "Shipment shipped"; scan.body = "Tracking ID: OTHER987654\nItem: The Accidental CTO - Diwali Gift" },
+            1 => { dispatch.body.push("\nAWB No. : CONFLICT12345") },
+            2 => { scan.when += 8 * DAY },
+            _ => {
+                let more = dispatch.clone()
+                more.id = "second"
+                more.subject = "Order #STORE998899 shipped"
+                ingest_parcel(mut s, move more)
+            }
+        }
+        ingest_parcel(mut s, move scan)
+        ingest_parcel(mut s, move dispatch)
+        assert s.store.orders.len() == (if case == 3 { 3u64 } else { 2u64 })
+        assert order_index(s.store.orders, "mail:shop") != order_index(s.store.orders, "mail:attempt")
+    }
+}

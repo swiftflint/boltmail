@@ -1,0 +1,215 @@
+namespace boltmail
+
+// Retain the scheduling facts, never the invitation body, the guest list, an
+// attachment or a mail-provided alarm. Revisions survive out-of-order Gmail pages.
+@derive(std.Json)
+priv struct MailEvent {
+    uid: str = "", source: str = "", sender: str = "", organizer: str = "",
+    title: str = "", place: str = "", meet: str = "", start: i64 = 0, end: i64 = 0, all_day: bool = false,
+    sent: i64 = 0, sequence: i64 = 0, stamp: i64 = 0, occurrence: i64 = 0,
+    repeating: bool = false, cancelled: bool = false, addressed: bool = false, ticket: bool = false,
+    dismissed: bool = false, hidden_by_user: bool = false, suppressed: bool = false, remote: str = "", owned: str = "", version: str = ""
+}
+
+priv struct InviteFields {
+    room: Room = Room {},
+    method: str = "", uid: str = "", status: str = "", title: str = "", location: str = "",
+    organizer: str = "", addressed: bool = false, has_guests: bool = false, repeat: bool = false,
+    start: str = "", end: str = "", start_zone: str = "", end_zone: str = "", duration: str = "",
+    stamp: str = "", sequence: str = "", instance: str = "", instance_zone: str = ""
+}
+
+priv fn ics_digits(text: str) -> bool {
+    if text.is_empty() { return false }
+    for ch in text.chars() { if ch < 48 || ch > 57 { return false } }
+    true
+}
+
+priv fn ics_property(line: str) -> Option<(str, str, str)> {
+    let quoted = false
+    let at: u64 = 0
+    while at < line.len() {
+        let c = line.byte(at)
+        if c == 34 { quoted = !quoted }
+        if c == 58 && !quoted { break }
+        at += 1
+    }
+    if at == line.len() || at == 0 || at > 4096 { return .None }
+    let head = line[0..at].clone()
+    let name = head[0..head.find(";") ?? head.len()].clone().ascii_lower_str()
+    let zone = ""
+    if name == "dtstart" || name == "dtend" || name == "recurrence-id" {
+        for p in head.split(";") {
+            if p.len() > 5 && p.is_char_boundary(5) && p[0..5].clone().ascii_lower_str() == "tzid=" {
+                zone = p[5..p.len()].clone().trim_matches("\"")
+            }
+        }
+    }
+    .Some((name.clone(), zone.clone(), line[at + 1..line.len()].clone().trim()))
+}
+
+priv fn ics_label(value: str) -> str {
+    let text = value.replace("\\\\", "\u{1}").replace("\\n", " ").replace("\\N", " ")
+        .replace("\\,", ",").replace("\\;", ";").replace("\u{1}", "\\")
+    bounded(clean_line(text), 512)
+}
+
+priv fn ics_address(value: str) -> str {
+    let lower = value.ascii_lower_str()
+    if !lower.starts_with("mailto:") { return "" }
+    let address = lower[7..lower.len()]
+    if !email_address(address) { return "" }
+    address.clone()
+}
+
+// Accept one VEVENT. Ignore VALARM and VTIMEZONE content. A multi-event file
+// is a calendar export, not permission to insert an arbitrary number of events.
+priv fn invite_fields(raw: str, account: str) -> Option<InviteFields> {
+    if raw.is_empty() || raw.len() > 65536 || raw.contains("\u{0}") || raw.contains("\u{1}") { return .None }
+    let text = raw.replace("\r\n", "\n").replace("\n ", "").replace("\n\t", "")
+    let inside = false
+    let complete = false
+    let depth: u64 = 0
+    let f = InviteFields {}
+    let recipient = account.ascii_lower_str()
+    for line in text.lines() {
+        if line.len() > 8192 { return .None }
+        let (key, zone, value) = ics_property(line) ?? continue
+        if key == "begin" {
+            if value.ascii_lower_str() == "vevent" {
+                if inside || complete { return .None }
+                inside = true
+            } else if inside { depth += 1 }
+            continue
+        }
+        if key == "end" {
+            if inside && depth > 0 { depth -= 1; continue }
+            if inside && value.ascii_lower_str() == "vevent" { complete = true; inside = false }
+            continue
+        }
+        if !inside {
+            if key == "method" {
+                if !f.method.is_empty() { return .None }
+                f.method = value.ascii_lower_str()
+            }
+            continue
+        }
+        if depth != 0 { continue }
+        match key {
+            "uid" => { if !f.uid.is_empty() { return .None }; f.uid = value.clone() },
+            "status" => f.status = value.ascii_lower_str(),
+            "organizer" => { if !f.organizer.is_empty() { return .None }; f.organizer = ics_address(value) },
+            "attendee" => {
+                f.has_guests = true
+                if !recipient.is_empty() && ics_address(value) == recipient { f.addressed = true }
+            },
+            "summary" => f.title = ics_label(value),
+            "location" => { f.location = ics_label(value); scan_rooms(mut f.room, f.location) },
+            "conference" | "x-google-conference" | "url" => consider_room(mut f.room, value),
+            "description" => scan_rooms(mut f.room, value.replace("\\n", "\n")),
+            "dtstart" => {
+                if !f.start.is_empty() { return .None }
+                f.start = value.clone()
+                f.start_zone = zone.clone()
+            },
+            "dtend" => {
+                if !f.end.is_empty() { return .None }
+                f.end = value.clone()
+                f.end_zone = zone.clone()
+            },
+            "duration" => f.duration = value.clone(),
+            "sequence" => f.sequence = value.clone(),
+            "dtstamp" => f.stamp = value.clone(),
+            "rrule" | "rdate" => f.repeat = true,
+            "recurrence-id" => { f.instance = value.clone(); f.instance_zone = zone.clone() },
+            _ => {}
+        }
+    }
+    if !complete || inside || f.uid.is_empty() || f.uid.len() > 512 || !safe_header(f.uid) { return .None }
+    if !f.method.is_empty() && f.method != "request" && f.method != "publish" && f.method != "cancel" { return .None }
+    .Some(move f)
+}
+
+priv fn ics_wall(value: str) -> Option<i64> {
+    let n = value.len()
+    if n != 8 && n != 15 && n != 16 { return .None }
+    for i in 0..n {
+        let c = value.byte(i)
+        if i == 8 { if c != 84 { return .None } }
+        else if i == 15 { if c != 90 { return .None } }
+        else if c < 48 || c > 57 { return .None }
+    }
+    let date = "${value[0..4]}-${value[4..6]}-${value[6..8]}"
+    if n == 8 { return local_stamp(date, "00:00") }
+    if value.byte(13) > 53 { return .None }
+    local_stamp(date, "${value[9..11]}:${value[11..13]}")
+}
+
+priv fn ics_time(value: str, zone: str) -> Option<i64> needs { Platform } {
+    let wall = ics_wall(value)?
+    if value.len() == 8 { return .Some(wall) }
+    if !value.ends_with("Z") && zone.is_empty() { return .Some(wall) }
+    if value.ends_with("Z") && !zone.is_empty() { return .None }
+    let utc = if zone.is_empty() { wall } else { Platform.zone_time(zone, wall) }
+    if utc < 0 || utc > 153720000 { return .None }
+    .Some(utc + Platform.offset(utc * 60))
+}
+
+priv fn ics_duration(value: str) -> Option<i64> {
+    if !value.starts_with("P") || value.len() > 32 { return .None }
+    let time = false
+    let n: i64 = -1
+    let minutes: i64 = 0
+    for ch in value[1..value.len()].chars() {
+        if ch >= 48 && ch <= 57 {
+            n = std.num.max(0, n) * 10 + ch.to_i64() - 48
+            if n > 2678400 { return .None }
+        } else if ch == 84 && !time && n == -1 { time = true }
+        else {
+            if n < 0 { return .None }
+            if ch == 87 && !time { minutes += n * DAY * 7 }
+            else if ch == 68 && !time { minutes += n * DAY }
+            else if ch == 72 && time { minutes += n * 60 }
+            else if ch == 77 && time { minutes += n }
+            else if ch == 83 && time { minutes += (n + 59) / 60 }
+            else { return .None }
+            n = -1
+        }
+    }
+    if n != -1 || minutes <= 0 || minutes > 31 * DAY { return .None }
+    .Some(minutes)
+}
+
+priv fn mail_invitation(raw: str, account: str, m: Mail) -> Option<MailEvent> needs { Platform } {
+    let f = invite_fields(raw, account)?
+    let cancelled = f.method == "cancel" || f.status == "cancelled"
+    let sender = m.address.ascii_lower_str()
+    if !email_address(sender) || sender == account.ascii_lower_str() { return .None }
+    if f.has_guests && !f.addressed { return .None }
+    let google = sender == "calendar-notification@google.com" || sender == "calendar-notification@googlemail.com"
+    if !f.organizer.is_empty() && f.organizer != sender && !google { return .None }
+    if cancelled && f.organizer.is_empty() { return .None }
+    let seq = if f.sequence.is_empty() { 0i64 } else { std.num.parse_i64(f.sequence) ?? return .None }
+    if seq < 0 || seq > 2147483647 { return .None }
+    let stamp = if f.stamp.is_empty() { m.when * 60 } else {
+        if f.stamp.len() != 16 { return .None }
+        let instant = ics_wall(f.stamp)?
+        instant * 60 + (std.num.parse_i64(f.stamp[13..15]) ?? return .None)
+    }
+    let date = f.start.len() == 8
+    let first = if cancelled && f.start.is_empty() { 0i64 } else { ics_time(f.start, f.start_zone)? }
+    let last = first + (if date { DAY } else { 60 })
+    if !f.end.is_empty() {
+        if !f.duration.is_empty() || date != (f.end.len() == 8) { return .None }
+        last = ics_time(f.end, f.end_zone)?
+    } else if !f.duration.is_empty() { last = first + ics_duration(f.duration)? }
+    if !cancelled && (last <= first || last - first > 31 * DAY || date && time_of(last) != 0) { return .None }
+    let instance = if f.instance.is_empty() { 0i64 } else { ics_time(f.instance, f.instance_zone)? }
+    let title = if f.title.is_empty() { bounded(clean_line(m.subject), 512) } else { f.title.clone() }
+    if !cancelled && title.is_empty() { return .None }
+    let addressed = f.addressed && !f.organizer.is_empty() && f.method == "request"
+    let room = if !f.room.link.is_empty() || f.room.ambiguous { f.room.link.clone() } else { mail_room(m) }
+    .Some(MailEvent { meet: room, uid: f.uid, sender, organizer: f.organizer, source: m.id.clone(), title, place: f.location,
+        start: first, end: last, all_day: date, sent: m.when, stamp, sequence: seq, cancelled, occurrence: instance,
+        repeating: f.repeat, addressed })
+}

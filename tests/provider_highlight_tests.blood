@@ -1,0 +1,103 @@
+namespace boltmail
+
+priv fn brief_fixture(engine: Engine) -> App {
+    let s = App { sample: false, bound: "alex@example.test", seconds: 1000 }
+    s.sync.verified = true
+    s.ai.settings.provider = engine_id(engine)
+    // An available Apple model must never override an explicit choice.
+    s.ai.apple = .Ready
+    let m = example_message()
+    m.body = sample_account(29001080).mail[2].body.clone()
+    assert !reader_state(m).quotes.is_empty()
+    s.store.mail.push(move m)
+    s.store.mail.push(review_fixture("<p>Some feedback on the latest changes.</p>"))
+    rebuild_mail(mut s)
+    read_message(mut s, 0)
+    move s
+}
+
+test "only the selected provider's full reader result ever appears, including after a reopen" {
+    provide { Platform, Network, std.sys.Host } {
+        for engine in [Engine.OpenAI, Engine.Gemini, Engine.Anthropic, Engine.Automatic, Engine.Mcp, Engine.Codex] {
+            let s = brief_fixture(engine)
+            assert !has_highlights(s) && s.reader.summary.is_empty() && s.reader.quotes.is_empty()
+            inspect_reader(mut s)
+            let detail = s.ai.queue.remove(0) ?? return assert_failed()
+            assert detail.engine == engine && detail.detail
+            let ready = model_fixture(engine, r#"{"category":"personal","summary":"Bring print samples on Thursday afternoon."}"#)
+            assert finish_analysis(mut s, detail, ready)
+            assert has_highlights(s) && s.reader.revision == 1
+            assert s.reader.author == annotation_author(engine)
+            assert s.reader.summary == "Bring print samples on Thursday afternoon."
+            let preview = AnalysisRequest { id: detail.id.clone(), engine }
+            let early = model_fixture(engine, r#"{"category":"personal","summary":"Someone mentioned the prints."}"#)
+            assert finish_analysis(mut s, preview, early)
+            assert s.reader.revision == 1
+            read_message(mut s, 0)
+            inspect_reader(mut s)
+            assert s.ai.queue.is_empty() && s.reader.summary == "Bring print samples on Thursday afternoon."
+            show_page(mut s, .Mail)
+            s.sync.verified = false
+            read_message(mut s, 0)
+            load_brief(mut s)
+            assert has_highlights(s) && s.reader.author == annotation_author(engine)
+        }
+    }
+}
+
+test "a preview, another provider or a failed request never flashes a summary over short mail" {
+    provide { Platform, Network, std.sys.Host } {
+        for detail in [false, true] {
+            let s = brief_fixture(.OpenAI)
+            s.store.mail[0] = example_message()
+            let preview = Annotation { id: "m123", category: "personal", summary: "The prints are ready.",
+                author: if detail { "Apple Intelligence" } else { "OpenAI" }, detail }
+            record_annotation(mut s.ai, move preview)
+            read_message(mut s, 0)
+            inspect_reader(mut s)
+            assert !has_highlights(s)
+            let job = s.ai.queue.remove(0) ?? return assert_failed()
+            assert job.detail && job.engine == .OpenAI
+            assert !finish_analysis(mut s, job, Reply { status: 429, data: "" })
+            inspect_reader(mut s)
+            assert !has_highlights(s) && s.ai.queue.is_empty() && s.ai.retry > s.seconds
+        }
+    }
+}
+
+test "late model results stay with the opened message and never overwrite another source" {
+    provide { Platform, Network, std.sys.Host } {
+        let s = brief_fixture(.OpenAI)
+        inspect_reader(mut s)
+        let job = s.ai.queue.remove(0) ?? return assert_failed()
+        let result = model_fixture(.OpenAI, r#"{"category":"personal","summary":"Print samples are due Thursday."}"#)
+        read_message(mut s, 1)
+        assert finish_analysis(mut s, job, result)
+        assert !has_highlights(s)
+        read_message(mut s, 0)
+        inspect_reader(mut s)
+        assert has_highlights(s)
+        s.ai.settings.provider = "gemini"
+        read_message(mut s, 0)
+        inspect_reader(mut s)
+        assert !finish_analysis(mut s, job, result)
+        assert !has_highlights(s) && s.ai.queue.len() == 1 && s.ai.queue[0].engine == .Gemini
+    }
+}
+
+test "built-in notices only appear with local rules, including when automatic detects no device model" {
+    let s = brief_fixture(.OpenAI)
+    s.store.mail[0].sender = "Alex"
+    s.store.mail[0].address = "invitations@linkedin.com"
+    s.store.mail[0].subject = "I want to connect"
+    read_message(mut s, 0)
+    assert !has_highlights(s)
+    record_availability(mut s, .Disabled)
+    assert !has_highlights(s)
+    s.ai.settings.provider = "automatic"
+    record_availability(mut s, .Unsupported)
+    assert has_highlights(s) && s.reader.author == "Boltmail"
+    s.ai.settings.provider = "rules"
+    read_message(mut s, 0)
+    assert s.reader.summary == "Alex invited you to connect on LinkedIn."
+}

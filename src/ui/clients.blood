@@ -1,0 +1,121 @@
+namespace boltmail
+
+priv fn client_mark(client: Engine) -> str {
+    match client {
+        .Claude => "brand-claudecode", .Codex => "brand-codex", .Antigravity => "brand-google", .Grok => "brand-grok",
+        .Prime => "brand-prime", .Pi => "brand-pi", .Mcp => "brand-mcp", _ => ""
+    }
+}
+
+priv fn draw_clients(s: App, mut f: Frame, x: i64, top: i64, end: i64) -> i64 needs { Window } {
+    let p = f.p
+    let y = top + 31
+    label("Desktop agents", x, y, end - x - 150, 14, 560, p.ink)
+    button(mut f, rect(end - 154, y - 15, 154, 30), "Labels & highlights", .Preference(.Intelligence))
+    let detail = if s.prefs.mcp { "Connect, then restart the agent. No key needed." }
+        else { "Enable local MCP access to connect an installed app." }
+    label(detail, x, y + 23, end - x, 12, 425, p.secondary)
+    y += 41
+    for client in DESKTOP_CLIENTS {
+        let linked = client_index(s.prefs, client).is_some()
+        let focused = s.agents.target == client
+        let busy = focused && s.agents.setup.is_some()
+        let feedback = focused && !s.agents.feedback.is_empty()
+        let text = if linked { "Disconnect" } else { "Connect" }
+        let height = if !feedback { 48i64 } else { 62i64 }
+        let cy = y + height / 2
+        let right = end - if s.prefs.mcp { 111i64 } else { 0i64 }
+        brand_tile(f, client_mark(client), x + 12, cy, 24)
+        let name = engine_name(client)
+        let row = if !feedback { cy } else { cy - 10 }
+        label(name, x + 36, row, right - x - 98, 14, 520, p.ink)
+        let dot = x + 48 + Window.measure(name, 14, 520)
+        if linked && dot < right - 70 { circle(dot, row, 6, p.green) }
+        if feedback { label(s.agents.feedback, x + 36, cy + 10, right - x - 98, 12, 420, p.secondary) }
+        button(mut f, rect(right - 58, cy - 15, 54, 30), "Guide", .ClientGuide(client))
+        if s.prefs.mcp {
+            let r = rect(end - 110, cy - 15, 110, 30)
+            if busy { center("Working…", r.x, cy, r.w, 13, 480, p.muted) }
+            else if s.agents.setup.is_some() { center(text, r.x, cy, r.w, 13, 480, p.muted) }
+            else if focused && s.agents.missing { button(mut f, r, "Try again", .Register(client)) }
+            else if linked { destructive_action(mut f, r, text, .Register(client)) }
+            else { button(mut f, r, text, .Register(client)) }
+        }
+        y += height
+        if client != .Pi { line(x + 36, y, end - x - 36, p.line) }
+    }
+    y + 20
+}
+
+priv fn inference_sources(s: App, mut f: Frame, x: i64, top: i64, end: i64) -> i64 needs { Window } {
+    let p = f.p
+    let selected = engine_for(s.ai.settings.provider)
+    label("Desktop agents", x, top, end - x - 123, 14, 560, p.ink)
+    button(mut f, rect(end - 116, top - 15, 116, 30), "Mailbox tools", .Preference(.Agents))
+    label("Use an agent’s model or supply a local MCP tool.", x, top + 23, end - x, 12, 430, p.secondary)
+    let xpos = x
+    let y = top + 43
+    for client in INFERENCE_CLIENTS {
+        let name = engine_name(client)
+        let active = selected == client
+        let width = Window.measure(name, 13, 520) + 52
+        if xpos + width > end { y += 46; xpos = x }
+        let r = rect(xpos, y, width, 38)
+        let action = Action.UseModel(client)
+        let bg = if active { blend(p.paper, p.accent, 14) } else { p.shade }
+        let inset = tween(0, 1, pressure(f, action))
+        fill(rect(r.x + inset, r.y + inset, r.w - 2 * inset, r.h - 2 * inset), 10,
+            hover_color(bg, blend(bg, p.ink, 7), warmth(f, action)))
+        brand_tile(f, client_mark(client), xpos + 20, y + 19, 20)
+        label(name, xpos + 38, y + 19, width - 41, 13, 520, if active { p.accent } else { p.ink })
+        hit(mut f, r, action)
+        if f.hover == action { hint(mut f, if active { "Manage $name" } else { "Use $name" }, r.x + width / 2, r.y + 19) }
+        xpos += width + 9
+    }
+    y + 38
+}
+
+priv fn draw_agent_form(s: App, mut f: Frame) needs { Window } {
+    let p = f.p
+    let source = s.ai.selected
+    let name = engine_name(source)
+    let custom = source == .Mcp
+    let h = if custom { 308i64 } else { 230i64 }
+    let r = rect((s.w - 436) / 2, (s.h - h) / 2 + f.motion.rise, 436, h)
+    overlay(mut f, r)
+    let native = floating(mut f, r, 18, true)
+    let x = r.x + 22
+    let y = r.y
+    let end = x + 392
+    let active = engine_for(s.ai.settings.provider) == source
+    brand_tile(f, client_mark(source), x + 16, y + 36, 32)
+    label(name, x + 45, y + 26, 245, 16, 580, p.ink)
+    label(if custom { "One tool over stdio" } else { "Uses your signed-in account" }, x + 45, y + 46, 247, 12, 440, p.secondary)
+    if !s.ai.testing {
+        sheet_link(mut f, end, y + 26, "Setup guide", .ClientGuide(source))
+    }
+    if custom {
+        small_field(mut f, s.ai.entry, 0, rect(x, y + 73, 300, 36), "Absolute path to the MCP program", !s.ai.testing)
+        button(mut f, rect(end - 83, y + 73, 83, 36), "Browse", .ChooseProgram)
+        let field = rect(x, y + 121, 392, 36)
+        model_input_frame(f, field, s.ai.entry.focus == 1 && !s.ai.testing)
+        label("Tool", x + 12, field.y + 18, 50, 13, 440, p.secondary)
+        hit(mut f, field, .Field(1))
+        entry(mut f, s.ai.entry, 1, rect(x + 65, field.y, 316, 36), "Tool name", 13, 480, !s.ai.testing)
+        label("Choose a trusted program. It runs with your permissions.", x, y + 182, 392, 13, 430, p.ink)
+        label("It receives mail excerpts and may use a remote model.", x, y + 203, 392, 13, 430, p.secondary)
+    } else {
+        label("Use $name for labels and highlights.", x, y + 82, 392, 14, 520, p.ink)
+        label("Its provider can receive new mail previews and up to", x, y + 105, 392, 13, 430, p.secondary)
+        label("2 KB of opened mail. Your plan’s limits and fees apply.", x, y + 124, 392, 13, 430, p.secondary)
+    }
+    let detail = if !s.error.is_empty() { s.error.clone() }
+        else if s.ai.testing { "Checking with a sample message…" } else { "The connection test uses a fictional email." }
+    label(detail, x, y + h - 69, 392, 12, 460, if s.error.is_empty() { p.muted } else { p.red })
+    if active && !s.ai.testing {
+        destructive_action(mut f, rect(x - 8, y + h - 52, 97, 34), "Stop using", .UseModel(.Automatic))
+    }
+    cancel_button(mut f, rect(end - 209, y + h - 52, 84, 34), .Dismiss)
+    button(mut f, rect(end - 118, y + h - 52, 118, 34), if s.ai.testing { "Testing…" } else { "Test & use" }, .TestModel)
+    finish_glass(native)
+}

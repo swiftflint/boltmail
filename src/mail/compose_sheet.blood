@@ -1,0 +1,74 @@
+namespace boltmail
+
+// The live draft uses the usual editor, outbox, attachment cache and recovery
+// slot. Only its presentation changes when it becomes a visible tab.
+priv struct ComposeSheet {
+    open: bool = false, page: Page = .Mail, previous: Page = .Mail,
+    scroll: i64 = 0, message: str = "", form: Form = Form {},
+    return_draft: Option<u64> = .None, prior_aid: ComposeAid = ComposeAid {}
+}
+
+priv fn open_compose_sheet(mut s: App) {
+    let return_draft: Option<u64> = if s.page == .Compose && s.tab < s.tabs.len() { .Some(s.tab) } else { .None }
+    let prior = std.mem.replace(mut s.aid, ComposeAid {})
+    prior.drop_id = 0
+    prior.dropping = false
+    prior.selecting = false
+    if s.page == .Compose { park_compose(mut s) }
+    s.sheet = ComposeSheet { open: true, return_draft, prior_aid: move prior, page: s.page, previous: s.previous, scroll: s.scroll,
+        message: compose_parent(s), form: std.mem.replace(mut s.form, Form {}) }
+    s.selecting = false
+}
+
+priv fn sheet_origin(s: App) -> Page {
+    if s.sheet.page == .Reader && (s.current >= s.store.mail.len() ||
+        s.store.mail[s.current].id != s.sheet.message) { return .Mail }
+    s.sheet.page
+}
+
+priv fn uncover_workspace(mut s: App) {
+    dismiss(mut s)
+    let page = sheet_origin(s)
+    let base = std.mem.replace(mut s.sheet, ComposeSheet {})
+    s.page = page
+    s.previous = base.previous
+    s.scroll = base.scroll
+    if page == base.page { s.form = move base.form }
+    else { s.reader = Reader {}; s.form = Form {}; s.scroll = 0 }
+}
+
+priv fn expand_sheet(mut s: App) {
+    if !s.sheet.open || s.page != .Compose || s.tab >= s.tabs.len() { return }
+    // Apply the usual workspace departure rules only now. Keep the editor
+    // itself in place, including the selected range and its undo stack.
+    s.page = sheet_origin(s)
+    let keep = s.page == .Reader && !s.sheet.message.is_empty() && s.tabs[s.tab].context == s.sheet.message
+    let visible = Reader {}
+    if keep {
+        // The source is still on screen after docking. Transfer its image
+        // session, but discard the geometry from the full-width reader.
+        visible.media_id = s.reader.media_id
+        visible.remote = s.reader.remote
+        visible.images = std.mem.replace(mut s.reader.images, [])
+        s.aid.simple = s.reader.simplified
+    }
+    s.tabs[s.tab].expanded_from = .Some(s.page)
+    s.tabs[s.tab].scroll = s.sheet.scroll
+    s.scroll = s.sheet.scroll
+    s.sheet = ComposeSheet {}
+    let warning = std.mem.replace(mut s.error, "")
+    show_page(mut s, .Compose)
+    if keep { s.reader = move visible }
+    s.error = move warning
+    s.tabs[s.tab].writing = true
+    // Keep the source alongside the editor when there is room. If the
+    // window later widens the original becomes available automatically.
+    s.tabs[s.tab].expanded = s.tabs[s.tab].context.is_empty()
+    s.aid.selecting = false
+}
+
+priv fn visible_drafts(s: App) -> u64 {
+    let count = s.tabs.len()
+    // The top slot is still hidden while drawing the draft underneath it.
+    if (s.sheet.open || s.sheet.return_draft.is_some()) && count > 0 { count - 1 } else { count }
+}

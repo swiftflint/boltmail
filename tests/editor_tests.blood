@@ -1,0 +1,44 @@
+namespace boltmail
+
+test "editor treats composed letters, flags and a family emoji as single editing steps" {
+    let text = "e\u{301}🇬🇧👩‍👩‍👧‍👦!"
+    let i = text_shift(text, 0, true, false)
+    assert i == 3
+    i = text_shift(text, i, true, false)
+    assert i == 11
+    i = text_shift(text, i, true, false)
+    assert i == text.len() - 1
+    assert text_shift(text, i, false, false) == 11
+    let form = Form { fields: [text.clone()], multiline: 0 }
+    set_caret(mut form, 3, false)
+    set_caret(mut form, 11, true)
+    assert selected_text(form) == "🇬🇧"
+    replace_selection(mut form, "🌞")
+    assert form.fields[0].starts_with("e\u{301}🌞")
+    assert form.pos == 7
+    edit_history(mut form, false)
+    assert form.fields[0] == text
+    edit_history(mut form, true)
+    assert form.pos == 7
+}
+
+test "editor selection, movement, undo and redo across fields" {
+    let form = Form { fields: ["One two", "body"], multiline: 1 }
+    shift_caret(mut form, RIGHT, false, true)
+    assert form.pos == 4
+    shift_caret(mut form, END, true, false)
+    replace_selection(mut form, "three")
+    focus_field(mut form, 1, false)
+    replace_selection(mut form, "\r\nend")
+    assert form.fields[0] == "One three"
+    assert form.fields[1] == "body\nend"
+    edit_history(mut form, false)
+    edit_history(mut form, false)
+    assert form.fields[0] == "One two" && form.fields[1] == "body"
+    assert form.focus == 0
+    edit_history(mut form, true)
+    replace_selection(mut form, " more")
+    edit_history(mut form, true)
+    assert form.fields[0] == "One three more"
+    assert form.fields[1] == "body"
+}

@@ -1,0 +1,224 @@
+namespace boltmail
+
+priv fn arrival_app() -> App {
+    let s = synced_inbox()
+    s.now = 10
+    s.seconds = 600
+    s.store.mail = [Mail { id: "a1", sender: "Sam", address: "sam@example.com",
+        subject: "Proofs", snippet: "Your sample is ready.", when: s.now, flags: Flags { unread: true, inbox: true } }]
+    rebuild_mail(mut s)
+    move s
+}
+
+test "only new Gmail history additions ring, even if a listing got there first or the batch retries" {
+    provide { Window } {
+        let s = arrival_app()
+        let message = server_message("a1", "Proofs")
+        let listing = Job { task: .Metadata, request: message_get("a1", false), aux: "a1" }
+        provide { Platform } { ingest_message(mut s, listing, std.json.Cursor.new(message)) }
+        assert s.arrivals.waiting.is_empty()
+        ingest_history(mut s, std.json.Cursor.new(r#"{"history":[{"labelsAdded":[{"message":{"id":"a1"}}]}],"historyId":"103"}"#))
+        let changed = s.sync.background.remove(0)?
+        ingest_batch(mut s, changed, multipart_message(message))
+        assert s.arrivals.waiting.is_empty()
+        let data = r#"{"history":[{"messagesAdded":[{"message":{"id":"a1"}},{"message":{"id":"a1"}}],"labelsAdded":[{"message":{"id":"a1"}}]}],"historyId":"104"}"#
+        ingest_history(mut s, std.json.Cursor.new(data))
+        let batch = s.sync.background.remove(0)?
+        ingest_batch(mut s, batch, multipart_message(server_message("wrong", "Other")))
+        assert s.arrivals.waiting.is_empty()
+        let retry = s.sync.background.remove(0)?
+        provide { Platform } { ingest_message(mut s, retry, std.json.Cursor.new(message)) }
+        assert s.arrivals.waiting.len() == 1 && s.arrivals.waiting[0] == "a1"
+        assert wake_arrivals(mut s) && s.arrivals.banners.len() == 1
+        assert s.arrivals.expires == 605 && s.store.mail[0].flags.unread && !s.store.mail[0].opened
+        ingest_history(mut s, std.json.Cursor.new(data))
+        let replay = s.sync.background.remove(0)?
+        ingest_batch(mut s, replay, multipart_message(message))
+        assert !wake_arrivals(mut s) && s.arrivals.recent.len() == 1
+        s.seconds = 605
+        assert wake_arrivals(mut s) && s.arrivals.banners.is_empty() && s.arrivals.expires == 0
+        assert s.store.mail[0].flags.unread
+    }
+}
+
+test "junk, muted, archived, read, sent, stale, snoozed and first-run mail are silent" {
+    let s = arrival_app()
+    for f in [Flags { inbox: true }, Flags { unread: true }, Flags { inbox: true, unread: true, spam: true },
+        Flags { inbox: true, unread: true, sent: true }, Flags { inbox: true, unread: true, draft: true },
+        Flags { inbox: true, unread: true, trash: true }, Flags { inbox: true, unread: true, scheduled: true }] {
+        s.store.mail[0].flags = f
+        assert issue_arrival(mut s, "a1").is_none()
+    }
+    s.store.mail[0].flags = Flags { inbox: true, unread: true }
+    s.sample = true
+    assert issue_arrival(mut s, "a1").is_none()
+    s.sample = false
+    s.welcome = .Syncing
+    assert issue_arrival(mut s, "a1").is_none()
+    s.welcome = .Off
+    s.prefs.mail_alerts = false
+    assert issue_arrival(mut s, "a1").is_none()
+    s.prefs.mail_alerts = true
+    s.prefs.later = [Snoozed { id: "a1", sender: "Sam", subject: "Proofs", until: 700 }]
+    assert issue_arrival(mut s, "a1").is_none()
+    s.prefs.later.clear()
+    s.now = 21
+    assert issue_arrival(mut s, "a1").is_none()
+    s.now = 10
+    s.insights[0].group = .Review
+    assert issue_arrival(mut s, "a1").is_none()
+    set_mode(mut s.prefs.rules, "SAM@example.com", "quiet")
+    rebuild_mail(mut s)
+    assert issue_arrival(mut s, "a1").is_none() && s.arrivals.recent.is_empty()
+}
+
+test "clicking an arrival uses its exact ID after reordering and parks an unfinished draft" {
+    provide { Window, Platform, Network, std.sys.Host } {
+        let s = arrival_app()
+        s.arrivals.waiting = ["a1"]
+        assert wake_arrivals(mut s)
+        let token = s.arrivals.banners[0]
+        let newest = s.store.mail[0].clone()
+        newest.id = "b2"
+        newest.subject = "Other"
+        s.store.mail.insert(0, move newest)?
+        rebuild_mail(mut s)
+        s.arrivals.waiting = ["b2"]
+        let _ = wake_arrivals(mut s)
+        assert s.arrivals.banners.len() == 2
+        activate(mut s, .New, Input {})
+        s.form.fields[4] = "Unsent"
+        s.form.dirty = true
+        let key = typing(mut s, Input { kind: KEY, mods: CTRL | SHIFT, key: 111 }, "")
+        assert key == .OpenArrival(token)
+        activate(mut s, key, Input {})
+        assert s.page == .Reader && s.store.mail[s.current].id == "a1"
+        assert !s.store.mail[1].flags.unread && s.store.mail[0].flags.unread && s.tabs.len() == 1
+        resume_compose(mut s, 0)
+        assert s.form.fields[4] == "Unsent" && s.form.dirty
+        reset_selection(mut s)
+        assert arrival_id(s.arrivals, token).is_empty()
+        assert issue_arrival(mut s, "b2").is_some() && s.alert_serial > token
+    }
+}
+
+test "banners respect other UI, disappear when read and do not keep mail content in the click map" {
+    provide { Window } {
+        let s = arrival_app()
+        s.popup = .ConfirmLink
+        s.arrivals.waiting = ["a1"]
+        assert !wake_arrivals(mut s) && s.arrivals.expires == 0
+        s.popup = .None
+        assert wake_arrivals(mut s)
+        s.store.mail[0].flags.unread = false
+        assert wake_arrivals(mut s) && s.arrivals.banners.is_empty()
+        assert s.arrivals.recent[0].id == "a1" && s.arrivals.expires == 0
+        s.store.mail[0].sender = "Sam\n   Lee"
+        s.store.mail[0].snippet = "\n Check \t in"
+        s.store.mail[0].subject = "   "
+        assert arrival_sender(s.store.mail[0]) == "Sam Lee"
+        assert arrival_subject(s.store.mail[0]) == "(No subject)"
+        assert arrival_preview(s.store.mail[0]) == "Check in"
+        let prefs = std.json.decode<Preferences>(r#"{"desktop_alerts":false}"#) ?? return assert_failed()
+        assert prefs.mail_alerts && prefs.mail_previews && !prefs.desktop_alerts
+    }
+}
+
+test "the six anchors stay inside the app, clear Undo, and default to top right" {
+    let s = arrival_app()
+    s.w = 1140
+    s.h = 708
+    assert s.prefs.mail_position == 2 && banner_position(99) == 2
+    for i in 0..6 {
+        let b = BannerMotion { token: 1, position: i }
+        let r = banner_rect(s, b)
+        assert r.w == 284 && r.h == 54
+        assert r.x == (if i % 3 == 0 { 16i64 } else if i % 3 == 1 { 428i64 } else { 840i64 })
+        assert r.y == (if i < 3 { 54i64 } else { 638i64 })
+        b.offset = 1000
+        let hidden = banner_rect(s, b)
+        assert hidden.x + hidden.w <= 0 || hidden.x >= s.w || hidden.y + hidden.h <= 0 || hidden.y >= s.h
+    }
+    s.w = 560
+    s.h = 420
+    s.toast_end = s.seconds + 8
+    let low = banner_rect(s, BannerMotion { token: 2, position: 4 })
+    assert low.x * 2 + low.w == s.w && low.y + low.h < s.h - 70
+}
+
+test "banner entry settles, exit finishes, reduced motion jumps, and nothing ticks while idle" {
+    let clock = MotionClock { enabled: true, now: 1000 }
+    let b = BannerMotion {}
+    move_banner(mut clock, mut b, 1, 2)
+    assert b.token == 1 && b.offset == 1000 && clock.next == 1016
+    clock.now = 1100
+    move_banner(mut clock, mut b, 1, 2)
+    assert b.offset > 0 && b.offset < 450
+    clock.now = 1330
+    clock.next = 0
+    move_banner(mut clock, mut b, 1, 2)
+    assert b.offset == 0 && clock.next == 0
+    move_banner(mut clock, mut b, 0, 2)
+    assert b.token == 1 && b.leaving == 1330
+    clock.now = 1420
+    move_banner(mut clock, mut b, 0, 2)
+    assert b.offset > 0 && b.offset < 1000
+    clock.now = 1520
+    clock.next = 0
+    move_banner(mut clock, mut b, 0, 2)
+    assert b.token == 0 && clock.next == 0
+    clock.enabled = false
+    move_banner(mut clock, mut b, 2, 5)
+    assert b.token == 2 && b.position == 5 && b.offset == 0 && clock.next == 0
+    move_banner(mut clock, mut b, 0, 5)
+    assert b.token == 0 && clock.next == 0
+}
+
+test "hover pauses a real banner and a preview never takes over a delivery or reads mail" {
+    provide { Window, Platform, Network, std.sys.Host } {
+        let s = arrival_app()
+        s.page = .Settings
+        s.settings_tab = .Notifications
+        activate(mut s, .MailPosition(3), Input {})
+        assert s.prefs.mail_position == 3 && visible_arrival(s) < 0
+        assert s.arrivals.recent.is_empty() && s.sync.pending.is_empty()
+        s.arrivals.waiting = ["a1"]
+        assert wake_arrivals(mut s) && visible_arrival(s) > 0 && s.arrivals.preview_end == 0
+        hold_arrival(mut s, .OpenArrival(visible_arrival(s)))
+        s.seconds += 15
+        assert !wake_arrivals(mut s) && visible_arrival(s) > 0 && s.arrivals.expires == 0
+        hold_arrival(mut s, .None)
+        assert s.arrivals.expires == s.seconds + 4
+        activate(mut s, .DismissArrival, Input {})
+        assert s.store.mail[0].flags.unread && s.sync.pending.is_empty() && visible_arrival(s) == 0
+        activate(mut s, .MailPreviews, Input {})
+        let stored = std.json.encode(s.prefs)
+        let restored = std.json.decode<Preferences>(stored) ?? return assert_failed()
+        assert restored.mail_position == 3 && restored.mail_alerts && !restored.mail_previews
+        activate(mut s, .MailAlerts, Input {})
+        activate(mut s, .PreviewArrival, Input {})
+        assert visible_arrival(s) == 0 && s.arrivals.recent.is_empty()
+    }
+}
+test "Short two-line alerts still identify long review subjects and respect the full window" {
+    let s = arrival_app()
+    let m = example_message()
+    m.subject = "Re: Re: [example/desktop] Keep the style sheet intact (PR #203)"
+    m.address = "notifications@github.com"
+    assert banner_subject(m) == "Keep the style sheet intact (PR #203)"
+    m.address = "newsletter@example.test"
+    assert banner_subject(m).starts_with("[example/desktop]")
+    m.subject = "響き"
+    assert banner_subject(m) == m.subject
+    m.subject = ""
+    assert banner_subject(m) == m.snippet
+    s.w = 670
+    s.window_w = 1040
+    s.h = 650
+    let pos = BannerMotion { token: 1, position: 2 }
+    let b = banner_rect(s, pos)
+    assert b.x + b.w == 1024 && b.y + b.h == 108 && b.w * b.h < 388 * 98 / 2
+    s.prefs.mail_previews = false
+    let c = banner_rect(s, pos)
+    assert c.w == 166 && c.h == 40 && c.x + c.w == 1024
+}

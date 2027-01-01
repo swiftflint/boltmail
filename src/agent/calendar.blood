@@ -1,0 +1,203 @@
+namespace boltmail
+
+// The client gets a short-lived handle, never a private calendar ID,
+// attendee list, conferencing link or Google access token.
+priv struct EventHandle {
+    key: str, calendar: str, id: str, etag: str, start: i64, end: i64,
+    title: str, response: str
+}
+
+priv fn same_appointment(token: EventHandle, e: Event) -> bool {
+    token.calendar == e.calendar && token.id == e.id && token.etag == e.etag &&
+        token.start == e.start && token.end == e.end && token.title == e.title && token.response == e.response
+}
+
+priv fn appointment_snapshot(e: Event, key: str) -> EventHandle {
+    EventHandle { key: key.clone(), calendar: e.calendar.clone(), id: e.id.clone(), etag: e.etag.clone(),
+        start: e.start, end: e.end, title: e.title.clone(), response: e.response.clone() }
+}
+
+priv fn event_handle(mut state: AgentState, e: Event) -> str {
+    if e.id.is_empty() || !e.source_order.is_empty() { return "" }
+    for old in state.events { if same_appointment(old, e) { return old.key.clone() } }
+    if state.events.len() >= 128 { let _ = state.events.remove(0) ?? return "" }
+    state.serial += 1
+    let key = "event-${state.serial}"
+    state.events.push(appointment_snapshot(e, key))
+    key
+}
+
+priv fn resolve_appointment(s: App, key: str) -> Option<u64> {
+    for old in s.agents.events {
+        if old.key != key { continue }
+        let i = event_index(s.store.events, old.calendar, old.id)?
+        let e = s.store.events[i]
+        if !same_appointment(old, e) || !share_event(s, e) ||
+            event_index(s.sync.shifted, e.calendar, e.id).is_some() { return .None }
+        return .Some(i)
+    }
+    .None
+}
+
+priv fn agent_dates(s: App, args: std.json.Cursor) -> Option<(i64, i64)> {
+    let date = field(args, "date")
+    let first = if date.is_empty() { s.now } else {
+        let day = date_key(date)?
+        day * DAY
+    }
+    let until = (day_of(first) + (args.i64_or("days", 7) ?? 7)) * DAY
+    .Some((first, until))
+}
+
+priv fn calendar_for_agent(mut s: App, args: std.json.Cursor, move cached: Vec<Event>) -> ToolReply {
+    let (first, until) = agent_dates(s, args) ?? return tool_error("Provide a valid local date.")
+    let term = field(args, "query").lower().trim()
+    let limit = args.u64_or("limit", 10) ?? 10
+    let upcoming: Vec<Event> = []
+    for e in s.store.events {
+        if overlaps(e, first, until) && share_event(s, e) && text_match(e.title, term) { upcoming.push(e.clone()) }
+    }
+    for e in move cached {
+        if text_match(e.title, term) { upcoming.push(move e) }
+    }
+    upcoming.sort_by { a, b => a.start.cmp(b.start) }
+    let items: Vec<str> = []
+    for e in upcoming {
+        let archived = event_index(s.store.events, e.calendar, e.id).is_none()
+        let key = if archived { "" } else { event_handle(mut s.agents, e) }
+        let fields = agent_event(e)
+        let meet = !e.meet.is_empty() || e.conference
+        let moveable = !key.is_empty() && draggable(e)
+        items.push("{\"event\":${quote(key)},\"archived\":$archived,\"hasMeet\":$meet,\"canReschedule\":$moveable,${fields[1..fields.len()]}")
+        if items.len() >= limit { break }
+    }
+    agent_items(s, items)
+}
+
+priv fn suggest_appointment(mut s: App, name: str, args: std.json.Cursor) -> ToolReply needs { Platform } {
+    let token = field(args, "event")
+    if name == "propose_rsvp" {
+        let i = resolve_appointment(s, token) ?? return tool_error("Refresh calendar_list before responding.")
+        let e = s.store.events[i]
+        let response = field(args, "response")
+        if e.response.is_empty() || e.response == response { return tool_error("No response is needed.") }
+        let p = Proposal { kind: "rsvp", value: token, previous: response, subject: e.title.clone(),
+            target: e.organizer.clone(), start: e.start, end: e.end, caption: rsvp_caption(response) }
+        return submit_agent_action(mut s, move p)
+    }
+    let start = local_stamp(field(args, "date"), field(args, "time")) ?? return tool_error("Invalid local date or time.")
+    let end = start + (args.i64_or("minutes", 0) ?? 0)
+    if name == "propose_reschedule" {
+        let i = resolve_appointment(s, token) ?? return tool_error("Refresh calendar_list before rescheduling.")
+        let e = s.store.events[i]
+        if !draggable(e) || e.start == start && e.end == end { return tool_error("Choose a timed, editable event and a different time.") }
+        let p = Proposal { kind: "reschedule", value: token, subject: e.title.clone(), start, end }
+        return submit_agent_action(mut s, move p)
+    }
+    let guests = field(args, "guests").trim()
+    if !guests.is_empty() && !addresses(guests) { return tool_error("Use comma-separated guest emails.") }
+    let meet = field(args, "meet").trim()
+    if !meet.is_empty() && meet != "create" {
+        meet = canonical_meet(meet)
+        if meet.is_empty() { return tool_error("Use create or a valid Google Meet link.") }
+    }
+    submit_agent_action(mut s, Proposal { kind: "event", subject: field(args, "title"), start, end,
+        target: guests, value: meet, previous: field(args, "location"), body: field(args, "note") })
+}
+
+priv fn rsvp_caption(response: str) -> str {
+    match response { "accepted" => "Accept", "tentative" => "Maybe", "declined" => "Decline", _ => "" }
+}
+
+// Use the calendar writer directly so a background request never takes
+// over an open event form or asks for a second confirmation about guests.
+priv fn apply_appointment(mut s: App, p: Proposal) -> str needs { Platform } {
+    if p.kind != "rsvp" && (local_instant(p.start, s.offset).is_none() || local_instant(p.end, s.offset).is_none()) {
+        return "Choose a valid time in the device time zone."
+    }
+    if p.kind == "event" {
+        let i = default_calendar(s, true) ?? return "No visible writable calendar."
+        let cal = s.store.calendars[i]
+        let event = Event { calendar: cal.id.clone(), color: i, title: p.subject.trim(), start: p.start, end: p.end,
+            guests: p.target.clone(), notes: p.body.clone(), location: p.previous.trim() }
+        let meet = ""
+        if p.value == "create" {
+            if s.sample || !cal.meet_allowed || cal.id == DEVICE_CAL { return "This calendar cannot create a Meet link." }
+            meet = random_key() ?? return "Couldn’t create a meeting link."
+        } else { event.meet = p.value.clone() }
+        let issue = validate_event(event)
+        if !issue.is_empty() { return issue }
+        if !s.sample && !event.guests.is_empty() && (cal.id == DEVICE_CAL || imap_client(s.sync.client)) {
+            return "This calendar cannot send invitations."
+        }
+        if s.sample || cal.id == DEVICE_CAL {
+            if !s.sample && (s.sync.session_only || !s.prefs.keep_cache) { return "Local calendar storage is unavailable." }
+            s.revision += 1
+            event.id = "local-${s.seconds}-${s.fraction}-${s.revision}"
+            put_event(mut s.store, move event)
+            rebuild_calendar(mut s)
+            note_change(mut s)
+        } else {
+            let request = save_event_request(event, .None, s.zone, meet) ?? return "Invalid event details."
+            enqueue(mut s, Job { task: .SaveEvent, request, aux: event.calendar, agent_write: true })
+        }
+        return ""
+    }
+    let i = resolve_appointment(s, p.value) ?? return "Refresh calendar_list before changing this event."
+    let e = s.store.events[i].clone()
+    let ci = calendar_index(s.store.calendars, e.calendar) ?? return "Calendar unavailable."
+    if !s.store.calendars[ci].writable || e.calendar == MAIL_CAL || fetching(s.sync, .Respond, e.id) ||
+        fetching(s.sync, .DeleteEvent, e.id) || fetching(s.sync, .SaveEvent, e.id) {
+        return "This event is read-only or already changing."
+    }
+    if p.kind == "rsvp" {
+        if e.calendar == DEVICE_CAL || !may_rsvp(e, s.store.account, s.store.calendars) ||
+            rsvp_request(e, s.store.account, p.previous).is_none() { return "Cannot respond to this invitation." }
+        send_response(mut s, move e, p.previous)
+    } else if e.calendar == DEVICE_CAL {
+        if !s.prefs.keep_cache || s.sync.session_only { return "Local calendar storage is unavailable." }
+        e.start = p.start
+        e.end = p.end
+        e.utc_start = 0
+        put_event(mut s.store, move e)
+        rebuild_calendar(mut s)
+        note_change(mut s)
+    } else {
+        if !s.sample && (e.etag.is_empty() || s.zone.is_empty()) { return "Refresh calendar_list before rescheduling." }
+        change_time(mut s, move e, p.start, p.end, false)
+    }
+    ""
+}
+
+priv fn review_appointment(mut s: App, p: Proposal) needs { Platform } {
+    if p.kind == "event" {
+        create_event(mut s, p.start, false, false)
+        s.form.fields[0] = p.subject.clone()
+        s.form.fields[5] = p.previous.clone()
+        s.form.fields[6] = p.target.clone()
+        s.form.fields[7] = p.body.clone()
+        if p.value == "create" {
+            if can_add_meet(s) { toggle_meet(mut s) }
+            else { s.error = "Choose a calendar that supports Meet to add a link." }
+        } else { s.editing.meet = p.value.clone() }
+    } else {
+        let i = resolve_appointment(s, p.value) ?? return notice(mut s, "The event changed. Check Calendar.")
+        let e = s.store.events[i].clone()
+        if p.kind == "rsvp" {
+            if s.sync.paused { return notice(mut s, "Reconnect Google to respond") }
+            if e.organizer != p.target || rsvp_caption(p.previous).is_empty() { return notice(mut s, "Invitation changed") }
+            send_response(mut s, move e, p.previous)
+            record_access(mut s, "Invitation response approved")
+            return
+        }
+        if !draggable(e) { return notice(mut s, "This event can no longer be edited") }
+        start_edit(mut s, move e, false)
+        s.form.fields[1] = iso(day_of(p.start))
+        s.form.fields[2] = clock_text(p.start)
+    }
+    s.form.fields[3] = iso(day_of(p.end))
+    s.form.fields[4] = clock_text(p.end)
+    s.form.dirty = true
+    focus_field(mut s.form, 0, false)
+    record_access(mut s, "Event opened for editing")
+}
