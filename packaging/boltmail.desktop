@@ -1,7 +1,7 @@
 [Desktop Entry]
 Type=Application
 Name=Boltmail
-Comment=Gmail and Google Calendar
+Comment=Email and calendar for Gmail, Outlook and IMAP, with AI and MCP
 Exec=boltmail
 Icon=boltmail
 Terminal=false

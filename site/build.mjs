@@ -17,7 +17,7 @@ export function problems(config) {
 }
 
 const pages = [
-  ["index", "/", "Boltmail: fast mail for Gmail, Outlook and IMAP", "A fast desktop mail app that keeps your Gmail, Outlook and IMAP accounts on your own computer."],
+  ["index", "/", "Boltmail: AI email app with a built-in MCP server", "A fast, private desktop email app with an AI assistant and MCP server. Connect Claude or Codex to Gmail, Outlook and IMAP. You approve every send."],
   ["setup", "/setup", "Google setup · Boltmail", "Connect Gmail, Calendar and optional Contacts to Boltmail."],
   ["outlook", "/outlook", "Connect Outlook · Boltmail", "Connect Outlook or Microsoft 365 mail, contacts and calendars."],
   ["custom-mail", "/custom-mail", "Connect a mail server · Boltmail", "Connect an IMAP and SMTP mailbox, with optional CalDAV and CardDAV."],
@@ -38,7 +38,7 @@ function hero(config) {
   ]
   return `<main class="hero">
   <h1>Email at <em>full speed.</em></h1>
-  <p class="lead">Gmail, Outlook and IMAP in one fast desktop app, with a calendar, snippets and search that runs on your computer.</p>
+  <p class="lead">A fast, private desktop email app with an AI assistant and a built-in MCP server. Connect Claude or Codex to your Gmail, Outlook and IMAP mail, and approve every send yourself.</p>
   <div class="actions">${action}<a class="guide" href="/setup">Setup guide</a></div>
   <img class="shot" src="/inbox.png" width="1425" height="925" alt="The Boltmail inbox with tabs for mail that needs a reply, priority mail, notifications, receipts and subscriptions.">
   <ul class="points">${points.map(([t, d]) => `<li><h2>${t}</h2><p>${d}</p></li>`).join("")}</ul>

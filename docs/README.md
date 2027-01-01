@@ -1,6 +1,6 @@
 # Boltmail Documentation
 
-Welcome to the Boltmail documentation hub. Each guide focuses on one subsystem so you can jump straight to what you need.
+Boltmail is a fast, private desktop email app for Gmail, Outlook and IMAP, with an AI assistant and a built-in MCP server for Claude, Codex and other agents. Each guide focuses on one subsystem so you can jump straight to what you need.
 
 ## Setup & Accounts
 
