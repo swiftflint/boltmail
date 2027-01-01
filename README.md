@@ -1,48 +1,80 @@
-# Boltmail
-
-A local-first desktop client for Gmail, Outlook, Microsoft 365 and custom IMAP/SMTP mailboxes. Connect with your own OAuth client or mail server. Built with [Blood](https://github.com/anomalyco/blood) for application logic, layout, mail, calendar, and search, with native AppKit, Win32, and X11 hosts.
+<h1 align="center">
+  <img src="assets/boltmail.png" width="96" alt=""><br>
+  Boltmail: a fast, private desktop email client for Windows and Mac
+</h1>
 
 <p align="center">
-  <a href="docs/getting-started.md">Getting Started</a> ·
-  <a href="docs/google-setup.md">Google OAuth Setup</a> ·
-  <a href="docs/outlook.md">Outlook Setup</a> ·
-  <a href="docs/custom-mail.md">Custom Mail Setup</a> ·
-  <a href="docs/workflows.md">Workflows & Shortcuts</a> ·
-  <a href="docs/README.md">Full Documentation</a> ·
-  <a href="docs/building.md">Building</a>
+  Gmail, Outlook, Microsoft 365 and any IMAP mailbox in one native app under 10 MB.<br>
+  Your mail stays encrypted on your own computer.
 </p>
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/boltmail-welcome.png">
-  <img src="docs/boltmail-welcome-light.png" alt="The Boltmail welcome screen with the bolt mark and a choice of mail providers">
-</picture>
+<p align="center">
+  <a href="../../releases"><b>Download for Windows or Mac</b></a> ·
+  <a href="docs/getting-started.md">Getting started</a> ·
+  <a href="docs/workflows.md">Keyboard shortcuts</a> ·
+  <a href="docs/README.md">Documentation</a>
+</p>
 
-## Why Boltmail
+![Boltmail inbox with tabs for mail that needs a reply, priority mail, notifications, receipts and subscriptions](docs/boltmail-home.png)
 
-- **Private by design** — Bring your own Google Desktop OAuth client (no shared credentials ship with the app). Mail indexes, drafts, and caches stay encrypted locally in your OS credential vault.
-- **Fast, local-first mail & calendar** — Unlocks your inbox on the first page while older mail indexes in the background over IMAP and Gmail API. Keep Google, Outlook and custom accounts signed in and switch instantly with **⌘1–9**.
-- **Native desktop craft** — Built for macOS vibrancy, Liquid Glass, trackpad haptics, Ruido interaction sounds, custom fonts, and full keyboard navigation, with native Linux and Windows builds.
-- **Made for busy inboxes** — Inbox tabs, snippets, send later, snooze, and reminders when nobody replies. All of them work without AI.
-- **Opt-in intelligence & MCP agents** — Connect Apple Intelligence, OpenAI, Gemini, Anthropic, or local MCP clients (Claude Code, Codex, Antigravity, Grok Build, Prime Agent, Pi). MCP clients need your approval before they send mail, change events or delete messages, unless you turn on **Settings → Agents → Run without review**.
+Boltmail is a native email app for people who get a lot of mail. It opens quickly, works from the keyboard and keeps a local copy of your mailbox, so reading and searching work offline. If you are looking for a Superhuman alternative without a Boltmail account or a server in the middle, start here.
 
-![Boltmail inbox in the offline demo](docs/boltmail-home.png)
+## Download
 
-## Quick start (macOS)
+| Computer | File | Needs |
+| --- | --- | --- |
+| Windows | `Boltmail-windows-x86_64.exe` | 64-bit Windows, tested on Windows 11 |
+| Mac | `Boltmail-macos-arm64.dmg` | Apple silicon, macOS 15 or later |
+| Linux | [Build from source](docs/building.md) | x86-64 |
 
-On Apple silicon with macOS 15 or later, build Boltmail from source (no download is published yet). Open the disk image or extract the archive, drag **Boltmail** to **Applications**, and launch it there.
+Get the files from [Releases](../../releases). These preview builds are not signed yet, so your computer warns you the first time:
 
-Building from source on a supported Mac requires [Homebrew](https://brew.sh), and Xcode command line tools (`xcode-select --install`).
+- **Windows:** choose **More info**, then **Run anyway**.
+- **Mac:** open **System Settings → Privacy & Security** and choose **Open Anyway**.
 
-```sh
-cd path/to/boltmail
-./tools/run-macos.sh --setup
-```
+## Features
 
-1. **First launch:** Choose **Google** ([guide](docs/google-setup.md)), **Microsoft** ([guide](docs/outlook.md)), or **Other mailbox** ([guide](docs/custom-mail.md)). Review the Privacy Policy and Terms of Service under **Privacy & permissions**.
-2. **Try without an account:** Quit the normal app and launch the isolated offline demo with `./tools/run-macos.sh --demo`.
-3. **Updates** — Open **Settings → General → Check for updates** for [packaged releases](docs/releases.md). To update a source build, quit Boltmail, run `git pull --ff-only` and rebuild with `./tools/run-macos.sh`.
+- **All your accounts in one app.** Connect Gmail, Outlook, Microsoft 365, Fastmail or any IMAP and SMTP server, and switch accounts with one shortcut.
+- **An inbox that sorts itself.** Tabs separate mail that needs a reply, priority mail, notifications, receipts and newsletters.
+- **Know who hasn't replied.** The Waiting list shows sent mail that nobody has answered, with a short follow-up ready to edit.
+- **Send later, snooze, reminders and snippets.** All of them work without AI.
+- **Calendar, deliveries and subscriptions.** See events, track parcels and unsubscribe from mailing lists without leaving the app.
+- **Your choice of look.** Pick a design, a font, and light or dark mode in Settings.
+- **Keyboard first.** Move, reply, archive and search without the mouse.
 
-> Running on Linux or Windows, or configuring macOS code signing? See [Getting started](docs/getting-started.md) and [Building & verification](docs/building.md).
+![Writing an email in Boltmail](docs/boltmail-compose.png)
+
+## AI email assistant, only if you want it
+
+AI is off until you turn it on. Connect OpenAI, Anthropic, Gemini or Apple Intelligence with your own key to draft replies, label mail and ask questions about your inbox.
+
+Boltmail also has a built-in **MCP server**, so Claude, Codex, Antigravity and other local agents can search your mail. You choose what they may read, and nothing is sent, changed or deleted without your approval unless you turn review off. See [Integrations and privacy](docs/integrations.md).
+
+## Private by design
+
+- Your mail index, drafts and cache are encrypted on your computer. The key stays in your system's credential vault.
+- Boltmail connects directly to your mail provider. There is no Boltmail server between you and your mail.
+- For Gmail and Outlook you use your own sign-in client, so no shared credentials ship with the app.
+
+## Set up your mailbox
+
+1. Open Boltmail and choose **Google** ([guide](docs/google-setup.md)), **Microsoft** ([guide](docs/outlook.md)) or **Other mailbox** ([guide](docs/custom-mail.md)).
+2. Sign in. Recent mail appears first, and older mail loads in the background.
+3. To look around without an account, start the app with `--demo`.
+
+## FAQ
+
+**Does Boltmail work with Gmail and Outlook?**
+Yes. It also supports Microsoft 365, Fastmail with an app password, and any mailbox with IMAP and SMTP.
+
+**Does it work offline?**
+Yes. You can read and search the mail already stored on your computer.
+
+**Can Boltmail read my email?**
+No. Your mail goes between your computer and your provider. If you turn on an AI service, the text you ask it about goes to that service.
+
+**Do I have to keep it open for Send later?**
+Yes. Scheduled mail, snoozes and reminders run on your computer.
 
 ## Documentation
 
@@ -94,3 +126,7 @@ Boltmail's documentation is split into focused guides inside [`docs/`](docs/READ
 
 - **Local scheduling:** Scheduled mail, snoozes, reminders, and background checks run locally on your device—keep Boltmail open and your computer awake for timed sends. Missed sends wait for review.
 - **Test first:** Try a test Google account before relying on a build for critical mail.
+
+## License
+
+Boltmail is released under the [MIT License](LICENSE). The bundled fonts, icons and sound library keep their own licenses, which are included next to them.

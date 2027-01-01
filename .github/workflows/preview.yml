@@ -118,7 +118,7 @@ jobs:
           cat > notes.md <<'NOTES'
           Early build of Boltmail 1.0.0. These files are not signed yet, so your computer will warn you the first time.
 
-          - **Windows 10 or 11 (64-bit):** download `Boltmail-windows-x86_64.exe` and open it. If Windows shows a blue warning, choose **More info**, then **Run anyway**.
+          - **Windows (64-bit, tested on Windows 11):** download `Boltmail-windows-x86_64.exe` and open it. If Windows shows a blue warning, choose **More info**, then **Run anyway**.
           - **Mac (Apple silicon, macOS 15 or later):** open `Boltmail-macos-arm64.dmg` and drag Boltmail to Applications. The first time, open **System Settings → Privacy & Security** and choose **Open Anyway**.
 
           `SHA256SUMS.txt` lets you check that a download is complete.
