@@ -16,7 +16,7 @@ export const remove = path => rmSync(path, { recursive: true, force: true })
 
 export function stageFixture(work) {
   const pkg = join(work, "source")
-  const pack = join(work, "support")
+  const pack = join(work, process.platform === "win32" ? "support.exe" : "support")
   execFileSync("clang++", ["-std=c++17", "tools/build-support.cpp", "-o", pack], { cwd: root })
   execFileSync(pack, ["--stage", pkg], { cwd: root })
   return pkg

@@ -105,7 +105,8 @@ test("Fastmail XOAUTH2 and mandatory STARTTLS use verified transport before cred
     '    if (strcmp(p->host,"127.0.0.1")) abort();\n    if(port==143) port='+startImap+';\n    if(port==587) port='+startSmtp+';\n    char service[8];')
   patch("src/main.blood",/^pub fn main\(\)[\s\S]*$/m,()=>entry)
   execFileSync("blood",["pkg","fetch"],{cwd:pkg})
-  const exe=join(work,"provider")
+  const windows=process.platform==="win32"
+  const exe=join(work,windows?"provider.exe":"provider")
   execFileSync("blood",["build","--dev","-o",exe],{cwd:pkg})
   const id="owner@example.test"
   const client={id,provider:"fastmail",incoming:"localhost:143",outgoing:"localhost:587",smtp_secret:"should-never-be-sent"}
@@ -119,6 +120,15 @@ test("Fastmail XOAUTH2 and mandatory STARTTLS use verified transport before cred
   }
   await check("untrusted",-7,client,false)
   assert.deepEqual(log,[])
+  const password={id,provider:"imap",incoming:"127.0.0.1:143",outgoing:"127.0.0.1:587"}
+  await check("refuse",-7,password)
+  assert.deepEqual(log,[[false,"T STARTTLS"]])
+  // Windows trusts only its own certificate store, which a test must not change.
+  if(windows){
+    await check("upgrade",-7,password)
+    assert(!log.some(([,s])=>s.includes("LOGIN") || s.includes("PLAIN")))
+    return
+  }
   const payload=Buffer.from("user="+id+"\x01auth=Bearer token\x01\x01").toString("base64")
   await check("ok",200)
   assert.deepEqual(log.map(r=>r[1]),["A AUTHENTICATE XOAUTH2",payload,"EHLO [127.0.0.1]","AUTH XOAUTH2 "+payload])
@@ -128,9 +138,6 @@ test("Fastmail XOAUTH2 and mandatory STARTTLS use verified transport before cred
   assert.equal(log.length,2)
   await check("reject",401)
   assert(!log.some(([,s])=>s.includes("PLAIN") || s.includes("LOGIN")))
-  const password={id,provider:"imap",incoming:"127.0.0.1:143",outgoing:"127.0.0.1:587"}
-  await check("refuse",-7,password)
-  assert.deepEqual(log,[[false,"T STARTTLS"]])
   await check("upgrade",200,password)
   assert.deepEqual(log.filter(([tls])=>!tls).map(row=>row[1]),["T STARTTLS","EHLO [127.0.0.1]","STARTTLS"])
   assert(log.some(([tls,line])=>tls && line.startsWith("A LOGIN ")))
